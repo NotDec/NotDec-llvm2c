@@ -393,6 +393,13 @@ Contract Reader::readContract(const llvm::Module &M,
     for (const llvm::Function *F : Dirty) {
       Emittable.erase(F);
     }
+    if (Emittable.empty()) {
+      // The loop rebuilds Helpers at the top of every iteration, so leaving it
+      // untouched here would let the entries below still see the helpers that
+      // were just dropped: their call sites would be rendered as calls to
+      // functions that are never defined.
+      Helpers.clear();
+    }
   }
 
   for (const llvm::Function *F : PublicFunctions) {

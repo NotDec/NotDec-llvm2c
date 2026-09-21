@@ -1200,7 +1200,10 @@ bool leftOperandNeedsSamePrecedenceParentheses(llvm::StringRef Operator) {
 ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName = "ret0");
 ExprPtr wordCastAddressExpr(ExprPtr Expr);
 ExprPtr wordOperandExpr(ExprPtr Expr, const llvm::Value &Operand);
+ExprPtr makeBinaryExpr(ExprPtr Left, llvm::StringRef Operator, ExprPtr Right,
+                       unsigned Precedence);
 bool containsUnresolvedValue(const ExprPtr &Expr);
+bool isUnresolvedExpr(const ExprPtr &Expr);
 
 // --- Fold-versus-local decision -------------------------------------------
 // The use predicates themselves are shared with the llvm2c C backend
@@ -1697,6 +1700,13 @@ ExprPtr wordCastAddressExpr(ExprPtr Expr) {
 ExprPtr wordReturnExpr(ExprPtr Expr, const llvm::Value &Stored) {
   Expr = wordCastAddressExpr(std::move(Expr));
   if (isBoolReturnType()) {
+    // An unresolved word prints as an integer placeholder, which Solidity
+    // rejects as a bool return.  Comparing it with zero keeps the placeholder
+    // (and its debug name) while making the expression bool-typed.
+    if (isUnresolvedExpr(Expr)) {
+      return makeBinaryExpr(std::move(Expr), "!=",
+                            makeExpr(LiteralExpr{"0", ""}), 3);
+    }
     return Expr;
   }
   if (Stored.getType()->isIntegerTy(1) || isBoolValuedExpr(Expr)) {
@@ -2088,6 +2098,42 @@ std::optional<llvm::APInt> evalConstantWord(const llvm::Value *V,
   }
 }
 
+// evm_signextend narrows to a signed type.  Solidity allows an explicit
+// conversion between different integer widths only when both sides are signed,
+// and between different signedness only when the widths match.  A word operand
+// therefore has to be routed through the same-size signed type, while an
+// operand whose recovered type already matches the target (or is signed)
+// converts directly.
+bool needsSignedWidthBridge(const ExprPtr &Expr, llvm::StringRef TargetType) {
+  unsigned TargetBits = 0;
+  if (TargetType.consume_front("int")) {
+    if (TargetType.getAsInteger(10, TargetBits)) {
+      return true;
+    }
+  }
+  if (Expr == nullptr || ActiveParameterTypes == nullptr) {
+    return true;
+  }
+  const auto *Id = std::get_if<IdentifierExpr>(&Expr->Node);
+  if (Id == nullptr) {
+    return true;
+  }
+  auto It = ActiveParameterTypes->find(Id->Name);
+  if (It == ActiveParameterTypes->end()) {
+    return true;
+  }
+  llvm::StringRef Type = It->second;
+  const bool Signed = Type.consume_front("int");
+  if (!Signed && !Type.consume_front("uint")) {
+    return true;
+  }
+  unsigned Bits = 0;
+  if (Type.getAsInteger(10, Bits)) {
+    return true;
+  }
+  return !Signed && Bits != TargetBits;
+}
+
 ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
   // A value that was cached in a local variable is referenced by its name.
   if (ActiveMaterializedValues != nullptr) {
@@ -2223,8 +2269,19 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       if (Callee->getName() == "evm_signextend") {
         if (std::optional<std::string> Type =
                 evmSignExtendType(Call->getArgOperand(0))) {
+          // Solidity only allows explicit conversions between same-size
+          // integers or within one signedness, so a narrow signed type cannot
+          // be applied to a word operand directly.  Route through the
+          // same-size signed type; the narrow cast still truncates and
+          // sign-extends, which is exactly evm_signextend's semantics.
+          ExprPtr Operand =
+              wordCastAddressExpr(valueExpr(*Call->getArgOperand(1)));
+          if (needsSignedWidthBridge(Operand, *Type)) {
+            Operand = makeExpr(CallExpr{makeExpr(IdentifierExpr{"int256"}),
+                                        {std::move(Operand)}, {}});
+          }
           return makeExpr(CallExpr{makeExpr(IdentifierExpr{std::move(*Type)}),
-                                   {valueExpr(*Call->getArgOperand(1))}, {}});
+                                   {std::move(Operand)}, {}});
         }
       }
       if (std::optional<llvm::StringRef> Operator =
@@ -3006,6 +3063,15 @@ Statement BodyBuilder::formatEventStatement(const llvm::Instruction &I,
               {}});
         } else if (Type == "uint256") {
           Args[Arg] = wordCastAddressExpr(std::move(Args[Arg]));
+          // Solidity has no implicit bool -> word conversion, and the generic
+          // (signature-not-yet-recovered) event declarations type every
+          // argument as uint256.  A bool-valued topic or data word has to be
+          // lowered to 0/1 rather than passed as a comparison result.
+          if (isBoolValuedExpr(Args[Arg])) {
+            Args[Arg] = makeExpr(ConditionalExpr{
+                std::move(Args[Arg]), makeExpr(LiteralExpr{"1", ""}),
+                makeExpr(LiteralExpr{"0", ""})});
+          }
         }
       }
     }
