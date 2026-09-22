@@ -62,7 +62,8 @@ void dumpRegionGraph(const StructuredCFG &Cfg, const MutableRegionGraph &Graph,
       continue;
     }
     llvm::errs() << "  node " << Id << " blocks=" << blockListText(Graph, Id)
-                 << " preds=";
+                 << " root=" << Node->StructuredRoot
+                 << " tblock=" << Node->TailBlock << " preds=";
     for (GraphNodeId P : Node->Preds) {
       llvm::errs() << blockListText(Graph, P) << " ";
     }
@@ -307,30 +308,17 @@ bool isFallthroughTo(const StructuredCFG &Cfg, GraphNodeId FromId,
 // one live successor -- the implicit continuation of the "if (cond) {
 // terminal }" it renders.  The caller has already checked that To's only
 // predecessor is From, so appending To to From's sequence is that continuation.
-// Only the terminal-tail case is relaxed: a node that still ends in a real
-// branch must go through the ordinary fallthrough path (its remaining edge is
-// not a fallthrough and the overlay bookkeeping expects the virtualized form).
-bool isSequenceContinuation(const StructuredCFG &Cfg, const Region &R,
-                            GraphNodeId FromId, GraphNodeId ToId,
+// The same holds for the entry node absorbing its continuation: its blocks are
+// re-homed into the merged node's StructuredRoot (which is what carries the
+// hoisted declarations), so no guard on R.Head is needed here.
+bool isSequenceContinuation(const StructuredCFG &Cfg, GraphNodeId FromId,
+                            GraphNodeId ToId,
                             const MutableRegionGraph &Graph) {
   if (isFallthroughTo(Cfg, FromId, ToId, Graph)) {
     return true;
   }
   const MutableRegionNode *From = Graph.getNode(FromId);
-  if (From == nullptr || From->Succs.size() != 1 || From->Succs[0] != ToId ||
-      From->Blocks.empty()) {
-    return false;
-  }
-  // The entry node carries the function-level declarations (BodyBuilder hoists
-  // the temp declarations into the entry block's statement list), so it keeps
-  // the ordinary fallthrough path only: absorbing it through a folded terminal
-  // arm loses those statements when the overlay re-homes the merged node.
-  if (From->Blocks.front() == R.Head) {
-    return false;
-  }
-  const CFGBlock *Tail = Cfg.getBlock(From->Blocks.back());
-  return Tail != nullptr && (Tail->Terminator == TerminatorKind::Return ||
-                             Tail->Terminator == TerminatorKind::Unreachable);
+  return From != nullptr && From->Succs.size() == 1 && From->Succs[0] == ToId;
 }
 
 bool containsBlock(const std::vector<BlockId> &Blocks, BlockId Id) {
@@ -410,7 +398,7 @@ bool reduceSequenceOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     GraphNodeId ToId = From->Succs[0];
     const MutableRegionNode *To = Graph.getNode(ToId);
     if (To == nullptr || To->Preds.size() != 1 ||
-        !isSequenceContinuation(Cfg, R, FromId, ToId, Graph)) {
+        !isSequenceContinuation(Cfg, FromId, ToId, Graph)) {
       continue;
     }
     if (R.Kind == RegionKind::NaturalLoop && !To->Blocks.empty() &&
@@ -2300,6 +2288,13 @@ BlockId firstRenderedBlock(const StructuredTree &Tree, NodeId Id) {
       Node->Block != InvalidBlockId) {
     return Node->Block;
   }
+  // A While renders its condition block before its body, so the body's first
+  // label is not the loop's entry.  Returning the condition block lets a
+  // preceding "goto <header>" be recognized as falling into the loop.
+  if (Node->Kind == StructuredNodeKind::While &&
+      Node->Block != InvalidBlockId) {
+    return Node->Block;
+  }
   for (NodeId Child : Node->Children) {
     BlockId Block = firstRenderedBlock(Tree, Child);
     if (Block != InvalidBlockId) {
@@ -2418,6 +2413,54 @@ bool containsEnterableNode(const StructuredTree &Tree, NodeId Id,
          containsEnterableNode(Tree, Node->Else, TargetedLabels) ||
          containsEnterableNode(Tree, Node->Body, TargetedLabels) ||
          containsEnterableNode(Tree, Node->Default, TargetedLabels);
+}
+
+bool subtreeContainsNode(const StructuredTree &Tree, NodeId Id, NodeId Want) {
+  if (Id == InvalidNodeId || Want == InvalidNodeId) {
+    return false;
+  }
+  if (Id == Want) {
+    return true;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  for (NodeId Child : Node->Children) {
+    if (subtreeContainsNode(Tree, Child, Want)) {
+      return true;
+    }
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    if (subtreeContainsNode(Tree, Case.Body, Want)) {
+      return true;
+    }
+  }
+  return subtreeContainsNode(Tree, Node->Then, Want) ||
+         subtreeContainsNode(Tree, Node->Else, Want) ||
+         subtreeContainsNode(Tree, Node->Body, Want) ||
+         subtreeContainsNode(Tree, Node->Default, Want);
+}
+
+void collectLabelBlocks(const StructuredTree &Tree, NodeId Id,
+                        std::set<BlockId> &Labels) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  if (Node->Kind == StructuredNodeKind::Label && Node->Block != InvalidBlockId) {
+    Labels.insert(Node->Block);
+  }
+  for (NodeId Child : Node->Children) {
+    collectLabelBlocks(Tree, Child, Labels);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    collectLabelBlocks(Tree, Case.Body, Labels);
+  }
+  collectLabelBlocks(Tree, Node->Then, Labels);
+  collectLabelBlocks(Tree, Node->Else, Labels);
+  collectLabelBlocks(Tree, Node->Body, Labels);
+  collectLabelBlocks(Tree, Node->Default, Labels);
 }
 
 void dropUnreachableAfterRenderedTransfer(StructuredNode &Node,
@@ -4121,6 +4164,19 @@ bool PhoenixStructurer::virtualizeOneEdge(const StructuredCFG &Cfg,
 
 StructuredTree PhoenixStructurer::structure(const StructuredCFG &Cfg) {
   OverlayManager Manager = RegionIdentifier::identifyOverlay(Cfg);
+  if (structDebugEnabled()) {
+    static unsigned StructureCalls = 0;
+    RegionTree Regions = Manager.visibleRegionTree();
+    llvm::errs() << "[struct-regions] call=" << StructureCalls++
+                 << " root=" << Regions.root()
+                 << " count=" << Regions.regions().size() << "\n";
+    for (const Region &Reg : Regions.regions()) {
+      llvm::errs() << "  region " << Reg.Id
+                   << " kind=" << static_cast<int>(Reg.Kind)
+                   << " head=" << Reg.Head << " blocks=" << Reg.Blocks.size()
+                   << " children=" << Reg.Children.size() << "\n";
+    }
+  }
   return RecursiveStructurer().structure(Cfg, Manager, *this);
 }
 
@@ -4210,6 +4266,17 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
   }
   RegionTree VisibleRegions = Overlay.manager()->visibleRegionTree();
 
+  if (structDebugEnabled()) {
+    static unsigned RegionCalls = 0;
+    llvm::errs() << "[struct-region] call=" << RegionCalls++
+                 << " overlay=" << Overlay.id()
+                 << " region=" << R->Id << " head=" << R->Head
+                 << " kind=" << static_cast<int>(R->Kind)
+                 << " blocks=" << R->Blocks.size()
+                 << " members=" << Overlay.manager()->members(Overlay.id()).size()
+                 << "\n";
+  }
+
   MutableRegionGraph Graph = MutableRegionGraph::build(Cfg, Overlay);
   dumpRegionGraph(Cfg, Graph, *R, "build-overlay");
 
@@ -4236,6 +4303,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
     ++Iterations;
   } while (Changed && Iterations < 1000);
 
+  dumpRegionGraph(Cfg, Graph, *R, "final-overlay");
   std::vector<GraphNodeId> FinalActive = Graph.activeNodes();
   if (FinalActive.size() == 1) {
     const MutableRegionNode *Node = Graph.getNode(FinalActive.front());
@@ -4285,7 +4353,38 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
   dropGotoIntoFollowingNode(Root, Tree);
   NodeId RootId = Tree.addNode(std::move(Root));
   RootId = wrapNaturalLoopFallback(*R, RootId, Tree);
-  cleanupStructuredGotos(Cfg, Tree, RootId);
+  if (structDebugEnabled()) {
+    std::set<BlockId> Before;
+    collectLabelBlocks(Tree, RootId, Before);
+    cleanupStructuredGotos(Cfg, Tree, RootId);
+    std::set<BlockId> After;
+    collectLabelBlocks(Tree, RootId, After);
+    for (BlockId Block : Before) {
+      if (After.count(Block) == 0) {
+        llvm::errs() << "[struct-lost-label] block=" << Block << "\n";
+      }
+    }
+    for (GraphNodeId Id : Graph.activeNodes()) {
+      const MutableRegionNode *Node = Graph.getNode(Id);
+      if (Node == nullptr) {
+        continue;
+      }
+      std::set<BlockId> RootLabels;
+      collectLabelBlocks(Tree, Node->StructuredRoot, RootLabels);
+      for (BlockId Block : Node->Blocks) {
+        if (After.count(Block) == 0) {
+          llvm::errs() << "[struct-missing-block] block=" << Block
+                       << " node=" << Id << " root=" << Node->StructuredRoot
+                       << " rootInTree="
+                       << subtreeContainsNode(Tree, RootId, Node->StructuredRoot)
+                       << " rootHasBlock=" << RootLabels.count(Block)
+                       << "\n";
+        }
+      }
+    }
+  } else {
+    cleanupStructuredGotos(Cfg, Tree, RootId);
+  }
   return RootId;
 }
 

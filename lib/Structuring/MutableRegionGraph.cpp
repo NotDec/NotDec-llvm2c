@@ -744,6 +744,36 @@ MutableRegionGraph::collapseNodes(const std::vector<GraphNodeId> &Members,
     return InvalidGraphNodeId;
   }
 
+  // Blocks is the collapsed node's layout order and Blocks.front() is treated
+  // as its entry block by the reducers and by the final assembly.  Member ids
+  // are creation order, so folding an early node into a node created later
+  // (e.g. a folded terminal arm that then absorbs its continuation) would list
+  // the successor's blocks first.  Put the member that nothing inside the set
+  // leads to first; keep id order when that is ambiguous (self-loops,
+  // diamonds, loop bodies entered from a member).
+  GraphNodeId EntryMember = InvalidGraphNodeId;
+  for (GraphNodeId Id : MemberSet) {
+    const MutableRegionNode *Node = getNode(Id);
+    if (Node == nullptr) {
+      continue;
+    }
+    bool HasMemberPred = false;
+    for (GraphNodeId Pred : Node->Preds) {
+      if (MemberSet.count(Pred) != 0 && isActive(Pred)) {
+        HasMemberPred = true;
+        break;
+      }
+    }
+    if (HasMemberPred) {
+      continue;
+    }
+    if (EntryMember != InvalidGraphNodeId) {
+      EntryMember = InvalidGraphNodeId;
+      break;
+    }
+    EntryMember = Id;
+  }
+
   std::set<GraphNodeId> Preds;
   std::set<GraphNodeId> Succs;
   std::vector<BlockId> ExternalSuccs;
@@ -752,9 +782,20 @@ MutableRegionGraph::collapseNodes(const std::vector<GraphNodeId> &Members,
   BlockId TailBlock = InvalidBlockId;
   bool FoundOutgoingTail = false;
   bool FoundBackedgeTail = false;
+  auto AppendMemberBlocks = [&](GraphNodeId Id) {
+    const MutableRegionNode *Node = getNode(Id);
+    if (Node != nullptr) {
+      Blocks.insert(Blocks.end(), Node->Blocks.begin(), Node->Blocks.end());
+    }
+  };
+  if (EntryMember != InvalidGraphNodeId) {
+    AppendMemberBlocks(EntryMember);
+  }
   for (GraphNodeId Id : MemberSet) {
     const MutableRegionNode *Node = getNode(Id);
-    Blocks.insert(Blocks.end(), Node->Blocks.begin(), Node->Blocks.end());
+    if (Id != EntryMember) {
+      AppendMemberBlocks(Id);
+    }
     for (const OverlayNodeKey &Key : Node->SourceNodes) {
       appendUniqueNodeKey(SourceNodes, Key);
     }
