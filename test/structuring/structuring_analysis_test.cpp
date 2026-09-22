@@ -1964,6 +1964,51 @@ void testPhoenixStructurerRendersElseIfScope() {
   assert(FoundElse);
 }
 
+// The guard-chain shape that inlining a Yul helper produces: block 1 either
+// returns at block 4 or continues to block 2, and block 3 falls through into
+// the same block 4, so the "terminal then" arm shares the join with the
+// fallthrough path.  reduceIfOnce folds the terminal arm into the header node,
+// whose last block is then the terminal one while its single live successor is
+// the join; reduceSequenceOnce has to accept that continuation.  When it did
+// not, the leftover edge was virtualized and the whole body degraded to gotos
+// (and the entry block's statements could be dropped from the rendered tree).
+void testTerminalArmJoinStaysStructured() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 6}));
+  Cfg.addBlock(branchBlock(1, {4, 2}));
+  Cfg.addBlock(branchBlock(2, {5, 3}));
+  Cfg.addBlock(block(3, {4}));
+
+  CFGBlock SharedReturn = block(4, {});
+  SharedReturn.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(SharedReturn));
+
+  CFGBlock InnerRevert = block(5, {});
+  InnerRevert.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(InnerRevert));
+
+  CFGBlock EntryRevert = block(6, {});
+  EntryRevert.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(EntryRevert));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+
+  // Every block must still be rendered: a fold that loses a node's body would
+  // silently drop its statements (e.g. the hoisted temp declarations).
+  for (BlockId Id = 0; Id < 7; ++Id) {
+    bool Found = false;
+    for (const StructuredNode &Node : Tree.nodes()) {
+      if (Node.Kind == StructuredNodeKind::BasicBlock && Node.Block == Id) {
+        Found = true;
+        break;
+      }
+    }
+    assert(Found);
+  }
+}
+
 void testSolidityBodyBuilderRendersVirtualBlockBodySource() {
   std::vector<std::string> Payloads = {"copy-body"};
   StructuredTree Tree;
@@ -15303,6 +15348,7 @@ int main() {
   testGotoStructurerRendersSyntheticForwarder();
   testGotoStructurerRendersSyntheticGoto();
   testPhoenixStructurerRendersElseIfScope();
+  testTerminalArmJoinStaysStructured();
   testSolidityBodyBuilderRendersVirtualBlockBodySource();
   testSolidityBodyBuilderRendersSyntheticForwarder();
   testSolidityBodyBuilderConsumesStructuredSyntheticGoto();

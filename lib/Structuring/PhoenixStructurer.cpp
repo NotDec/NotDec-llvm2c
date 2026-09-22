@@ -4,16 +4,84 @@
 #include "notdec-backends/Structuring/RecursiveStructurer.h"
 #include "notdec-backends/Structuring/RegionIdentifier.h"
 
+#include "llvm/Support/raw_ostream.h"
+
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <optional>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace notdec::backend::structuring {
 
 namespace {
+
+// The structuring layer has no other dump facility: without this trace the only
+// way to see why the output degraded to gotos is to read the rendered
+// "// block_N"/"// goto block_N" comments.  NOTDEC_STRUCT_DEBUG=1 prints every
+// successful reduction and the edge lastResortRefinement consumes.
+bool structDebugEnabled() {
+  static const bool Enabled = []() {
+    const char *Value = std::getenv("NOTDEC_STRUCT_DEBUG");
+    return Value != nullptr && Value[0] != '\0' && std::strcmp(Value, "0") != 0;
+  }();
+  return Enabled;
+}
+
+std::string blockListText(const MutableRegionGraph &Graph, GraphNodeId Id) {
+  const MutableRegionNode *Node = Graph.getNode(Id);
+  if (Node == nullptr) {
+    return "?";
+  }
+  std::string Text = "{";
+  for (std::size_t I = 0; I < Node->Blocks.size(); ++I) {
+    if (I != 0) {
+      Text += ",";
+    }
+    Text += std::to_string(Node->Blocks[I]);
+  }
+  Text += "}";
+  return Text;
+}
+
+void dumpRegionGraph(const StructuredCFG &Cfg, const MutableRegionGraph &Graph,
+                     const Region &R, const char *Stage) {
+  if (!structDebugEnabled()) {
+    return;
+  }
+  llvm::errs() << "[struct-cfg] " << Stage << " region head=" << R.Head
+               << " kind=" << static_cast<int>(R.Kind)
+               << " nodes=" << Graph.activeNodes().size() << "\n";
+  for (GraphNodeId Id : Graph.activeNodes()) {
+    const MutableRegionNode *Node = Graph.getNode(Id);
+    if (Node == nullptr) {
+      continue;
+    }
+    llvm::errs() << "  node " << Id << " blocks=" << blockListText(Graph, Id)
+                 << " preds=";
+    for (GraphNodeId P : Node->Preds) {
+      llvm::errs() << blockListText(Graph, P) << " ";
+    }
+    llvm::errs() << "succs=";
+    for (GraphNodeId S : Node->Succs) {
+      llvm::errs() << blockListText(Graph, S) << " ";
+    }
+    const CFGBlock *Tail =
+        Node->Blocks.empty() ? nullptr : Cfg.getBlock(Node->Blocks.back());
+    if (Tail != nullptr) {
+      llvm::errs() << "tail=" << Tail->Id << " term="
+                   << static_cast<int>(Tail->Terminator) << " cfgsucc=";
+      for (BlockId S : Tail->Successors) {
+        llvm::errs() << S << " ";
+      }
+    }
+    llvm::errs() << "\n";
+  }
+}
 
 StructuredNode makeControlTransfer(BlockId Target, VirtualEdgeKind Kind) {
   StructuredNode Node;
@@ -232,6 +300,39 @@ bool isFallthroughTo(const StructuredCFG &Cfg, GraphNodeId FromId,
          Block->Successors.size() == 1 && Block->Successors[0] == To->Blocks[0];
 }
 
+// reduceSequenceOnce's continuation test.  The physical fallthrough test above
+// is too strict for a node produced by reduceIfOnce's terminal-arm schemas
+// (patterns 4/5): those merge the terminal arm into the header node, so the
+// node's last block is the terminal one even though the branch keeps exactly
+// one live successor -- the implicit continuation of the "if (cond) {
+// terminal }" it renders.  The caller has already checked that To's only
+// predecessor is From, so appending To to From's sequence is that continuation.
+// Only the terminal-tail case is relaxed: a node that still ends in a real
+// branch must go through the ordinary fallthrough path (its remaining edge is
+// not a fallthrough and the overlay bookkeeping expects the virtualized form).
+bool isSequenceContinuation(const StructuredCFG &Cfg, const Region &R,
+                            GraphNodeId FromId, GraphNodeId ToId,
+                            const MutableRegionGraph &Graph) {
+  if (isFallthroughTo(Cfg, FromId, ToId, Graph)) {
+    return true;
+  }
+  const MutableRegionNode *From = Graph.getNode(FromId);
+  if (From == nullptr || From->Succs.size() != 1 || From->Succs[0] != ToId ||
+      From->Blocks.empty()) {
+    return false;
+  }
+  // The entry node carries the function-level declarations (BodyBuilder hoists
+  // the temp declarations into the entry block's statement list), so it keeps
+  // the ordinary fallthrough path only: absorbing it through a folded terminal
+  // arm loses those statements when the overlay re-homes the merged node.
+  if (From->Blocks.front() == R.Head) {
+    return false;
+  }
+  const CFGBlock *Tail = Cfg.getBlock(From->Blocks.back());
+  return Tail != nullptr && (Tail->Terminator == TerminatorKind::Return ||
+                             Tail->Terminator == TerminatorKind::Unreachable);
+}
+
 bool containsBlock(const std::vector<BlockId> &Blocks, BlockId Id) {
   return std::find(Blocks.begin(), Blocks.end(), Id) != Blocks.end();
 }
@@ -309,7 +410,7 @@ bool reduceSequenceOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     GraphNodeId ToId = From->Succs[0];
     const MutableRegionNode *To = Graph.getNode(ToId);
     if (To == nullptr || To->Preds.size() != 1 ||
-        !isFallthroughTo(Cfg, FromId, ToId, Graph)) {
+        !isSequenceContinuation(Cfg, R, FromId, ToId, Graph)) {
       continue;
     }
     if (R.Kind == RegionKind::NaturalLoop && !To->Blocks.empty() &&
@@ -365,6 +466,7 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     GraphNodeId ElseId = InvalidGraphNodeId;
     bool NegateCondition = false;
     bool HasTerminalElse = false;
+    int Pattern = 0;
 
     auto IsTerminalNode = [&](const MutableRegionNode *Node) {
       if (Node == nullptr || !Node->Succs.empty() || Node->Blocks.empty()) {
@@ -380,23 +482,27 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
         TrueNode->Succs[0] == FalseId) {
       ThenId = TrueId;
       FollowId = FalseId;
+      Pattern = 1;
     } else if (FalseNode->Preds.size() == 1 && FalseNode->Succs.size() == 1 &&
                FalseNode->Succs[0] == TrueId) {
       ThenId = FalseId;
       FollowId = TrueId;
       NegateCondition = true;
+      Pattern = 2;
     } else if (TrueNode->Preds.size() == 1 && FalseNode->Preds.size() == 1 &&
                TrueNode->Succs.size() == 1 && FalseNode->Succs.size() == 1 &&
                TrueNode->Succs[0] == FalseNode->Succs[0]) {
       ThenId = TrueId;
       ElseId = FalseId;
       FollowId = TrueNode->Succs[0];
+      Pattern = 3;
     } else if (TrueNode->Preds.size() == 1 && FalseNode->Preds.size() == 1 &&
                IsTerminalNode(TrueNode) && FalseNode->Succs.size() == 1 &&
                FalseNode->Succs[0] != HeaderId &&
                !Graph.hasEdge(FalseNode->Succs[0], HeaderId)) {
       ThenId = TrueId;
       FollowId = FalseId;
+      Pattern = 4;
     } else if (TrueNode->Preds.size() == 1 && FalseNode->Preds.size() == 1 &&
                TrueNode->Succs.size() == 1 && TrueNode->Succs[0] != HeaderId &&
                !Graph.hasEdge(TrueNode->Succs[0], HeaderId) &&
@@ -404,11 +510,13 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
       ThenId = FalseId;
       FollowId = TrueId;
       NegateCondition = true;
+      Pattern = 5;
     } else if (TrueNode->Preds.size() == 1 && FalseNode->Preds.size() == 1 &&
                IsTerminalNode(TrueNode) && IsTerminalNode(FalseNode)) {
       ThenId = TrueId;
       ElseId = FalseId;
       HasTerminalElse = true;
+      Pattern = 6;
     } else {
       continue;
     }
@@ -453,6 +561,21 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     Sequence.Children.push_back(Tree.addNode(std::move(IfNode)));
 
     NodeId Root = Tree.addNode(std::move(Sequence));
+    if (structDebugEnabled()) {
+      llvm::errs() << "[struct-if] pattern=" << Pattern
+                   << " header=" << blockListText(Graph, HeaderId)
+                   << " tail=" << Tail->Id
+                   << " then=" << blockListText(Graph, ThenId)
+                   << " else="
+                   << (ElseId == InvalidGraphNodeId
+                           ? std::string("-")
+                           : blockListText(Graph, ElseId))
+                   << " follow="
+                   << (FollowId == InvalidGraphNodeId
+                           ? std::string("-")
+                           : blockListText(Graph, FollowId))
+                   << " negate=" << NegateCondition << "\n";
+    }
     collapseNodesAndSyncOverlay(Graph, Overlay, Members, Header->Block, Root);
     return true;
   }
@@ -3867,12 +3990,24 @@ bool PhoenixStructurer::analyzeAcyclic(const StructuredCFG &Cfg,
                                        StructuredTree &Tree,
                                        RegionOverlay *Overlay) const {
   if (reduceSwitchOnce(Cfg, Graph, Regions, R, Tree, Overlay)) {
+    if (structDebugEnabled()) {
+      llvm::errs() << "[struct] reduceSwitchOnce\n";
+    }
     return true;
   }
   if (reduceSequenceOnce(Cfg, Graph, Regions, R, Tree, Overlay)) {
+    if (structDebugEnabled()) {
+      llvm::errs() << "[struct] reduceSequenceOnce\n";
+    }
     return true;
   }
-  return reduceIfOnce(Cfg, Graph, Regions, R, Tree, Overlay);
+  if (reduceIfOnce(Cfg, Graph, Regions, R, Tree, Overlay)) {
+    if (structDebugEnabled()) {
+      llvm::errs() << "[struct] reduceIfOnce\n";
+    }
+    return true;
+  }
+  return false;
 }
 
 bool PhoenixStructurer::analyzeCyclic(const StructuredCFG &Cfg,
@@ -3975,6 +4110,12 @@ bool PhoenixStructurer::virtualizeOneEdge(const StructuredCFG &Cfg,
   }
 
   const VirtualEdge &Edge = Edges.front();
+  if (structDebugEnabled()) {
+    llvm::errs() << "[struct-virt] edge " << blockListText(Graph, Edge.From)
+                 << " -> " << blockListText(Graph, Edge.To)
+                 << " (kind=" << static_cast<int>(Edge.Kind) << ")"
+                 << " candidates=" << Edges.size() << "\n";
+  }
   return installVirtualizedEdge(Cfg, R, Graph, Tree, Overlay, Edge);
 }
 
@@ -3987,10 +4128,12 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
                                           const Region &R,
                                           StructuredTree &Tree) {
   MutableRegionGraph Graph = MutableRegionGraph::build(Cfg, R);
+  dumpRegionGraph(Cfg, Graph, R, "build");
 
   unsigned Iterations = 0;
   bool Changed = false;
   Changed = preprocessRegionGraph(Cfg, R, Graph);
+  dumpRegionGraph(Cfg, Graph, R, "preprocess");
   do {
     Changed = false;
     bool HasCycle = Graph.hasCycle();
@@ -4068,10 +4211,12 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
   RegionTree VisibleRegions = Overlay.manager()->visibleRegionTree();
 
   MutableRegionGraph Graph = MutableRegionGraph::build(Cfg, Overlay);
+  dumpRegionGraph(Cfg, Graph, *R, "build-overlay");
 
   unsigned Iterations = 0;
   bool Changed = false;
   Changed = preprocessRegionGraph(Cfg, *R, Graph);
+  dumpRegionGraph(Cfg, Graph, *R, "preprocess-overlay");
   do {
     Changed = false;
     bool HasCycle = Graph.hasCycle();

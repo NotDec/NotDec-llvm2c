@@ -2709,6 +2709,51 @@ bool nameIsTaken(llvm::StringRef Name,
 
 } // namespace
 
+namespace {
+
+// NOTDEC_STRUCT_DEBUG=1 dump of the structuring result, in tree order.  The
+// rendered "// block_N" comments cannot show nodes whose statements were
+// dropped or re-nested, which is exactly what a mis-fold looks like.
+void dumpStructuredTree(const structuring::StructuredTree &Tree,
+                        structuring::NodeId Id, unsigned Depth) {
+  const structuring::StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  static const char *Kinds[] = {
+      "Sequence",   "BasicBlock", "If",       "Switch", "Label",
+      "Goto",       "Break",      "Continue", "While",  "DoWhile",
+      "InfiniteLoop", "Return",   "Unreachable"};
+  llvm::errs() << std::string(Depth * 2, ' ')
+               << Kinds[static_cast<int>(Node->Kind)];
+  if (Node->Block != structuring::InvalidBlockId) {
+    llvm::errs() << " block=" << Node->Block;
+  }
+  if (Node->Kind == structuring::StructuredNodeKind::Goto ||
+      Node->Kind == structuring::StructuredNodeKind::Break ||
+      Node->Kind == structuring::StructuredNodeKind::Continue) {
+    llvm::errs() << " target=" << Node->Target;
+  }
+  if (Node->ConditionNegated) {
+    llvm::errs() << " negated";
+  }
+  llvm::errs() << "\n";
+  for (structuring::NodeId Child : Node->Children) {
+    dumpStructuredTree(Tree, Child, Depth + 1);
+  }
+  for (structuring::NodeId Child :
+       {Node->Then, Node->Else, Node->Body, Node->Default}) {
+    if (Child != structuring::InvalidNodeId) {
+      dumpStructuredTree(Tree, Child, Depth + 1);
+    }
+  }
+  for (const structuring::StructuredSwitchCase &Case : Node->StructuredCases) {
+    dumpStructuredTree(Tree, Case.Body, Depth + 1);
+  }
+}
+
+} // namespace
+
 Block BodyBuilder::readBody(const llvm::Function &F,
                             const StorageSlotMap *StorageSlots,
                             const std::vector<std::string> *ArgumentNames,
@@ -2913,9 +2958,28 @@ Block BodyBuilder::readBody(const llvm::Function &F,
       /*SupportsPredecessorRewrite=*/true,
       /*SupportsGroupedPredecessorRewrite=*/true);
 
+  // Diagnostic A/B hook (default preserves the registered default): the
+  // Solidity render path otherwise hard-codes the structurer, so --algo cannot
+  // select it.  NOTDEC_STRUCTURER=structured-phoenix|structured-goto|sailr.
+  std::string_view StructurerName = structuring::DefaultStructurerName;
+  if (const char *EnvStructurer = std::getenv("NOTDEC_STRUCTURER");
+      EnvStructurer != nullptr && EnvStructurer[0] != '\0') {
+    StructurerName = EnvStructurer;
+  }
+  if (const char *StructDebug = std::getenv("NOTDEC_STRUCT_DEBUG");
+      StructDebug != nullptr && StructDebug[0] != '\0' &&
+      std::string(StructDebug) != "0") {
+    llvm::errs() << "[struct-fn] " << F.getName() << "\n";
+  }
   std::unique_ptr<structuring::Structurer> Structurer =
-      structuring::createStructurer(structuring::DefaultStructurerName);
+      structuring::createStructurer(StructurerName);
   StructuredTree Tree = Structurer->structure(Cfg);
+  if (const char *StructDebug = std::getenv("NOTDEC_STRUCT_DEBUG");
+      StructDebug != nullptr && StructDebug[0] != '\0' &&
+      std::string(StructDebug) != "0") {
+    llvm::errs() << "[struct-tree] " << F.getName() << "\n";
+    dumpStructuredTree(Tree, Tree.root(), 0);
+  }
   Block Result = renderStructuredBody(Tree, Payloads);
 
   if (Payloads.empty()) {
