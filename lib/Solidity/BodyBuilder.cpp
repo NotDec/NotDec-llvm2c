@@ -771,8 +771,11 @@ void renderStructuredNode(const StructuredTree &Tree,
     // with an empty continuation branch.
     std::optional<RequireStatement> ThenGuard =
         guardRevertRequire(If.Then, If.Condition);
+    // "if (cond) { body } else { revert(); }" is "require(cond); body": the
+    // guard helper negates the condition it is given, so hand it the negated
+    // condition to get the un-negated require back.
     std::optional<RequireStatement> ElseGuard =
-        guardRevertRequire(If.Else, If.Condition);
+        guardRevertRequire(If.Else, negateConditionExpr(If.Condition));
     if (ThenGuard.has_value() && !ElseGuard.has_value()) {
       Out.Statements.push_back(makeStmt(std::move(*ThenGuard)));
       if (If.Else != nullptr) {
