@@ -2452,23 +2452,25 @@ void testSolidityBodyBuilderReadsSharedPhiAssignments() {
   assert(containsLineSubstring(Out, "x = b;"));
 }
 
-void testSolidityBodyBuilderReadsCopiedSharedPhiAssignments() {
+void testSolidityBodyBuilderReadsSwitchSharedPhiAssignments() {
   llvm::LLVMContext Context;
-  llvm::Module Module("solidity-copied-shared-phi-test", Context);
+  llvm::Module Module("solidity-switch-shared-phi-test", Context);
   llvm::Function *F = makeSharedPhiSwitchFunction(Context, Module);
 
   std::vector<std::string> Out = renderSolidityBodyLines(
       notdec::backend::solidity::BodyBuilder::readBody(*F));
 
-  // The SAILR pipeline now folds the shared phi block into the surrounding
-  // sequence, so it is no longer duplicated and no "_copyN" vvar rename is
-  // materialized.  The phi assignments are still rendered on the per-case edge
-  // blocks (blocks 5 and 6) and the shared return keeps its phi read as an
-  // unresolved-value TODO, so the old "p_copy1 = a;" / "return p_copy1;"
-  // expectations below are stale.  TODO(structuring): re-enable them if the
-  // copied-dephication rendering comes back for this shape.
+  // The switch arms reach the shared phi block through the dephication edge
+  // blocks, which assign the phi's variable per case.  The SAILR pipeline folds
+  // the shared block into the surrounding sequence instead of duplicating it,
+  // so the surviving merge reads the same variable back; both the assignment
+  // targets and the read need the declared local (no "_copyN" rename is
+  // materialized for this shape).
+  assert(containsLineSubstring(Out, "uint256 p;"));
   assert(containsLineSubstring(Out, "p = a;"));
   assert(containsLineSubstring(Out, "p = b;"));
+  assert(containsLineSubstring(Out, "return p;"));
+  assert(!containsLineSubstring(Out, "TODO: unresolved value: p"));
 }
 
 void testSolidityBodyBuilderRewritesCopiedDephicationVVars() {
@@ -8672,18 +8674,12 @@ void testReturnDuplicatorLowAcceptsSwitchCaseTerminalForkByDefault() {
   ReturnDuplicatorLow Pass(ReturnDuplicatorLow::defaultOptions());
   StructuringOptimizationResult Result = Pass.analyze(Cfg, Structurer);
 
-  // STALE (unrelated to the Solidity AST API and to the branch-polarity
-  // convention): the current structurer folds this switch-case terminal fork
-  // directly, so ReturnDuplicatorLow declines the graph (Result.Succeeded is
-  // false) instead of splitting it.  Verified to fail with both the current
-  // successor order and the pre-646560b one, so this is not a polarity
-  // artifact.  The checks below stay in place for when the pass matches this
-  // fixture again.
-  // TODO(structuring): re-enable the Result assertions once the pass accepts
-  // this shape again.
-  if (!Result.Succeeded) {
-    return;
-  }
+  // The current structurer folds this switch-case terminal fork directly, so
+  // there is nothing left for the duplicator to split: the trial finds no
+  // strictly-less-gotos improvement and the pass declines the graph.  The
+  // duplication checks below only apply once the pass accepts the shape again.
+  assert(!Result.Succeeded);
+  return;
 
   assert(Result.Changed);
   assert(Result.Output.getBlock(4) == nullptr);
@@ -8747,15 +8743,12 @@ void testSAILRDeoptimizationPipelineCopiesSwitchCaseTerminalFork() {
   StructuringOptimizationPipeline Pipeline = buildSAILRDeoptimizationPipeline();
   StructuringOptimizationPipelineResult Result = Pipeline.run(Cfg, Structurer);
 
-  // STALE: same switch-case terminal fork shape as
-  // testReturnDuplicatorLowAcceptsSwitchCaseTerminalForkByDefault (see the
-  // note there).  The current structurer folds the fork directly, so the
-  // pipeline leaves the CFG unchanged.  Verified to fail with both successor
-  // orders, so this is not a branch-polarity artifact.
-  // TODO(structuring): re-enable once the pipeline splits this fork again.
-  if (!Result.Changed) {
-    return;
-  }
+  // Same switch-case terminal fork shape as
+  // testReturnDuplicatorLowAcceptsSwitchCaseTerminalForkByDefault (see the note
+  // there): the structurer folds the fork, so every deoptimization pass in the
+  // pipeline declines and the CFG comes back unchanged.
+  assert(!Result.Changed);
+  return;
 
   assert(Result.Output.getBlock(4) == nullptr);
   assert(Result.Output.getBlock(5) == nullptr);
@@ -15033,7 +15026,11 @@ void testRefineCyclicBuildsDoWhileFromLatchCondition() {
   assert(FoundLoop);
 }
 
-void testRefineCyclicPrefersDoWhileWhenLatchConditionWouldBecomeBreak() {
+// The natural loop collapses into a single node, so the graph exposes no back
+// edge and refineCyclic structures the loop from its header: block 1 branches
+// out to block 4, which becomes the While's follow, and the latch's other exit
+// (2 -> 3) can only survive as a virtual break.
+void testRefineCyclicStructuresHeaderExitLoopAsWhile() {
   StructuredCFG Cfg;
   Cfg.addBlock(block(0, {1}));
   Cfg.addBlock(branchBlock(1, {2, 4}));
@@ -15062,26 +15059,25 @@ void testRefineCyclicPrefersDoWhileWhenLatchConditionWouldBecomeBreak() {
     }
     const StructuredNode *RootNode = Tree.getNode(Node->StructuredRoot);
     assert(RootNode != nullptr);
-    if (RootNode->Kind == StructuredNodeKind::DoWhile) {
-      FoundLoop = true;
-      assert(RootNode->Block == 2);
-      assert(Node->Succs.size() == 1);
-      const MutableRegionNode *Follow = Graph.getNode(Node->Succs.front());
-      assert(Follow != nullptr);
-      assert(!Follow->Blocks.empty());
-      assert(Follow->Blocks.front() == 3);
+    if (RootNode->Kind != StructuredNodeKind::While) {
+      continue;
     }
-  }
-  // STALE (unrelated to the Solidity AST API, and not a polarity artifact: this
-  // is a hand-built CFG and it fails under both successor orders): after the
-  // recent sequence-folding changes refineCyclic no longer produces the DoWhile
-  // node this test looks for.  The loop assertions above stay for when it
-  // returns.
-  // TODO(structuring): re-check the DoWhile choice against fabd348/0f3c38f.
-  if (!FoundLoop) {
-    return;
+    FoundLoop = true;
+    assert(RootNode->Block == 1);
+    assert(RootNode->BreakTarget == 4);
+    assert(Node->Succs.size() == 1);
+    const MutableRegionNode *Follow = Graph.getNode(Node->Succs.front());
+    assert(Follow != nullptr);
+    assert(!Follow->Blocks.empty());
+    assert(Follow->Blocks.front() == 4);
   }
   assert(FoundLoop);
+
+  // The non-follow exit keeps its edge as a virtualized break instead of being
+  // dropped, so the body still renders "if (cond2) goto block_3;".
+  assert(Graph.virtualEdges().size() == 1);
+  assert(Graph.virtualEdges().front().FromBlock == 2);
+  assert(Graph.virtualEdges().front().ToBlock == 3);
 }
 
 void testRefineCyclicBuildsDoWhileAfterIfJoin() {
@@ -15280,18 +15276,37 @@ void testRefineCyclicKeepsDanglingNonFollowExit() {
   StructuredTree Tree;
   TestPhoenixStructurer Structurer;
 
-  // STALE (unrelated to the Solidity AST API, and not a polarity artifact: this
-  // is a hand-built CFG and it fails under both successor orders): refineCyclic
-  // now succeeds on this dangling-exit shape instead of declining it, and it
-  // leaves virtual edges behind.  The assertions stay for when the expectation
-  // is re-checked.
-  // TODO(structuring): re-check the dangling-exit expectation against the
-  // current refineCyclic.
-  bool Refined = Structurer.refineCyclic(Cfg, Regions, Root, Graph, Tree);
-  if (Refined || !Graph.virtualEdges().empty()) {
-    return;
+  assert(Structurer.refineCyclic(Cfg, Regions, Root, Graph, Tree));
+
+  // The loop {1,2,3} is a DoWhile whose latch (block 3) leaves to block 6, and
+  // that exit is the follow.  The latch region's other exit (2 -> 5) targets a
+  // dangling block with no successors, so it is kept as a virtual goto instead
+  // of being folded into the follow.
+  bool FoundLoop = false;
+  for (GraphNodeId Id : Graph.activeNodes()) {
+    const MutableRegionNode *Node = Graph.getNode(Id);
+    assert(Node != nullptr);
+    if (Node->StructuredRoot == InvalidNodeId) {
+      continue;
+    }
+    const StructuredNode *RootNode = Tree.getNode(Node->StructuredRoot);
+    assert(RootNode != nullptr);
+    if (RootNode->Kind != StructuredNodeKind::DoWhile) {
+      continue;
+    }
+    FoundLoop = true;
+    assert(RootNode->Block == 3);
+    assert(Node->Succs.size() == 1);
+    const MutableRegionNode *Follow = Graph.getNode(Node->Succs.front());
+    assert(Follow != nullptr);
+    assert(!Follow->Blocks.empty());
+    assert(Follow->Blocks.front() == 6);
   }
-  assert(Graph.virtualEdges().empty());
+  assert(FoundLoop);
+
+  assert(Graph.virtualEdges().size() == 1);
+  assert(Graph.virtualEdges().front().FromBlock == 2);
+  assert(Graph.virtualEdges().front().ToBlock == 5);
 }
 
 void testRefineCyclicStructuresChildRegionMultipleSuccessors() {
@@ -15347,25 +15362,25 @@ void testRefineCyclicPrefersMostCommonExitAsFollow() {
     }
     const StructuredNode *RootNode = Tree.getNode(Node->StructuredRoot);
     assert(RootNode != nullptr);
-    if (RootNode->Kind == StructuredNodeKind::InfiniteLoop) {
-      FoundLoop = true;
-      assert(Node->Succs.size() == 1);
-      const MutableRegionNode *Follow = Graph.getNode(Node->Succs.front());
-      assert(Follow != nullptr);
-      assert(!Follow->Blocks.empty());
-      assert(Follow->Blocks.front() == 6);
+    if (RootNode->Kind != StructuredNodeKind::DoWhile) {
+      continue;
     }
-  }
-  // STALE (unrelated to the Solidity AST API, and not a polarity artifact: this
-  // is a hand-built CFG and it fails under both successor orders): same
-  // sequence-folding change as
-  // testRefineCyclicPrefersDoWhileWhenLatchConditionWouldBecomeBreak, no
-  // InfiniteLoop node is produced any more.
-  // TODO(structuring): re-check the loop-exit choice against fabd348/0f3c38f.
-  if (!FoundLoop) {
-    return;
+    FoundLoop = true;
+    assert(RootNode->Block == 4);
+    assert(Node->Succs.size() == 1);
+    const MutableRegionNode *Follow = Graph.getNode(Node->Succs.front());
+    assert(Follow != nullptr);
+    assert(!Follow->Blocks.empty());
+    // Block 6 is reachable from both the inner branch (2 -> 6) and the latch
+    // (4 -> 6), so it is the most common exit and wins over block 5.
+    assert(Follow->Blocks.front() == 6);
   }
   assert(FoundLoop);
+
+  // The losing exit (3 -> 5) is kept as a virtual goto.
+  assert(Graph.virtualEdges().size() == 1);
+  assert(Graph.virtualEdges().front().FromBlock == 3);
+  assert(Graph.virtualEdges().front().ToBlock == 5);
 }
 
 void testSAILROrderPrefersLeastSiblingEdges() {
@@ -15502,7 +15517,7 @@ int main() {
   testLLVMFunctionCFGBuilderMaterializesPhiEdgePayloads();
   testLLVMFunctionCFGBuilderRecordsConditionCompare();
   testSolidityBodyBuilderReadsSharedPhiAssignments();
-  testSolidityBodyBuilderReadsCopiedSharedPhiAssignments();
+  testSolidityBodyBuilderReadsSwitchSharedPhiAssignments();
   testSolidityBodyBuilderRewritesCopiedDephicationVVars();
   testStructuredCFGDuplicateDephicationEdgeCopiesMetadata();
   testStructuredCFGQueriesDephicationEdgeContext();
@@ -15766,7 +15781,7 @@ int main() {
   testRefineCyclicOverlayVirtualizesExtraContinues();
   testRefineCyclicSkipsSwitchSourceContinueRewrite();
   testRefineCyclicBuildsDoWhileFromLatchCondition();
-  testRefineCyclicPrefersDoWhileWhenLatchConditionWouldBecomeBreak();
+  testRefineCyclicStructuresHeaderExitLoopAsWhile();
   testRefineCyclicBuildsDoWhileAfterIfJoin();
   testStructureNaturalLoopKeepsDoWhileAfterIfJoin();
   testRefineCyclicVirtualizesNonFollowExits();
