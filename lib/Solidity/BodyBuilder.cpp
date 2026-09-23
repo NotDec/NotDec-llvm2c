@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -41,6 +42,12 @@ using structuring::VVarId;
 // local variable and every later reference goes through the local's name.
 using MaterializedValueMap = std::map<const llvm::Value *, std::string>;
 
+// Phi merges are rendered through dephication variables: LLVMFunctionCFGBuilder
+// turns every incoming edge into an assignment to the phi's variable and the
+// merge reads that variable back.  This map reserves the declared local name
+// for each such phi so the assignments, the read and the declaration agree.
+using PhiValueNameMap = std::map<const llvm::Value *, std::string>;
+
 // Active contract-level slot map while one Solidity function body is being
 // built.  The Solidity backend currently reads/writes one module at a time;
 // thread_local keeps parallel backend invocations from sharing slot state.
@@ -50,6 +57,7 @@ thread_local const ParameterTypeMap *ActiveParameterTypes = nullptr;
 thread_local const std::vector<std::string> *ActiveReturnTypes = nullptr;
 thread_local const EventParamTypeMap *ActiveEventParamTypes = nullptr;
 thread_local const MaterializedValueMap *ActiveMaterializedValues = nullptr;
+thread_local const PhiValueNameMap *ActivePhiValueNames = nullptr;
 thread_local const HelperRenderMap *ActiveHelpers = nullptr;
 
 class ActiveStorageSlotsScope {
@@ -60,6 +68,7 @@ public:
                           const std::vector<std::string> *ReturnTypes,
                           const EventParamTypeMap *EventParamTypes,
                           const MaterializedValueMap *MaterializedValues,
+                          const PhiValueNameMap *PhiValueNames,
                           const HelperRenderMap *Helpers)
       : PreviousStorageSlots(ActiveStorageSlots),
         PreviousArgumentNames(ActiveArgumentNames),
@@ -67,6 +76,7 @@ public:
         PreviousReturnTypes(ActiveReturnTypes),
         PreviousEventParamTypes(ActiveEventParamTypes),
         PreviousMaterializedValues(ActiveMaterializedValues),
+        PreviousPhiValueNames(ActivePhiValueNames),
         PreviousHelpers(ActiveHelpers) {
     ActiveStorageSlots = StorageSlots;
     ActiveArgumentNames = ArgumentNames;
@@ -74,6 +84,7 @@ public:
     ActiveReturnTypes = ReturnTypes;
     ActiveEventParamTypes = EventParamTypes;
     ActiveMaterializedValues = MaterializedValues;
+    ActivePhiValueNames = PhiValueNames;
     ActiveHelpers = Helpers;
   }
 
@@ -84,6 +95,7 @@ public:
     ActiveReturnTypes = PreviousReturnTypes;
     ActiveEventParamTypes = PreviousEventParamTypes;
     ActiveMaterializedValues = PreviousMaterializedValues;
+    ActivePhiValueNames = PreviousPhiValueNames;
     ActiveHelpers = PreviousHelpers;
   }
 
@@ -94,6 +106,7 @@ private:
   const std::vector<std::string> *PreviousReturnTypes;
   const EventParamTypeMap *PreviousEventParamTypes;
   const MaterializedValueMap *PreviousMaterializedValues;
+  const PhiValueNameMap *PreviousPhiValueNames;
   const HelperRenderMap *PreviousHelpers;
 };
 
@@ -119,6 +132,22 @@ Statement commentStmt(std::string Text) {
 
 bool isIdentifierChar(char C) {
   return std::isalnum(static_cast<unsigned char>(C)) || C == '_';
+}
+
+// A name the Solidity printer can emit verbatim.  LLVM SSA names may start
+// with a digit or contain '.', and those are left to the by-name fallbacks
+// instead of being declared as locals.
+bool isIdentifierName(llvm::StringRef Name) {
+  if (Name.empty() ||
+      std::isdigit(static_cast<unsigned char>(Name.front()))) {
+    return false;
+  }
+  for (char C : Name) {
+    if (!isIdentifierChar(C)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::string copiedVVarName(llvm::StringRef SourceName, VVarId Copy) {
@@ -2145,6 +2174,14 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       return makeExpr(IdentifierExpr{It->second});
     }
   }
+  // A phi that the CFG builder turned into a dephication variable is read
+  // through its declared local, not left as an unresolved SSA name.
+  if (ActivePhiValueNames != nullptr) {
+    if (auto It = ActivePhiValueNames->find(&V);
+        It != ActivePhiValueNames->end()) {
+      return makeExpr(IdentifierExpr{It->second});
+    }
+  }
   if (std::optional<llvm::APInt> Int = constantIntValue(&V)) {
     return makeExpr(LiteralExpr{formatInteger(*Int), ""});
   }
@@ -2768,11 +2805,12 @@ Block BodyBuilder::readBody(const llvm::Function &F,
   // beginning'); doing the same keeps declarations out of branch scopes and
   // out of dephication block copies.
   MaterializedValueMap MaterializedValues;
+  PhiValueNameMap PhiValueNames;
   std::vector<std::string> HoistedNames;
   ActiveStorageSlotsScope StorageScope(StorageSlots, ArgumentNames,
                                        ParameterTypes, ReturnTypes,
                                        EventParamTypes, &MaterializedValues,
-                                       Helpers);
+                                       &PhiValueNames, Helpers);
   {
     unsigned TempCount = 0;
     for (const llvm::BasicBlock &BB : F) {
@@ -2788,6 +2826,33 @@ Block BodyBuilder::readBody(const llvm::Function &F,
         HoistedNames.push_back(std::move(Name));
       }
     }
+
+    // Each phi merge gets a dephication variable (see PhiValueNameMap).  The
+    // assignment targets and the merge's read both go through this name, so it
+    // has to be declared like a materialized temporary.  Phis whose SSA name is
+    // not a usable identifier, or that collide with an argument, a parameter or
+    // a recovered storage variable, keep the previous by-name rendering.
+    std::set<std::string> ReservedNames(HoistedNames.begin(),
+                                        HoistedNames.end());
+    for (const llvm::BasicBlock &BB : F) {
+      for (const llvm::Instruction &I : BB) {
+        const auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I);
+        if (Phi == nullptr) {
+          break;
+        }
+        if (!Phi->hasName()) {
+          continue;
+        }
+        std::string Name = Phi->getName().str();
+        if (!isIdentifierName(Name) ||
+            nameIsTaken(Name, ParameterTypes, ArgumentNames, StorageSlots) ||
+            !ReservedNames.insert(Name).second) {
+          continue;
+        }
+        HoistedNames.push_back(Name);
+        PhiValueNames.emplace(Phi, std::move(Name));
+      }
+    }
   }
   std::vector<Payload> Payloads;
   class SolidityPayloadProvider : public LLVMFunctionCFGBuilder::PayloadProvider {
@@ -2795,9 +2860,11 @@ Block BodyBuilder::readBody(const llvm::Function &F,
     SolidityPayloadProvider(std::vector<Payload> &Payloads,
                             const llvm::BasicBlock &EntryBlock,
                             const std::vector<std::string> &HoistedNames,
-                            const MaterializedValueMap &MaterializedValues)
+                            const MaterializedValueMap &MaterializedValues,
+                            const PhiValueNameMap &PhiValueNames)
         : Payloads(Payloads), EntryBlock(EntryBlock),
-          HoistedNames(HoistedNames), MaterializedValues(MaterializedValues) {}
+          HoistedNames(HoistedNames), MaterializedValues(MaterializedValues),
+          PhiValueNames(PhiValueNames) {}
 
     void collectStatements(const llvm::BasicBlock &BB,
                            std::vector<PayloadRef> &Out) override {
@@ -2909,13 +2976,17 @@ Block BodyBuilder::readBody(const llvm::Function &F,
                                 const llvm::Value &IncomingValue,
                                 llvm::StringRef PhiName,
                                 llvm::StringRef IncomingName) override {
-      (void)Phi;
       (void)IncomingValue;
+      // The target is the phi's declared dephication variable when one was
+      // reserved; otherwise keep the raw SSA name exactly as before.
+      auto Target = PhiValueNames.find(&Phi);
+      std::string TargetName =
+          Target == PhiValueNames.end() ? PhiName.str() : Target->second;
       return addPayload(
           Payloads,
           makeStmt(ExpressionStatement{
               makeExpr(AssignmentExpr{
-                  makeExpr(IdentifierExpr{PhiName.str()}), "=",
+                  makeExpr(IdentifierExpr{TargetName}), "=",
                   makeExpr(IdentifierExpr{IncomingName.str()})})}));
     }
 
@@ -2924,10 +2995,11 @@ Block BodyBuilder::readBody(const llvm::Function &F,
     const llvm::BasicBlock &EntryBlock;
     const std::vector<std::string> &HoistedNames;
     const MaterializedValueMap &MaterializedValues;
+    const PhiValueNameMap &PhiValueNames;
   };
 
   SolidityPayloadProvider Provider(Payloads, F.getEntryBlock(), HoistedNames,
-                                   MaterializedValues);
+                                   MaterializedValues, PhiValueNames);
   StructuredCFG Cfg = LLVMFunctionCFGBuilder::build(F, Provider);
   std::map<VVarId, std::string> DephicationVVarNames;
   for (const structuring::DephicationVVar &VVar : Cfg.dephicationVVars()) {
