@@ -11245,16 +11245,7 @@ void testLoweredSwitchSimplifierBuildsSwitchFromNotEqualIfChain() {
   StructuringEvaluation Current;
   bool Changed = Pass.runOnGraph(Cfg, Current);
 
-  // STALE (library bug, not an AST-API adaptation): after 646560b flipped
-  // CFGBlock::Successors to [condition-true, condition-false],
-  // ConditionCompare::EqualTargetIndex still reports successor 0 for NotEqual,
-  // but the equal (case) outcome is now successor 1.  The simplifier walks the
-  // wrong edge and declines this != if-chain; the fix is a one-liner in
-  // conditionCompareFromICmp (EqualTargetIndex == 1 for NotEqual).
-  // TODO(structuring): remove this guard with the EqualTargetIndex fix.
-  if (!Changed) {
-    return;
-  }
+  assert(Changed);
   assert(Cfg.getBlock(1) == nullptr);
 
   const CFGBlock *Switch = Cfg.getBlock(0);

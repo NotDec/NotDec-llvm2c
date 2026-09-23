@@ -158,7 +158,7 @@ conditionCompareFromICmp(const llvm::Value &V,
       .UnsignedIntegerValue = HasIntegerValue ? Constant->getZExtValue() : 0,
       .TrueTargetIndex = TrueTargetIndex,
       .EqualTargetIndex = Kind == ConditionCompareKind::NotEqual
-                              ? std::size_t{0}
+                              ? std::size_t{1}
                               : TrueTargetIndex,
       .Kind = Kind};
 }
