@@ -319,9 +319,41 @@ SourceUnit Reader::read(const llvm::Module &M,
   return Unit;
 }
 
+namespace {
+
+// The assembly prelude for the backend's low-level escapes.  Each intrinsic is
+// emitted once per contract, only when a rendered body referenced it, and stays
+// plain Solidity: an internal pure function whose body is inline assembly
+// (Yul), so the output still compiles with solc.
+Function makeIntrinsicFunction(llvm::StringRef Name) {
+  Function Fn;
+  Fn.Visibility = "internal";
+  Fn.StateMutability = "pure";
+  Block Body;
+  AssemblyStatement Asm;
+  if (Name == "__notdec_calldataload") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := calldataload(offset)";
+  } else if (Name == "__notdec_calldatasize") {
+    Fn.Name = Name.str();
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := calldatasize()";
+  } else {
+    return Fn;
+  }
+  Body.Statements.push_back(Statement{Asm});
+  Fn.Body = std::move(Body);
+  return Fn;
+}
+
+} // namespace
+
 Contract Reader::readContract(const llvm::Module &M,
                               const ::notdec::llvm2c::HTypeResult *HT) {
   Contract Result;
+  BodyBuilder::clearUsedIntrinsics();
   StorageSlotMap StorageSlots;
   readEvents(M, Result);
   EventParamTypeMap EventParamTypes;
@@ -436,6 +468,13 @@ Contract Reader::readContract(const llvm::Module &M,
     Fallback.Visibility = "public payable";
     Fallback.Body = Block{};
     Result.Functions.push_back(std::move(Fallback));
+  }
+
+  for (const std::string &Intrinsic : BodyBuilder::usedIntrinsics()) {
+    Function Prelude = makeIntrinsicFunction(Intrinsic);
+    if (!Prelude.Name.empty()) {
+      Result.Functions.push_back(std::move(Prelude));
+    }
   }
 
   return Result;

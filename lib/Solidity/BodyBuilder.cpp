@@ -60,6 +60,14 @@ thread_local const MaterializedValueMap *ActiveMaterializedValues = nullptr;
 thread_local const PhiValueNameMap *ActivePhiValueNames = nullptr;
 thread_local const HelperRenderMap *ActiveHelpers = nullptr;
 
+// Intrinsic helpers the current contract's bodies referenced.  See
+// BodyBuilder::usedIntrinsics().
+thread_local std::set<std::string> ActiveIntrinsicUses;
+
+void recordIntrinsicUse(llvm::StringRef Name) {
+  ActiveIntrinsicUses.insert(Name.str());
+}
+
 class ActiveStorageSlotsScope {
 public:
   ActiveStorageSlotsScope(const StorageSlotMap *StorageSlots,
@@ -1611,6 +1619,8 @@ std::optional<ExprPtr> annotatedAbiArgumentExpr(const llvm::Instruction &I) {
   return makeExpr(IdentifierExpr{Name});
 }
 
+bool containsBareDynamicValue(const ExprPtr &Expr);
+
 // Resolve the length word of a dynamic calldata argument (the load the pass
 // annotates at "head + 4").  The ABI tail length is a byte count, which is
 // exactly .length for bytes and string.  Dynamic arrays measure elements, so
@@ -1650,6 +1660,69 @@ std::optional<ExprPtr> annotatedAbiLengthExpr(const llvm::Instruction &I) {
     return makeExpr(MemberAccessExpr{std::move(AsBytes), "length"});
   }
   return std::nullopt;
+}
+
+// A pointer that stands for calldata byte 0: the entry/helper "%calldata"
+// argument, or the view/min-size calls EvmCalldataAccessPass inserts.
+bool isCalldataBasePointer(const llvm::Value &V) {
+  if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(&V)) {
+    return Arg->getType()->isPointerTy() &&
+           (Arg->getName() == "calldata" ||
+            (Arg->getArgNo() == 1 && Arg->getParent() != nullptr));
+  }
+  const auto *Call = llvm::dyn_cast<llvm::CallBase>(&V);
+  if (Call == nullptr) {
+    return false;
+  }
+  const llvm::Function *Callee = Call->getCalledFunction();
+  if (Callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef Name = Callee->getName();
+  return Name == "notdec_evm_calldata_view" ||
+         Name == "notdec_evm_calldata_min_size";
+}
+
+// Low-level escape: a calldata word read the pass marked raw.  The rewritten
+// shape is inttoptr(add(ptrtoint(<calldata base>), offset)); render it as the
+// __notdec_calldataload intrinsic so the value stays representable (and
+// compilable through the assembly prelude) instead of becoming unresolved.
+std::optional<ExprPtr> rawCalldataLoadExpr(const llvm::LoadInst &Load) {
+  if (!BodyBuilder::getStringMetadata(Load, "notdec.solidity.calldata.raw")
+           .has_value()) {
+    return std::nullopt;
+  }
+  const auto *IntToPtr =
+      llvm::dyn_cast<llvm::IntToPtrInst>(Load.getPointerOperand());
+  if (IntToPtr == nullptr) {
+    return std::nullopt;
+  }
+  const auto *Add =
+      llvm::dyn_cast<llvm::BinaryOperator>(IntToPtr->getOperand(0));
+  if (Add == nullptr || Add->getOpcode() != llvm::Instruction::Add) {
+    return std::nullopt;
+  }
+  const llvm::Value *Offset = nullptr;
+  for (unsigned I = 0; I < 2; ++I) {
+    const auto *BaseInt = llvm::dyn_cast<llvm::PtrToIntInst>(Add->getOperand(I));
+    if (BaseInt != nullptr && isCalldataBasePointer(*BaseInt->getOperand(0))) {
+      Offset = Add->getOperand(1 - I);
+      break;
+    }
+  }
+  if (Offset == nullptr) {
+    return std::nullopt;
+  }
+  ExprPtr OffsetExpr = valueExpr(*Offset);
+  // A word formal can shadow a dynamic ABI parameter name (both spelled
+  // "argN"): using the bare name in arithmetic/serialization is invalid
+  // Solidity.  Keep the load unresolved instead of emitting invalid code.
+  if (containsBareDynamicValue(OffsetExpr)) {
+    return std::nullopt;
+  }
+  recordIntrinsicUse("__notdec_calldataload");
+  return makeExpr(CallExpr{makeExpr(IdentifierExpr{"__notdec_calldataload"}),
+                           {std::move(OffsetExpr)}, {}});
 }
 
 bool isMsgSenderExpr(const ExprPtr &Expr) {
@@ -2363,6 +2436,14 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
                                    {std::move(Operand)}, {}});
         }
       }
+      if (Callee->getName() == "evm_calldataload") {
+        // A calldata word read the access pass did not rewrite (no calldata
+        // view in scope): keep it representable through the assembly prelude.
+        recordIntrinsicUse("__notdec_calldataload");
+        return makeExpr(
+            CallExpr{makeExpr(IdentifierExpr{"__notdec_calldataload"}),
+                     {valueExpr(*Call->getArgOperand(1))}, {}});
+      }
       if (std::optional<llvm::StringRef> Operator =
               evmShiftOperatorText(Callee->getName())) {
         constexpr unsigned Precedence = 8;
@@ -2414,6 +2495,9 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
             annotatedAbiArgumentExpr(*Load)) {
       return *Argument;
     }
+    if (std::optional<ExprPtr> Raw = rawCalldataLoadExpr(*Load)) {
+      return *Raw;
+    }
     if (std::optional<unsigned> ArgIndex = matchCalldataArgumentIndex(*Load)) {
       constexpr unsigned kRuntimeArgs = 4;
       const unsigned NameIndex = kRuntimeArgs + *ArgIndex;
@@ -2434,7 +2518,11 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
     if (ActiveArgumentNames != nullptr &&
         Arg->getArgNo() < ActiveArgumentNames->size()) {
       const std::string &Name = (*ActiveArgumentNames)[Arg->getArgNo()];
-      if (!Name.empty()) {
+      // A trailing word formal may reuse a dynamic ABI parameter's name; the
+      // bare identifier is not a word expression in that case (member accesses
+      // like ".length" are built explicitly elsewhere).
+      if (!Name.empty() &&
+          !containsBareDynamicValue(makeExpr(IdentifierExpr{Name}))) {
         return makeExpr(IdentifierExpr{Name});
       }
     }
@@ -2446,7 +2534,8 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
   // recovery fall back to TODO when such a value reaches a branch.
   std::string Name = V.hasName() ? V.getName().str() : FallbackName.str();
   if (ActiveParameterTypes != nullptr &&
-      ActiveParameterTypes->count(Name) != 0) {
+      ActiveParameterTypes->count(Name) != 0 &&
+      !containsBareDynamicValue(makeExpr(IdentifierExpr{Name}))) {
     return makeExpr(IdentifierExpr{std::move(Name)});
   }
   if (ActiveStorageSlots != nullptr) {
@@ -3149,6 +3238,12 @@ BodyBuilder::getStringMetadata(const llvm::Instruction &I,
     return std::nullopt;
   }
   return Value->getString().str();
+}
+
+void BodyBuilder::clearUsedIntrinsics() { ActiveIntrinsicUses.clear(); }
+
+const std::set<std::string> &BodyBuilder::usedIntrinsics() {
+  return ActiveIntrinsicUses;
 }
 
 std::optional<std::string>
