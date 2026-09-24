@@ -1611,6 +1611,47 @@ std::optional<ExprPtr> annotatedAbiArgumentExpr(const llvm::Instruction &I) {
   return makeExpr(IdentifierExpr{Name});
 }
 
+// Resolve the length word of a dynamic calldata argument (the load the pass
+// annotates at "head + 4").  The ABI tail length is a byte count, which is
+// exactly .length for bytes and string.  Dynamic arrays measure elements, so
+// they stay unresolved until the element width is known.
+std::optional<ExprPtr> annotatedAbiLengthExpr(const llvm::Instruction &I) {
+  std::optional<std::string> ArgumentIndex =
+      BodyBuilder::getStringMetadata(I, "notdec.solidity.calldata.length");
+  if (!ArgumentIndex.has_value()) {
+    return std::nullopt;
+  }
+  std::optional<unsigned> Parsed = parseUnsignedDecimal(*ArgumentIndex);
+  if (!Parsed.has_value() || ActiveArgumentNames == nullptr ||
+      ActiveParameterTypes == nullptr) {
+    return std::nullopt;
+  }
+  constexpr unsigned kRuntimeArgs = 4;
+  const unsigned NameIndex = kRuntimeArgs + *Parsed;
+  if (NameIndex >= ActiveArgumentNames->size()) {
+    return std::nullopt;
+  }
+  const std::string &Name = (*ActiveArgumentNames)[NameIndex];
+  if (Name.empty()) {
+    return std::nullopt;
+  }
+  auto It = ActiveParameterTypes->find(Name);
+  if (It == ActiveParameterTypes->end()) {
+    return std::nullopt;
+  }
+  if (It->second == "bytes") {
+    return makeExpr(MemberAccessExpr{makeExpr(IdentifierExpr{Name}), "length"});
+  }
+  if (It->second == "string") {
+    // string has no .length member in Solidity; the calldata byte count is
+    // bytes(s).length.
+    ExprPtr AsBytes = makeExpr(CallExpr{makeExpr(IdentifierExpr{"bytes"}),
+                                        {makeExpr(IdentifierExpr{Name})}, {}});
+    return makeExpr(MemberAccessExpr{std::move(AsBytes), "length"});
+  }
+  return std::nullopt;
+}
+
 bool isMsgSenderExpr(const ExprPtr &Expr) {
   const auto *Member =
       Expr == nullptr ? nullptr : std::get_if<MemberAccessExpr>(&Expr->Node);
@@ -1997,46 +2038,44 @@ bool payloadBlockHasRecoveryGap(const Block &Body) {
   return false;
 }
 
-bool containsIdentifierOfType(const ExprPtr &Expr, llvm::StringRef Type) {
+// A dynamic parameter (bytes/string/array) cannot stand in for a value by
+// itself, but ".length" and element/field accesses on it are word-typed and
+// valid in a condition.  Only the bare uses need the TODO fallback.
+bool containsBareDynamicValue(const ExprPtr &Expr) {
   if (Expr == nullptr || ActiveParameterTypes == nullptr) {
     return false;
   }
+  auto IsDynamic = [&](llvm::StringRef Name) {
+    auto It = ActiveParameterTypes->find(Name.str());
+    if (It == ActiveParameterTypes->end()) {
+      return false;
+    }
+    const std::string &Type = It->second;
+    return Type == "bytes" || Type == "string" ||
+           Type.find('[') != std::string::npos;
+  };
   if (const auto *Id = std::get_if<IdentifierExpr>(&Expr->Node)) {
-    auto It = ActiveParameterTypes->find(Id->Name);
-    return It != ActiveParameterTypes->end() && It->second == Type;
+    return IsDynamic(Id->Name);
   }
-  if (const auto *Member = std::get_if<MemberAccessExpr>(&Expr->Node)) {
-    return containsIdentifierOfType(Member->Base, Type);
-  }
-  if (const auto *Index = std::get_if<IndexAccessExpr>(&Expr->Node)) {
-    return containsIdentifierOfType(Index->Base, Type) ||
-           containsIdentifierOfType(Index->Index, Type);
+  if (std::get_if<MemberAccessExpr>(&Expr->Node) != nullptr ||
+      std::get_if<IndexAccessExpr>(&Expr->Node) != nullptr) {
+    return false;
   }
   if (const auto *Unary = std::get_if<UnaryExpr>(&Expr->Node)) {
-    return containsIdentifierOfType(Unary->Operand, Type);
+    return containsBareDynamicValue(Unary->Operand);
   }
   if (const auto *Binary = std::get_if<BinaryExpr>(&Expr->Node)) {
-    return containsIdentifierOfType(Binary->Left, Type) ||
-           containsIdentifierOfType(Binary->Right, Type);
+    return containsBareDynamicValue(Binary->Left) ||
+           containsBareDynamicValue(Binary->Right);
   }
   if (const auto *Cond = std::get_if<ConditionalExpr>(&Expr->Node)) {
-    return containsIdentifierOfType(Cond->Condition, Type) ||
-           containsIdentifierOfType(Cond->TrueValue, Type) ||
-           containsIdentifierOfType(Cond->FalseValue, Type);
+    return containsBareDynamicValue(Cond->Condition) ||
+           containsBareDynamicValue(Cond->TrueValue) ||
+           containsBareDynamicValue(Cond->FalseValue);
   }
   if (const auto *Assign = std::get_if<AssignmentExpr>(&Expr->Node)) {
-    return containsIdentifierOfType(Assign->Left, Type) ||
-           containsIdentifierOfType(Assign->Right, Type);
-  }
-  if (const auto *Call = std::get_if<CallExpr>(&Expr->Node)) {
-    if (containsIdentifierOfType(Call->Callee, Type)) {
-      return true;
-    }
-    for (const ExprPtr &Arg : Call->Arguments) {
-      if (containsIdentifierOfType(Arg, Type)) {
-        return true;
-      }
-    }
+    return containsBareDynamicValue(Assign->Left) ||
+           containsBareDynamicValue(Assign->Right);
   }
   return false;
 }
@@ -2363,6 +2402,12 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
         Name.empty() ? std::string("extractvalue") : Name.str()});
   }
   if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(&V)) {
+    // A dynamic argument's ABI tail length is "<arg>.length"; this also feeds
+    // the stores that build the return value, so it must run before the
+    // unresolved-load fallback.
+    if (std::optional<ExprPtr> Length = annotatedAbiLengthExpr(*Load)) {
+      return *Length;
+    }
     // Prefer the pass-provided ABI argument index: it also covers plain
     // calldata loads and helper offsets the local shape matcher cannot see.
     if (std::optional<ExprPtr> Argument =
@@ -2956,8 +3001,7 @@ Block BodyBuilder::readBody(const llvm::Function &F,
                             llvm::StringRef FallbackName) override {
       if (ExprPtr Condition = valueExpr(V)) {
         if (!containsUnresolvedValue(Condition) &&
-            !containsIdentifierOfType(Condition, "bytes") &&
-            !containsIdentifierOfType(Condition, "string")) {
+            !containsBareDynamicValue(Condition)) {
           return addPayload(Payloads, Expression{*Condition});
         }
       }
