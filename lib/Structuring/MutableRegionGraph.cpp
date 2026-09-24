@@ -173,7 +173,7 @@ static GraphNodeId firstWithoutActivePred(const MutableRegionGraph &Graph,
       return Id;
     }
   }
-  return Ids.empty() ? InvalidGraphNodeId : Ids.front();
+  return InvalidGraphNodeId;
 }
 
 static GraphNodeId firstWithoutActiveSucc(const MutableRegionGraph &Graph,
@@ -422,6 +422,10 @@ MutableRegionGraph MutableRegionGraph::build(const StructuredCFG &Cfg,
     }
   }
 
+  auto EntryIt = BlockToNode.find(R.Head);
+  if (EntryIt != BlockToNode.end()) {
+    Graph.setEntryHint(EntryIt->second);
+  }
   return Graph;
 }
 
@@ -571,6 +575,12 @@ MutableRegionGraph MutableRegionGraph::build(const StructuredCFG &Cfg,
     }
   }
 
+  auto EntryIt = BlockToNode.find(R->Head);
+  const MutableRegionNode *EntryNode =
+      EntryIt == BlockToNode.end() ? nullptr : Graph.getNode(EntryIt->second);
+  if (EntryNode != nullptr && !EntryNode->ExternalPlaceholder) {
+    Graph.setEntryHint(EntryIt->second);
+  }
   return Graph;
 }
 
@@ -883,6 +893,12 @@ MutableRegionGraphAnalysis MutableRegionGraph::analyze() const {
   }
 
   Result.Entry = firstWithoutActivePred(*this, Ids);
+  if (Result.Entry == InvalidGraphNodeId) {
+    // A natural loop has no node free of predecessors (the latch enters the
+    // head), so the id-order fallback is arbitrary; use the region entry the
+    // graph was built with.
+    Result.Entry = isActive(EntryHint) ? EntryHint : Ids.front();
+  }
   Result.Exit = firstWithoutActiveSucc(*this, Ids);
   detail::DomOverlayGraph DomOverlay =
       buildDomOverlay(*this, Ids, Result.Entry, Result.Exit);

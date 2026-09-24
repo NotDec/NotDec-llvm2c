@@ -1514,6 +1514,26 @@ void OverlayManager::setStructuredRoot(RegionId Id, NodeId RootId,
   finalizeRegionMembers(Id, RootId);
 
   OverlayNodeKey ResultNode = OverlayNodeKey::structured(RootId, Id);
+  // A child reducer that collapsed its members through replaceNodes re-pointed
+  // the shared edges entering the region at the root it produced at that time.
+  // The parent view now names the final root instead, so any edge that still
+  // carries an earlier structured key of this region matches no member and the
+  // parent graph drops it, leaving the region without its predecessor (the
+  // enclosing block then folds its remaining successor as if this region were
+  // unreachable from it).  Re-point those edges to the final root.
+  for (auto &Entry : SharedNodeSuccessors) {
+    std::vector<OverlayNodeKey> &Succs = Entry.second;
+    std::vector<OverlayNodeKey> Deduped;
+    Deduped.reserve(Succs.size());
+    for (const OverlayNodeKey &Succ : Succs) {
+      if (!(Succ == ResultNode) && Succ.isStructured() && Succ.Region == Id) {
+        appendUniqueNodeKey(Deduped, ResultNode);
+      } else {
+        appendUniqueNodeKey(Deduped, Succ);
+      }
+    }
+    Succs = std::move(Deduped);
+  }
   detachNodeEdge(ResultNode, ResultNode);
 
   RegionId ParentId = parentOf(Id);

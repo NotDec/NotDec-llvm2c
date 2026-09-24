@@ -401,6 +401,14 @@ bool reduceSequenceOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
         !isSequenceContinuation(Cfg, FromId, ToId, Graph)) {
       continue;
     }
+    // Placeholder nodes only model successors that leave this region; their
+    // blocks belong to the parent region, which still renders them from its
+    // own node.  Folding one into this region's root would render the same
+    // block twice (e.g. a natural loop absorbing the exit block that follows
+    // it once the continuation rule accepts any single live successor).
+    if (To->ExternalPlaceholder) {
+      continue;
+    }
     if (R.Kind == RegionKind::NaturalLoop && !To->Blocks.empty() &&
         To->Blocks.front() == R.Head) {
       continue;
@@ -1585,6 +1593,35 @@ void appendSourceBody(const StructuredCFG &Cfg, const MutableRegionNode &Source,
   }
 }
 
+// Whether the subtree already renders the branch of Block as an If/Switch, so
+// rebuilding the branch for a virtualized edge would emit it a second time.
+bool nodeTreeRendersBranchAt(const StructuredTree &Tree, NodeId Id,
+                             BlockId Block) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  if ((Node->Kind == StructuredNodeKind::If ||
+       Node->Kind == StructuredNodeKind::Switch) &&
+      Node->Block == Block) {
+    return true;
+  }
+  for (NodeId Child : Node->Children) {
+    if (nodeTreeRendersBranchAt(Tree, Child, Block)) {
+      return true;
+    }
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    if (nodeTreeRendersBranchAt(Tree, Case.Body, Block)) {
+      return true;
+    }
+  }
+  return nodeTreeRendersBranchAt(Tree, Node->Then, Block) ||
+         nodeTreeRendersBranchAt(Tree, Node->Else, Block) ||
+         nodeTreeRendersBranchAt(Tree, Node->Body, Block) ||
+         nodeTreeRendersBranchAt(Tree, Node->Default, Block);
+}
+
 NodeId buildVirtualizedBranchSource(const CFGBlock &Tail,
                                     const MutableRegionNode &Source,
                                     const VirtualEdge &Edge, const Region &R,
@@ -1616,6 +1653,13 @@ NodeId buildVirtualizedBranchSource(const CFGBlock &Tail,
         Tree, Source.StructuredRoot, Edge.ToBlock, RenderKind);
     if (Rewritten != InvalidNodeId) {
       return Rewritten;
+    }
+    // A terminal-arm fold already renders this branch as an If; the arm this
+    // edge virtualizes is its implicit fallthrough.  Rebuilding the branch
+    // would emit the same guard twice, so keep the root (the fallback
+    // assembly keeps the continuation when the tail still names the target).
+    if (nodeTreeRendersBranchAt(Tree, Source.StructuredRoot, Tail.Id)) {
+      return InvalidNodeId;
     }
   }
 
@@ -2105,8 +2149,12 @@ void appendFallbackNode(const StructuredCFG &Cfg, const MutableRegionNode &Node,
     if (Tail == nullptr) {
       return;
     }
+    // The root may already render the tail's branch as an If (a terminal-arm
+    // fold keeps the arm's implicit fallthrough instead of a transfer), so
+    // re-rendering the tail here would emit the same guard twice.
     if (nodeTreeContainsStructuredControl(Tree, Node.StructuredRoot) ||
-        nodeTreeContainsControlTransfer(Tree, Node.StructuredRoot)) {
+        nodeTreeContainsControlTransfer(Tree, Node.StructuredRoot) ||
+        nodeTreeRendersBranchAt(Tree, Node.StructuredRoot, Tail->Id)) {
       for (const VirtualEdge &Edge : VirtualEdges) {
         if (shouldAppendVirtualFallbackTransfer(Cfg, Node, Edge.ToBlock)) {
           appendControlTransfer(Root, Tree, Edge.ToBlock,
@@ -2808,6 +2856,51 @@ bool foldGuardedLoopSkipIntoSequence(StructuredTree &Tree, NodeId SequenceId) {
 
     StructuredNode &Sequence = Tree.nodes()[SequenceId];
     Sequence.Children = std::move(NewChildren);
+    return true;
+  }
+
+  // The same guard shape also appears with the If as a direct sibling: loop
+  // bodies assembled from fallback nodes keep the guard's label and body next
+  // to its If instead of wrapping them in a nested sequence.  Wrap the
+  // preceding siblings and the If into one sequence, then nest the loop.
+  for (unsigned IfIndex = 1; IfIndex + 2 < OldChildren.size(); ++IfIndex) {
+    const StructuredNode *IfNode = Tree.getNode(OldChildren[IfIndex]);
+    if (IfNode == nullptr || IfNode->Kind != StructuredNodeKind::If ||
+        !IfNode->Children.empty() || IfNode->Then == InvalidNodeId ||
+        IfNode->Else != InvalidNodeId) {
+      continue;
+    }
+
+    BlockId SkipTarget = InvalidBlockId;
+    if (!gotoTargetDeep(Tree, IfNode->Then, SkipTarget)) {
+      continue;
+    }
+
+    if (!startsWithStructuredLoop(Tree, OldChildren[IfIndex + 1]) ||
+        followingEntryBlock(Tree, OldChildren[IfIndex + 2]) != SkipTarget) {
+      continue;
+    }
+
+    StructuredNode FoldedIf = *IfNode;
+    FoldedIf.ConditionNegated = !FoldedIf.ConditionNegated;
+    FoldedIf.Then = buildSequenceFromRange(Tree, OldChildren, IfIndex + 1,
+                                           IfIndex + 2);
+    NodeId FoldedIfId = Tree.addNode(std::move(FoldedIf));
+
+    StructuredNode FoldedPrefix;
+    FoldedPrefix.Kind = StructuredNodeKind::Sequence;
+    FoldedPrefix.Children.insert(FoldedPrefix.Children.end(),
+                                 OldChildren.begin(),
+                                 OldChildren.begin() + IfIndex);
+    FoldedPrefix.Children.push_back(FoldedIfId);
+    NodeId FoldedPrefixId = Tree.addNode(std::move(FoldedPrefix));
+
+    std::vector<NodeId> NewChildren;
+    NewChildren.push_back(FoldedPrefixId);
+    NewChildren.insert(NewChildren.end(), OldChildren.begin() + IfIndex + 2,
+                       OldChildren.end());
+
+    Tree.nodes()[SequenceId].Children = std::move(NewChildren);
     return true;
   }
   return false;

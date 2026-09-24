@@ -295,6 +295,31 @@ unsigned treeKindCount(const StructuredTree &Tree, NodeId Id,
   return Count;
 }
 
+// Folds create replacement nodes and leave the originals in the pool, so a
+// render count has to follow the tree from the root instead of scanning
+// Tree.nodes().
+unsigned treeBlockCount(const StructuredTree &Tree, NodeId Id, BlockId Block) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return 0;
+  }
+
+  unsigned Count =
+      Node->Kind == StructuredNodeKind::BasicBlock && Node->Block == Block ? 1
+                                                                          : 0;
+  for (NodeId Child : Node->Children) {
+    Count += treeBlockCount(Tree, Child, Block);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    Count += treeBlockCount(Tree, Case.Body, Block);
+  }
+  Count += treeBlockCount(Tree, Node->Then, Block);
+  Count += treeBlockCount(Tree, Node->Else, Block);
+  Count += treeBlockCount(Tree, Node->Body, Block);
+  Count += treeBlockCount(Tree, Node->Default, Block);
+  return Count;
+}
+
 bool treeContainsBlockKind(const StructuredTree &Tree, NodeId Id,
                            StructuredNodeKind Kind, BlockId Block) {
   const StructuredNode *Node = Tree.getNode(Id);
@@ -2066,6 +2091,134 @@ void testTerminalArmJoinStaysStructured() {
       }
     }
     assert(Found);
+  }
+}
+
+// The loop shape that source-cases/002_loop_break_continue lowers to at -O2:
+// blocks 1 and 2 form a natural loop whose exits reach the follow block 3.
+// Block 3 belongs to the enclosing region, so the loop child region sees it
+// only as an external placeholder node.  Once reduceSequenceOnce accepted any
+// single live successor, the loop region's node (which by then has exactly one
+// successor, the placeholder) absorbed the placeholder and rendered block 3
+// from inside the loop's structured root while the parent region still
+// rendered its own node for block 3 -- the statement duplication that the
+// source-cases oracle rejects.
+void testNaturalLoopKeepsExternalFollow() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 3}));
+
+  // The loop header carries statements (the real case loads and tests the
+  // next value there), so the loop is a do/while whose body renders the
+  // header block instead of folding it into the while condition.
+  CFGBlock Header = branchBlock(1, {3, 2});
+  Header.Statements.push_back({41});
+  Cfg.addBlock(std::move(Header));
+
+  CFGBlock Latch = branchBlock(2, {1, 3});
+  Latch.Statements.push_back({42});
+  Cfg.addBlock(std::move(Latch));
+
+  CFGBlock Follow = block(3, {});
+  Follow.Terminator = TerminatorKind::Return;
+  Follow.Statements.push_back({43});
+  Cfg.addBlock(std::move(Follow));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+
+  // Exactly one rendering per block: the duplicate came from the loop region
+  // absorbing the placeholder that models its exit.
+  for (BlockId Id = 0; Id < 4; ++Id) {
+    assert(treeBlockCount(Tree, Tree.root(), Id) == 1);
+  }
+}
+
+// A child region can finalize through the multi-node fallback path: its
+// reducers already re-pointed the entering edges at an intermediate root, and
+// finalize then names the final root in the parent view.  When those edges were
+// not re-pointed again, the parent graph kept no edge into the region, the
+// entry block's only remaining successor was its terminal arm, and the guard
+// was dropped (the return was rendered before the loop).
+void testFinalizedChildKeepsPredecessorEdge() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+
+  CFGBlock ReturnZero = block(1, {});
+  ReturnZero.Terminator = TerminatorKind::Return;
+  ReturnZero.Statements.push_back({41});
+  Cfg.addBlock(std::move(ReturnZero));
+
+  CFGBlock Header = branchBlock(2, {4, 3});
+  Header.Statements.push_back({42});
+  Cfg.addBlock(std::move(Header));
+
+  CFGBlock Latch = branchBlock(3, {2, 4});
+  Latch.Statements.push_back({43});
+  Cfg.addBlock(std::move(Latch));
+
+  CFGBlock LoopExit = block(4, {});
+  LoopExit.Terminator = TerminatorKind::Return;
+  LoopExit.Statements.push_back({44});
+  Cfg.addBlock(std::move(LoopExit));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+  // The entry guard must stay an If; without the parent edge the loop child
+  // vanished from its successor list and the terminal arm was folded flat.
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::If) >= 1);
+
+  for (BlockId Id = 0; Id < 5; ++Id) {
+    assert(treeBlockCount(Tree, Tree.root(), Id) == 1);
+  }
+}
+
+// The guard clang emits for a while loop whose test is loop-invariant: the
+// outer loop body starts with "if (inner <= 0) skip the inner loop", where the
+// skipped target is the outer latch.  Left alone that renders as a goto over
+// the inner loop; the guard has to own the inner loop instead.
+void testGuardedInnerLoopStaysNested() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+
+  CFGBlock ReturnZero = block(1, {});
+  ReturnZero.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(ReturnZero));
+
+  CFGBlock Preheader = block(2, {3});
+  Preheader.Statements.push_back({41});
+  Cfg.addBlock(std::move(Preheader));
+
+  // The loop blocks carry statements (like the real loads and phi copies), so
+  // each one renders its own block instead of folding into a while condition.
+  CFGBlock OuterHead = branchBlock(3, {6, 4});
+  OuterHead.Statements.push_back({42});
+  Cfg.addBlock(std::move(OuterHead));
+
+  CFGBlock InnerHead = branchBlock(4, {6, 5});
+  InnerHead.Statements.push_back({43});
+  Cfg.addBlock(std::move(InnerHead));
+
+  CFGBlock InnerLatch = branchBlock(5, {4, 6});
+  InnerLatch.Statements.push_back({44});
+  Cfg.addBlock(std::move(InnerLatch));
+
+  CFGBlock OuterLatch = branchBlock(6, {3, 7});
+  OuterLatch.Statements.push_back({45});
+  Cfg.addBlock(std::move(OuterLatch));
+
+  CFGBlock Exit = block(7, {});
+  Exit.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::If) >= 1);
+
+  for (BlockId Id = 0; Id < 8; ++Id) {
+    assert(treeBlockCount(Tree, Tree.root(), Id) == 1);
   }
 }
 
@@ -15511,6 +15664,9 @@ int main() {
   testGotoStructurerRendersSyntheticGoto();
   testPhoenixStructurerRendersElseIfScope();
   testTerminalArmJoinStaysStructured();
+  testNaturalLoopKeepsExternalFollow();
+  testFinalizedChildKeepsPredecessorEdge();
+  testGuardedInnerLoopStaysNested();
   testSolidityBodyBuilderRendersVirtualBlockBodySource();
   testSolidityBodyBuilderRendersSyntheticForwarder();
   testSolidityBodyBuilderConsumesStructuredSyntheticGoto();

@@ -99,6 +99,11 @@ public:
                             BlockId RepresentativeBlock, NodeId StructuredRoot);
 
   GraphNodeId getNodeForBlock(BlockId Block) const;
+  // Region graphs are entered at the region's head, which in a natural loop
+  // still has the latch as a predecessor.  Without the hint the dominance
+  // analysis has no node without predecessors and falls back to the lowest id,
+  // which is not necessarily the head.
+  void setEntryHint(GraphNodeId Id) { EntryHint = Id; }
   MutableRegionGraphAnalysis analyze() const;
   const std::vector<VirtualEdge> &virtualEdges() const {
     return VirtualizedEdges;
@@ -109,6 +114,7 @@ private:
                       bool ExternalPlaceholder = false);
   bool isActive(GraphNodeId Id) const;
 
+  GraphNodeId EntryHint = InvalidGraphNodeId;
   std::vector<MutableRegionNode> Nodes;
   std::vector<VirtualEdge> VirtualizedEdges;
   std::vector<std::pair<std::vector<MutableRegionNode>,
