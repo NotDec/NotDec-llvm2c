@@ -3504,18 +3504,30 @@ Block BodyBuilder::readBody(const llvm::Function &F,
                                          ReservedNames));
       }
     }
-    bool Accepted = true;
-    while (Accepted) {
-      Accepted = false;
-      for (auto It = Pending.begin(); It != Pending.end();) {
-        if (!demotedSlotStoresRecovered(*It->first)) {
+    // Start with every slot addressable and drop the ones whose stores stay
+    // unresolved, propagating to a fixed point (dropping a slot taints the
+    // slots whose stores read it).  Accepting already-clean slots one by one
+    // instead would never accept the mutually dependent slots that loops
+    // produce: a loop counter's store reads the slot of the value it
+    // increments, and that slot's store reads the counter's.
+    for (const auto &Entry : Pending) {
+      DemotedValues.emplace(Entry.first, Entry.second);
+    }
+    bool Changed = true;
+    while (Changed) {
+      Changed = false;
+      for (auto It = DemotedValues.begin(); It != DemotedValues.end();) {
+        if (demotedSlotStoresRecovered(*It->first)) {
           ++It;
           continue;
         }
-        DemotedValues.emplace(It->first, It->second);
-        HoistedNames.push_back(It->second);
-        It = Pending.erase(It);
-        Accepted = true;
+        It = DemotedValues.erase(It);
+        Changed = true;
+      }
+    }
+    for (const auto &Entry : Pending) {
+      if (DemotedValues.count(Entry.first) != 0) {
+        HoistedNames.push_back(Entry.second);
       }
     }
   }
