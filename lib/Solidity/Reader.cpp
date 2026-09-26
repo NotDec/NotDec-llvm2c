@@ -340,6 +340,37 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Name = Name.str();
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := calldatasize()";
+  } else if (Name == "__notdec_mload") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := mload(offset)";
+  } else if (Name == "__notdec_msize") {
+    Fn.Name = Name.str();
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := msize()";
+  } else if (Name == "__notdec_sha3") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := keccak256(offset, size)";
+  } else if (Name == "__notdec_callvalue") {
+    Fn.Name = Name.str();
+    // Reading the call value is an environment read: solc rejects both
+    // msg.value and callvalue() in a pure function, and msg.value is only
+    // legal in a payable one, which the generated entries are not.
+    Fn.StateMutability = "view";
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := callvalue()";
+  } else if (Name == "__notdec_sload") {
+    Fn.Name = Name.str();
+    // Unlike the other escapes this one reads the state, so the helper cannot
+    // be declared pure.
+    Fn.StateMutability = "view";
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "slot", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := sload(slot)";
   } else {
     return Fn;
   }
