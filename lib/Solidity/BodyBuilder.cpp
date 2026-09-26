@@ -998,8 +998,8 @@ std::optional<ExprPtr> evmEnvBuiltinExpr(llvm::StringRef Name) {
     // msg.value is only legal in a payable function (solc 0.8), and the
     // generated entries are non-payable, so read the call value through the
     // assembly escape instead of dropping the whole expression that uses it.
-    recordIntrinsicUse("__notdec_callvalue");
-    return makeExpr(CallExpr{makeExpr(IdentifierExpr{"__notdec_callvalue"}),
+    recordIntrinsicUse("__evm_callvalue");
+    return makeExpr(CallExpr{makeExpr(IdentifierExpr{"__evm_callvalue"}),
                              {}, {}});
   }
   // Other environment builtins map to a single Solidity member access.  The
@@ -1759,7 +1759,7 @@ const llvm::Value *memoryOffsetOfPointer(const llvm::Value *Pointer) {
 
 // Low-level escape: a word read from EVM memory.  The backend does not
 // materialize memory as Solidity variables, so such a read has no high-level
-// expression, but it is still a real value; render it as the __notdec_mload
+// expression, but it is still a real value; render it as the __evm_mload
 // intrinsic instead of collapsing it to an unresolved placeholder.
 std::optional<ExprPtr> rawMemoryLoadExpr(const llvm::LoadInst &Load) {
   if (!Load.getType()->isIntegerTy(256)) {
@@ -1776,15 +1776,15 @@ std::optional<ExprPtr> rawMemoryLoadExpr(const llvm::LoadInst &Load) {
   if (containsBareDynamicValue(OffsetExpr) || containsUnresolvedValue(OffsetExpr)) {
     return std::nullopt;
   }
-  recordIntrinsicUse("__notdec_mload");
+  recordIntrinsicUse("__evm_mload");
   return makeExpr(CallExpr{
-      makeExpr(IdentifierExpr{"__notdec_mload"}),
+      makeExpr(IdentifierExpr{"__evm_mload"}),
       {wordOperandExpr(std::move(OffsetExpr), *Offset)}, {}});
 }
 
 // Low-level escape: a calldata word read the pass marked raw.  The rewritten
 // shape is inttoptr(add(ptrtoint(<calldata base>), offset)); render it as the
-// __notdec_calldataload intrinsic so the value stays representable (and
+// __evm_calldataload intrinsic so the value stays representable (and
 // compilable through the assembly prelude) instead of becoming unresolved.
 std::optional<ExprPtr> rawCalldataLoadExpr(const llvm::LoadInst &Load) {
   if (!BodyBuilder::getStringMetadata(Load, "notdec.solidity.calldata.raw")
@@ -1819,9 +1819,9 @@ std::optional<ExprPtr> rawCalldataLoadExpr(const llvm::LoadInst &Load) {
   if (containsBareDynamicValue(OffsetExpr)) {
     return std::nullopt;
   }
-  recordIntrinsicUse("__notdec_calldataload");
+  recordIntrinsicUse("__evm_calldataload");
   return makeExpr(CallExpr{
-      makeExpr(IdentifierExpr{"__notdec_calldataload"}),
+      makeExpr(IdentifierExpr{"__evm_calldataload"}),
       {wordOperandExpr(std::move(OffsetExpr), *Offset)}, {}});
 }
 
@@ -2504,9 +2504,9 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       ExprPtr SlotExpr = valueExpr(*Call->getArgOperand(0));
       if (!containsBareDynamicValue(SlotExpr) &&
           !containsUnresolvedValue(SlotExpr)) {
-        recordIntrinsicUse("__notdec_sload");
+        recordIntrinsicUse("__evm_sload");
         return makeExpr(CallExpr{
-            makeExpr(IdentifierExpr{"__notdec_sload"}),
+            makeExpr(IdentifierExpr{"__evm_sload"}),
             {wordOperandExpr(std::move(SlotExpr), *Call->getArgOperand(0))},
             {}});
       }
@@ -2519,9 +2519,9 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       if (Callee->getName() == "evm_msize") {
         // The memory handle argument is one of the four runtime pointers the
         // generated Solidity does not declare.
-        recordIntrinsicUse("__notdec_msize");
+        recordIntrinsicUse("__evm_msize");
         return makeExpr(
-            CallExpr{makeExpr(IdentifierExpr{"__notdec_msize"}), {}, {}});
+            CallExpr{makeExpr(IdentifierExpr{"__evm_msize"}), {}, {}});
       }
     }
     if (Callee != nullptr && Call->arg_size() == 3) {
@@ -2534,9 +2534,9 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
             !containsBareDynamicValue(SizeExpr) &&
             !containsUnresolvedValue(OffsetExpr) &&
             !containsUnresolvedValue(SizeExpr)) {
-          recordIntrinsicUse("__notdec_sha3");
+          recordIntrinsicUse("__evm_sha3");
           return makeExpr(CallExpr{
-              makeExpr(IdentifierExpr{"__notdec_sha3"}),
+              makeExpr(IdentifierExpr{"__evm_sha3"}),
               {wordOperandExpr(std::move(OffsetExpr), *Call->getArgOperand(1)),
                wordOperandExpr(std::move(SizeExpr), *Call->getArgOperand(2))},
               {}});
@@ -2579,9 +2579,9 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       if (Callee->getName() == "evm_calldataload") {
         // A calldata word read the access pass did not rewrite (no calldata
         // view in scope): keep it representable through the assembly prelude.
-        recordIntrinsicUse("__notdec_calldataload");
+        recordIntrinsicUse("__evm_calldataload");
         return makeExpr(CallExpr{
-            makeExpr(IdentifierExpr{"__notdec_calldataload"}),
+            makeExpr(IdentifierExpr{"__evm_calldataload"}),
             {wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
                              *Call->getArgOperand(1))},
             {}});
@@ -2992,9 +2992,9 @@ std::optional<Statement> formatStorageStoreEscape(const llvm::CallBase &Call) {
       containsBareDynamicValue(Slot) || containsBareDynamicValue(Value)) {
     return std::nullopt;
   }
-  recordIntrinsicUse("__notdec_sstore");
+  recordIntrinsicUse("__evm_sstore");
   return makeStmt(ExpressionStatement{makeExpr(CallExpr{
-      makeExpr(IdentifierExpr{"__notdec_sstore"}),
+      makeExpr(IdentifierExpr{"__evm_sstore"}),
       {std::move(Slot), std::move(Value)}, {}})});
 }
 

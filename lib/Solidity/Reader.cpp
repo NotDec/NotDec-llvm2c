@@ -331,31 +331,31 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
   Fn.StateMutability = "pure";
   Block Body;
   AssemblyStatement Asm;
-  if (Name == "__notdec_calldataload") {
+  if (Name == "__evm_calldataload") {
     Fn.Name = Name.str();
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := calldataload(offset)";
-  } else if (Name == "__notdec_calldatasize") {
+  } else if (Name == "__evm_calldatasize") {
     Fn.Name = Name.str();
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := calldatasize()";
-  } else if (Name == "__notdec_mload") {
+  } else if (Name == "__evm_mload") {
     Fn.Name = Name.str();
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := mload(offset)";
-  } else if (Name == "__notdec_msize") {
+  } else if (Name == "__evm_msize") {
     Fn.Name = Name.str();
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := msize()";
-  } else if (Name == "__notdec_sha3") {
+  } else if (Name == "__evm_sha3") {
     Fn.Name = Name.str();
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := keccak256(offset, size)";
-  } else if (Name == "__notdec_sstore") {
+  } else if (Name == "__evm_sstore") {
     Fn.Name = Name.str();
     // A storage write changes the state, so this escape keeps the default
     // (non-payable) mutability instead of the pure set above.
@@ -363,7 +363,7 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "slot", "", false});
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "sstore(slot, value)";
-  } else if (Name == "__notdec_callvalue") {
+  } else if (Name == "__evm_callvalue") {
     Fn.Name = Name.str();
     // Reading the call value is an environment read: solc rejects both
     // msg.value and callvalue() in a pure function, and msg.value is only
@@ -371,7 +371,7 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.StateMutability = "view";
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := callvalue()";
-  } else if (Name == "__notdec_sload") {
+  } else if (Name == "__evm_sload") {
     Fn.Name = Name.str();
     // Unlike the other escapes this one reads the state, so the helper cannot
     // be declared pure.

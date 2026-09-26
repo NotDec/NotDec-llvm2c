@@ -67,7 +67,7 @@ public:
   getEventName(const llvm::Instruction &I, llvm::StringRef Kind);
   static std::vector<ExprPtr> getEventTopicArguments(const llvm::Instruction &I);
   // Intrinsic helpers the rendered bodies asked for (currently the
-  // __notdec_calldataload family).  The Reader clears the set before rendering
+  // __evm_calldataload family).  The Reader clears the set before rendering
   // a contract and emits the assembly prelude for whatever the bodies used.
   static void clearUsedIntrinsics();
   static const std::set<std::string> &usedIntrinsics();
