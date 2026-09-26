@@ -355,6 +355,36 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := keccak256(offset, size)";
+  } else if (Name == "__evm_call") {
+    Fn.Name = Name.str();
+    // A call interacts with another account: the escape keeps the default
+    // (non-payable) mutability instead of the pure set above.
+    Fn.StateMutability.clear();
+    // The parameter names must not collide with Yul builtins: "gas" would
+    // resolve to the gas() builtin inside the assembly body.
+    for (const char *Param :
+         {"gasLimit", "addr", "value", "inOffset", "inSize", "outOffset",
+          "outSize"}) {
+      Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, Param, "", false});
+    }
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "ok", "", false});
+    Asm.Body = "ok := call(gasLimit, addr, value, inOffset, inSize, outOffset, "
+               "outSize)";
+  } else if (Name == "__evm_callcode" || Name == "__evm_delegatecall" ||
+             Name == "__evm_staticcall") {
+    Fn.Name = Name.str();
+    Fn.StateMutability.clear();
+    for (const char *Param :
+         {"gasLimit", "addr", "inOffset", "inSize", "outOffset", "outSize"}) {
+      Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, Param, "", false});
+    }
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "ok", "", false});
+    llvm::StringRef Builtin =
+        Name == "__evm_callcode"
+            ? "callcode"
+            : (Name == "__evm_delegatecall" ? "delegatecall" : "staticcall");
+    Asm.Body = "ok := " + Builtin.str() +
+               "(gasLimit, addr, inOffset, inSize, outOffset, outSize)";
   } else if (Name == "__evm_sstore") {
     Fn.Name = Name.str();
     // A storage write changes the state, so this escape keeps the default
@@ -715,12 +745,26 @@ std::vector<Parameter> Reader::readHelperReturns(const llvm::Function &F) {
   if (ReturnType->isVoidTy()) {
     return Result;
   }
-  if (!ReturnType->isIntegerTy(256)) {
-    // Multi-word (struct) and non-word helpers are not rendered yet; callers
-    // see an unresolved placeholder instead.
+  if (ReturnType->isIntegerTy(256)) {
+    Result.push_back(Parameter{TypeRef{"uint256"}, "ret0"});
     return Result;
   }
-  Result.push_back(Parameter{TypeRef{"uint256"}, "ret0"});
+  // A struct of words is a multi-value source function: Solidity renders it as
+  // a tuple return and the call sites destructure it (see BodyBuilder).
+  if (const auto *Struct = llvm::dyn_cast<llvm::StructType>(ReturnType)) {
+    std::vector<Parameter> Tuple;
+    for (unsigned I = 0; I < Struct->getNumElements(); ++I) {
+      if (!Struct->getElementType(I)->isIntegerTy(256)) {
+        return Result;
+      }
+      Tuple.push_back(Parameter{TypeRef{"uint256"}, "ret" + std::to_string(I)});
+    }
+    if (Tuple.size() >= 2) {
+      return Tuple;
+    }
+  }
+  // Non-word helpers are not rendered yet; callers see an unresolved
+  // placeholder instead.
   return Result;
 }
 
@@ -752,7 +796,23 @@ bool Reader::isHelperRenderCandidate(const llvm::Function &F) {
     ++Index;
   }
   const llvm::Type *ReturnType = F.getReturnType();
-  return ReturnType->isVoidTy() || ReturnType->isIntegerTy(256);
+  if (ReturnType->isVoidTy() || ReturnType->isIntegerTy(256)) {
+    return true;
+  }
+  // A struct of words is a multi-value source function: it is rendered as a
+  // Solidity tuple return and destructured at the call sites.
+  if (const auto *Struct = llvm::dyn_cast<llvm::StructType>(ReturnType)) {
+    if (Struct->getNumElements() < 2) {
+      return false;
+    }
+    for (unsigned I = 0; I < Struct->getNumElements(); ++I) {
+      if (!Struct->getElementType(I)->isIntegerTy(256)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 std::set<const llvm::Function *>
