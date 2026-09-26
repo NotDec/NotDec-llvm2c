@@ -2101,6 +2101,60 @@ bool expressionContainsUnresolvedValue(const Expression &Expr) {
 bool containsUnresolvedValue(const ExprPtr &Expr) {
   return Expr != nullptr && expressionContainsUnresolvedValue(*Expr);
 }
+
+// NOTDEC_COND_DEBUG=1 diagnostic: collect the unresolved placeholders inside a
+// rendered expression.  A condition containing one collapses to a single
+// whole-condition TODO, so without this the blocking leaf never shows up in the
+// generated source.
+void collectUnresolvedTexts(const ExprPtr &Expr,
+                            std::vector<std::string> &Out) {
+  if (Expr == nullptr) {
+    return;
+  }
+  std::visit(
+      [&Out](const auto &Node) {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, UnresolvedValueExpr> ||
+                      std::is_same_v<T, TodoConditionExpr>) {
+          Out.push_back(Node.Text);
+        } else if constexpr (std::is_same_v<T, MemberAccessExpr>) {
+          collectUnresolvedTexts(Node.Base, Out);
+        } else if constexpr (std::is_same_v<T, IndexAccessExpr>) {
+          collectUnresolvedTexts(Node.Base, Out);
+          collectUnresolvedTexts(Node.Index, Out);
+        } else if constexpr (std::is_same_v<T, IndexRangeAccessExpr>) {
+          collectUnresolvedTexts(Node.Base, Out);
+          collectUnresolvedTexts(Node.Start, Out);
+          collectUnresolvedTexts(Node.End, Out);
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          collectUnresolvedTexts(Node.Operand, Out);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+          collectUnresolvedTexts(Node.Left, Out);
+          collectUnresolvedTexts(Node.Right, Out);
+        } else if constexpr (std::is_same_v<T, ConditionalExpr>) {
+          collectUnresolvedTexts(Node.Condition, Out);
+          collectUnresolvedTexts(Node.TrueValue, Out);
+          collectUnresolvedTexts(Node.FalseValue, Out);
+        } else if constexpr (std::is_same_v<T, AssignmentExpr>) {
+          collectUnresolvedTexts(Node.Left, Out);
+          collectUnresolvedTexts(Node.Right, Out);
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+          collectUnresolvedTexts(Node.Callee, Out);
+          for (const ExprPtr &Arg : Node.Arguments) {
+            collectUnresolvedTexts(Arg, Out);
+          }
+          for (const NamedArgument &Arg : Node.NamedArguments) {
+            collectUnresolvedTexts(Arg.Value, Out);
+          }
+        } else if constexpr (std::is_same_v<T, TupleExpr> ||
+                             std::is_same_v<T, InlineArrayExpr>) {
+          for (const ExprPtr &Element : Node.Elements) {
+            collectUnresolvedTexts(Element, Out);
+          }
+        }
+      },
+      Expr->Node);
+}
 // A helper body is only emitted when every value in it could be recovered;
 // otherwise the call site keeps its explicit TODO instead of moving the same
 // unresolved value into a generated function.
@@ -3266,6 +3320,16 @@ Block BodyBuilder::readBody(const llvm::Function &F,
         if (!containsUnresolvedValue(Condition) &&
             !containsBareDynamicValue(Condition)) {
           return addPayload(Payloads, Expression{*Condition});
+        }
+        if (std::getenv("NOTDEC_COND_DEBUG") != nullptr) {
+          std::vector<std::string> Texts;
+          collectUnresolvedTexts(Condition, Texts);
+          llvm::errs() << "[condition-todo] " << llvmValueDebugName(V, FallbackName)
+                       << " <-";
+          for (const std::string &Text : Texts) {
+            llvm::errs() << " " << Text;
+          }
+          llvm::errs() << "\n";
         }
       }
       return addPayload(
