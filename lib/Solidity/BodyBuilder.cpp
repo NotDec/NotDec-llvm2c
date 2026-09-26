@@ -1807,6 +1807,47 @@ const llvm::Value *memoryOffsetOfPointer(const llvm::Value *Pointer) {
   return nullptr;
 }
 
+// MemoryBufferAnalysis rewrites a dynamic buffer's base from an EVM memory
+// address into ptrtoint(calloc(...)): a host pointer word, which neither
+// Solidity nor Yul can produce.  Render it as a stable symbolic base per
+// allocation so the offset arithmetic built on it (the free-memory-pointer
+// bookkeeping and everything derived from it) stays expressible.
+std::map<const llvm::Value *, unsigned> ActiveAllocBases;
+unsigned NextAllocBase = 0;
+
+bool isHostAllocationPointer(const llvm::Value *V) {
+  const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(V);
+  const llvm::Function *Callee =
+      Call == nullptr ? nullptr : Call->getCalledFunction();
+  if (Callee == nullptr) {
+    return false;
+  }
+  return Callee->getName() == "calloc" ||
+         Callee->getName() == "calloc_unbounded";
+}
+
+std::optional<ExprPtr> allocBaseExpr(const llvm::Value &V) {
+  const auto *PtrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(&V);
+  if (PtrToInt == nullptr ||
+      !isHostAllocationPointer(PtrToInt->getOperand(0))) {
+    return std::nullopt;
+  }
+  // The same instruction always maps to the same index, so a helper body that
+  // is re-rendered during the emittability fixed point stays identical.
+  auto It = ActiveAllocBases.find(&V);
+  unsigned Index = 0;
+  if (It == ActiveAllocBases.end()) {
+    Index = NextAllocBase++;
+    ActiveAllocBases.emplace(&V, Index);
+  } else {
+    Index = It->second;
+  }
+  recordIntrinsicUse("__evm_alloc_base");
+  return makeExpr(CallExpr{
+      makeExpr(IdentifierExpr{"__evm_alloc_base"}),
+      {makeExpr(LiteralExpr{std::to_string(Index), ""})}, {}});
+}
+
 // Low-level escape: the EVM CALL family.  Once the call data lives in memory
 // there is no high-level Solidity form for it, so the opcode is rendered through
 // the assembly prelude; the first three IR arguments are the mem/returndata/env
@@ -2592,6 +2633,10 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
         It != ActivePhiValueNames->end()) {
       return makeExpr(IdentifierExpr{It->second});
     }
+  }
+  // A rewritten dynamic-buffer base is a symbolic allocation, not a word.
+  if (std::optional<ExprPtr> AllocBase = allocBaseExpr(V)) {
+    return *AllocBase;
   }
   if (std::optional<llvm::APInt> Int = constantIntValue(&V)) {
     return makeExpr(LiteralExpr{formatInteger(*Int), ""});

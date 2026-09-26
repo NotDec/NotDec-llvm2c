@@ -385,6 +385,13 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
             : (Name == "__evm_delegatecall" ? "delegatecall" : "staticcall");
     Asm.Body = "ok := " + Builtin.str() +
                "(gasLimit, addr, inOffset, inSize, outOffset, outSize)";
+  } else if (Name == "__evm_alloc_base") {
+    Fn.Name = Name.str();
+    // Distinct symbolic bases per allocation, far above any real memory offset
+    // the recovered program uses.
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "index", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := shl(128, add(index, 1))";
   } else if (Name == "__evm_sstore") {
     Fn.Name = Name.str();
     // A storage write changes the state, so this escape keeps the default
