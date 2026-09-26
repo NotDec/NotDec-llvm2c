@@ -355,6 +355,14 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := keccak256(offset, size)";
+  } else if (Name == "__notdec_sstore") {
+    Fn.Name = Name.str();
+    // A storage write changes the state, so this escape keeps the default
+    // (non-payable) mutability instead of the pure set above.
+    Fn.StateMutability.clear();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "slot", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "sstore(slot, value)";
   } else if (Name == "__notdec_callvalue") {
     Fn.Name = Name.str();
     // Reading the call value is an environment read: solc rejects both

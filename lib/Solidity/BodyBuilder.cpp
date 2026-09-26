@@ -2974,6 +2974,30 @@ formatStorageStore(const llvm::CallBase &Call) {
       makeExpr(IdentifierExpr{Info->Name}), "=", std::move(Value)})});
 }
 
+// A raw SSTORE whose slot the contract-level recovery could not name is still
+// a real state change.  Emitting it through the escape keeps the write in the
+// output instead of dropping it silently; the operands have to be recovered
+// first, because a placeholder slot would make the escape meaningless.
+std::optional<Statement> formatStorageStoreEscape(const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr || Callee->getName() != "evm_sstore" ||
+      Call.arg_size() < 2) {
+    return std::nullopt;
+  }
+  ExprPtr Slot = wordOperandExpr(valueExpr(*Call.getArgOperand(0)),
+                                 *Call.getArgOperand(0));
+  ExprPtr Value =
+      wordOperandExpr(valueExpr(*Call.getArgOperand(1)), *Call.getArgOperand(1));
+  if (containsUnresolvedValue(Slot) || containsUnresolvedValue(Value) ||
+      containsBareDynamicValue(Slot) || containsBareDynamicValue(Value)) {
+    return std::nullopt;
+  }
+  recordIntrinsicUse("__notdec_sstore");
+  return makeStmt(ExpressionStatement{makeExpr(CallExpr{
+      makeExpr(IdentifierExpr{"__notdec_sstore"}),
+      {std::move(Slot), std::move(Value)}, {}})});
+}
+
 // EVM SELFDESTRUCT was previously dropped, which silently removed the call
 // from the generated Solidity.  The beneficiary is a word, so cast it through
 // uint160 to the address payable selfdestruct expects.
@@ -3194,6 +3218,11 @@ Block BodyBuilder::readBody(const llvm::Function &F,
             continue;
           }
           if (std::optional<Statement> Store = formatStorageStore(*Call)) {
+            Out.push_back(addPayload(Payloads, std::move(*Store)));
+            continue;
+          }
+          if (std::optional<Statement> Store =
+                  formatStorageStoreEscape(*Call)) {
             Out.push_back(addPayload(Payloads, std::move(*Store)));
             continue;
           }
