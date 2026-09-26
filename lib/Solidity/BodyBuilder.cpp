@@ -3291,6 +3291,16 @@ bool demotedSlotStoresRecovered(const llvm::Value &Slot) {
     }
     ExprPtr Value = valueExpr(*Store->getValueOperand());
     if (containsUnresolvedValue(Value) || containsBareDynamicValue(Value)) {
+      if (std::getenv("NOTDEC_SLOT_DEBUG") != nullptr) {
+        std::vector<std::string> Texts;
+        collectUnresolvedTexts(Value, Texts);
+        llvm::errs() << "[slot-taint] " << Slot.getName() << " <- "
+                     << Store->getValueOperand()->getName() << " :";
+        for (const std::string &Text : Texts) {
+          llvm::errs() << " " << Text;
+        }
+        llvm::errs() << "\n";
+      }
       return false;
     }
   }
