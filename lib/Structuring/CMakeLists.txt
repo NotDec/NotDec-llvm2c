@@ -10,6 +10,7 @@ add_library(notdec-backend-structuring STATIC
     StructuringOptimizationPass.cpp
     StructuringOptimizationPipeline.cpp
     StructuringQuality.cpp
+    RegionSimplifier.cpp
     GotoManager.cpp
     GotoStructurer.cpp
     PhoenixStructurer.cpp

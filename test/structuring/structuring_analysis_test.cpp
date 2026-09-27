@@ -4,6 +4,7 @@
 #include "notdec-backends/Structuring/LLVMFunctionCFGBuilder.h"
 #include "notdec-backends/Structuring/PhoenixStructurer.h"
 #include "notdec-backends/Structuring/RecursiveStructurer.h"
+#include "notdec-backends/Structuring/RegionSimplifier.h"
 #include "notdec-backends/Structuring/RegionIdentifier.h"
 #include "notdec-backends/Structuring/RegionOverlay.h"
 #include "notdec-backends/Structuring/SAILRDeoptimization.h"
@@ -15732,6 +15733,262 @@ void testSAILRImprovePhoenixFlagFollowsConstructor() {
   assert(!Disabled.useImprovedCyclicSchemas());
 }
 
+// R1 of the region simplifier layer: the shape recursive structuring leaves
+// behind when a conditionally skipped tail sits between the If and the goto
+// target.  The tree mirrors 0870's dump -- the tail hangs one Sequence level
+// above the If, and the target's label starts the next sibling subtree.
+void testRegionSimplifierMovesSkippedTailIntoBranch() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+  CFGBlock Tail = block(2, {1});
+  Tail.Statements.push_back({41});
+  Cfg.addBlock(std::move(Tail));
+  CFGBlock Target = block(1, {});
+  Target.Terminator = TerminatorKind::Return;
+  Target.Statements.push_back({42});
+  Cfg.addBlock(std::move(Target));
+
+  StructuredTree Tree;
+  StructuredNode Goto;
+  Goto.Kind = StructuredNodeKind::Goto;
+  Goto.Target = 1;
+  NodeId GotoId = Tree.addNode(std::move(Goto));
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Block = 0;
+  IfNode.Then = GotoId;
+  NodeId IfId = Tree.addNode(std::move(IfNode));
+
+  StructuredNode Inner;
+  Inner.Kind = StructuredNodeKind::Sequence;
+  Inner.Children.push_back(IfId);
+  NodeId InnerId = Tree.addNode(std::move(Inner));
+
+  StructuredNode TailLabel;
+  TailLabel.Kind = StructuredNodeKind::Label;
+  TailLabel.Block = 2;
+  NodeId TailLabelId = Tree.addNode(std::move(TailLabel));
+
+  StructuredNode TailBlock;
+  TailBlock.Kind = StructuredNodeKind::BasicBlock;
+  TailBlock.Block = 2;
+  TailBlock.Statements.push_back({41});
+  NodeId TailBlockId = Tree.addNode(std::move(TailBlock));
+
+  StructuredNode TailSeq;
+  TailSeq.Kind = StructuredNodeKind::Sequence;
+  TailSeq.Children = {InnerId, TailLabelId, TailBlockId};
+  NodeId TailSeqId = Tree.addNode(std::move(TailSeq));
+
+  StructuredNode TargetLabel;
+  TargetLabel.Kind = StructuredNodeKind::Label;
+  TargetLabel.Block = 1;
+  NodeId TargetLabelId = Tree.addNode(std::move(TargetLabel));
+
+  StructuredNode TargetBlock;
+  TargetBlock.Kind = StructuredNodeKind::BasicBlock;
+  TargetBlock.Block = 1;
+  NodeId TargetBlockId = Tree.addNode(std::move(TargetBlock));
+
+  StructuredNode TargetSeq;
+  TargetSeq.Kind = StructuredNodeKind::Sequence;
+  TargetSeq.Children = {TargetLabelId, TargetBlockId};
+  NodeId TargetSeqId = Tree.addNode(std::move(TargetSeq));
+
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {TailSeqId, TargetSeqId};
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
+  assert(runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+
+  // The tail moved into the branch and the condition flipped, so the rendered
+  // form becomes "if (cond) { T } X:".
+  const StructuredNode *RewrittenIf = Tree.getNode(IfId);
+  assert(RewrittenIf != nullptr);
+  assert(RewrittenIf->Kind == StructuredNodeKind::If);
+  assert(RewrittenIf->ConditionNegated);
+  assert(RewrittenIf->Children.empty());
+  assert(RewrittenIf->Else == InvalidNodeId);
+  const StructuredNode *Then = Tree.getNode(RewrittenIf->Then);
+  assert(Then != nullptr && Then->Kind == StructuredNodeKind::Sequence);
+  assert(Then->Children.size() == 2);
+  assert(Then->Children.front() == TailLabelId);
+  assert(Then->Children.back() == TailBlockId);
+
+  // The target's label stays right after the If.
+  const StructuredNode *RootNode = Tree.getNode(Tree.root());
+  assert(RootNode != nullptr);
+  assert(std::find(RootNode->Children.begin(), RootNode->Children.end(),
+                   TargetSeqId) != RootNode->Children.end());
+  const StructuredNode *TargetSeqNode = Tree.getNode(TargetSeqId);
+  assert(TargetSeqNode != nullptr && !TargetSeqNode->Children.empty());
+  assert(TargetSeqNode->Children.front() == TargetLabelId);
+}
+
+// The same shape with a second predecessor into the tail entry: moving the tail
+// would change that path, so the rule has to decline without touching the tree.
+void testRegionSimplifierKeepsSharedSkippedTail() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+  Cfg.addBlock(branchBlock(3, {2}));
+  CFGBlock Tail = block(2, {1});
+  Tail.Statements.push_back({41});
+  Cfg.addBlock(std::move(Tail));
+  CFGBlock Target = block(1, {});
+  Target.Terminator = TerminatorKind::Return;
+  Target.Statements.push_back({42});
+  Cfg.addBlock(std::move(Target));
+
+  StructuredTree Tree;
+  StructuredNode Goto;
+  Goto.Kind = StructuredNodeKind::Goto;
+  Goto.Target = 1;
+  NodeId GotoId = Tree.addNode(std::move(Goto));
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Block = 0;
+  IfNode.Then = GotoId;
+  NodeId IfId = Tree.addNode(std::move(IfNode));
+
+  StructuredNode Inner;
+  Inner.Kind = StructuredNodeKind::Sequence;
+  Inner.Children.push_back(IfId);
+  NodeId InnerId = Tree.addNode(std::move(Inner));
+
+  StructuredNode TailLabel;
+  TailLabel.Kind = StructuredNodeKind::Label;
+  TailLabel.Block = 2;
+  NodeId TailLabelId = Tree.addNode(std::move(TailLabel));
+
+  StructuredNode TailBlock;
+  TailBlock.Kind = StructuredNodeKind::BasicBlock;
+  TailBlock.Block = 2;
+  TailBlock.Statements.push_back({41});
+  NodeId TailBlockId = Tree.addNode(std::move(TailBlock));
+
+  StructuredNode TailSeq;
+  TailSeq.Kind = StructuredNodeKind::Sequence;
+  TailSeq.Children = {InnerId, TailLabelId, TailBlockId};
+  NodeId TailSeqId = Tree.addNode(std::move(TailSeq));
+
+  StructuredNode TargetLabel;
+  TargetLabel.Kind = StructuredNodeKind::Label;
+  TargetLabel.Block = 1;
+  NodeId TargetLabelId = Tree.addNode(std::move(TargetLabel));
+
+  StructuredNode TargetBlock;
+  TargetBlock.Kind = StructuredNodeKind::BasicBlock;
+  TargetBlock.Block = 1;
+  NodeId TargetBlockId = Tree.addNode(std::move(TargetBlock));
+
+  StructuredNode TargetSeq;
+  TargetSeq.Kind = StructuredNodeKind::Sequence;
+  TargetSeq.Children = {TargetLabelId, TargetBlockId};
+  NodeId TargetSeqId = Tree.addNode(std::move(TargetSeq));
+
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {TailSeqId, TargetSeqId};
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  assert(!runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
+
+  const StructuredNode *KeptIf = Tree.getNode(IfId);
+  assert(KeptIf != nullptr);
+  assert(KeptIf->Then == GotoId);
+  assert(!KeptIf->ConditionNegated);
+  const StructuredNode *TailSeqNode = Tree.getNode(TailSeqId);
+  assert(TailSeqNode != nullptr && TailSeqNode->Children.size() == 3);
+  assert(TailSeqNode->Children[1] == TailLabelId);
+  assert(TailSeqNode->Children[2] == TailBlockId);
+}
+
+// The mirrored arm: the goto sits in Else with an empty then arm ("if (c) {}
+// else { goto X }"), so the condition stays as it is when the tail moves into
+// the then arm.
+void testRegionSimplifierMovesTailFromElseBranch() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+  CFGBlock Tail = block(2, {1});
+  Tail.Statements.push_back({41});
+  Cfg.addBlock(std::move(Tail));
+  CFGBlock Target = block(1, {});
+  Target.Terminator = TerminatorKind::Return;
+  Target.Statements.push_back({42});
+  Cfg.addBlock(std::move(Target));
+
+  StructuredTree Tree;
+  StructuredNode Goto;
+  Goto.Kind = StructuredNodeKind::Goto;
+  Goto.Target = 1;
+  NodeId GotoId = Tree.addNode(std::move(Goto));
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Block = 0;
+  IfNode.Else = GotoId;
+  NodeId IfId = Tree.addNode(std::move(IfNode));
+
+  StructuredNode Inner;
+  Inner.Kind = StructuredNodeKind::Sequence;
+  Inner.Children.push_back(IfId);
+  NodeId InnerId = Tree.addNode(std::move(Inner));
+
+  StructuredNode TailLabel;
+  TailLabel.Kind = StructuredNodeKind::Label;
+  TailLabel.Block = 2;
+  NodeId TailLabelId = Tree.addNode(std::move(TailLabel));
+
+  StructuredNode TailBlock;
+  TailBlock.Kind = StructuredNodeKind::BasicBlock;
+  TailBlock.Block = 2;
+  TailBlock.Statements.push_back({41});
+  NodeId TailBlockId = Tree.addNode(std::move(TailBlock));
+
+  StructuredNode TailSeq;
+  TailSeq.Kind = StructuredNodeKind::Sequence;
+  TailSeq.Children = {InnerId, TailLabelId, TailBlockId};
+  NodeId TailSeqId = Tree.addNode(std::move(TailSeq));
+
+  StructuredNode TargetLabel;
+  TargetLabel.Kind = StructuredNodeKind::Label;
+  TargetLabel.Block = 1;
+  NodeId TargetLabelId = Tree.addNode(std::move(TargetLabel));
+
+  StructuredNode TargetBlock;
+  TargetBlock.Kind = StructuredNodeKind::BasicBlock;
+  TargetBlock.Block = 1;
+  NodeId TargetBlockId = Tree.addNode(std::move(TargetBlock));
+
+  StructuredNode TargetSeq;
+  TargetSeq.Kind = StructuredNodeKind::Sequence;
+  TargetSeq.Children = {TargetLabelId, TargetBlockId};
+  NodeId TargetSeqId = Tree.addNode(std::move(TargetSeq));
+
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {TailSeqId, TargetSeqId};
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  assert(runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+
+  const StructuredNode *RewrittenIf = Tree.getNode(IfId);
+  assert(RewrittenIf != nullptr);
+  assert(!RewrittenIf->ConditionNegated);
+  assert(RewrittenIf->Else == InvalidNodeId);
+  const StructuredNode *Then = Tree.getNode(RewrittenIf->Then);
+  assert(Then != nullptr && Then->Children.size() == 2);
+  assert(Then->Children.front() == TailLabelId);
+  assert(Then->Children.back() == TailBlockId);
+}
+
 } // namespace
 
 int main() {
@@ -16053,5 +16310,8 @@ int main() {
   testSAILROrderPrefersMostPostDominators();
   testSAILROrderPrefersReturnTargetTieBreak();
   testSAILRImprovePhoenixFlagFollowsConstructor();
+  testRegionSimplifierMovesSkippedTailIntoBranch();
+  testRegionSimplifierKeepsSharedSkippedTail();
+  testRegionSimplifierMovesTailFromElseBranch();
   return 0;
 }

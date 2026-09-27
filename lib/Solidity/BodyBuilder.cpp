@@ -1,6 +1,7 @@
 #include "notdec-backends/Core/ValueUseAnalysis.h"
 #include "notdec-backends/Solidity/BodyBuilder.h"
 #include "notdec-backends/Structuring/LLVMFunctionCFGBuilder.h"
+#include "notdec-backends/Structuring/RegionSimplifier.h"
 #include "notdec-backends/Structuring/StructuralKey.h"
 #include "notdec-backends/Structuring/StructurerRegistry.h"
 
@@ -3953,6 +3954,7 @@ Block BodyBuilder::readBody(const llvm::Function &F,
   std::unique_ptr<structuring::Structurer> Structurer =
       structuring::createStructurer(StructurerName);
   StructuredTree Tree = Structurer->structure(Cfg);
+  structuring::runRegionSimplifiers(Cfg, Tree, Tree.root());
   if (const char *StructDebug = std::getenv("NOTDEC_STRUCT_DEBUG");
       StructDebug != nullptr && StructDebug[0] != '\0' &&
       std::string(StructDebug) != "0") {
