@@ -277,6 +277,14 @@ public:
     return DephicationIncomings;
   }
   PayloadId payloadOrigin(PayloadId Id) const;
+  // A structural key per payload, when the renderer can supply one (see
+  // StructuralKey.h), plus the equivalence the deoptimization passes should
+  // use: two payloads denote the same computation when they share an origin
+  // (an exact copy) or a structural key.  Keys are optional, so a renderer that
+  // does not provide them keeps the previous origin-only behaviour.
+  void setPayloadKey(PayloadId Id, std::size_t Key);
+  std::optional<std::size_t> payloadKey(PayloadId Id) const;
+  bool samePayloadSemantics(PayloadRef Lhs, PayloadRef Rhs) const;
   std::optional<ConditionCompare>
   conditionCompare(PayloadRef Condition) const;
   DephicationEdgeContext dephicationEdgeContext(BlockId EdgeBlock) const;
@@ -357,6 +365,7 @@ private:
   std::vector<DephicationVVar> DephicationVVars;
   std::vector<DephicationIncoming> DephicationIncomings;
   PayloadMaterializeHook MaterializeHook;
+  std::map<PayloadId, std::size_t> PayloadKeys;
   PayloadMaterializeResultHook MaterializeResultHook;
   bool MaterializeHookSupportsPredecessorRewrite = false;
   bool MaterializeHookSupportsGroupedPredecessorRewrite = false;

@@ -16,8 +16,13 @@ bool containsBlock(const std::vector<BlockId> &Blocks, BlockId Id) {
   return std::find(Blocks.begin(), Blocks.end(), Id) != Blocks.end();
 }
 
+// Angr's deoptimization passes compare decompiled IR structurally (a copy of a
+// guard has to match the original even though its SSA names differ).  Origin
+// identity only covers exact copies, so the comparison consults the renderer's
+// structural keys when it has them and keeps the old behaviour when it does
+// not.
 bool samePayload(const StructuredCFG &Graph, PayloadRef Lhs, PayloadRef Rhs) {
-  return Graph.payloadOrigin(Lhs.Id) == Graph.payloadOrigin(Rhs.Id);
+  return Graph.samePayloadSemantics(Lhs, Rhs);
 }
 
 bool samePayloads(const StructuredCFG &Graph,

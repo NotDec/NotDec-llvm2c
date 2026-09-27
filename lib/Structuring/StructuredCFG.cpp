@@ -307,6 +307,27 @@ PayloadId StructuredCFG::payloadOrigin(PayloadId Id) const {
   return It->second;
 }
 
+void StructuredCFG::setPayloadKey(PayloadId Id, std::size_t Key) {
+  PayloadKeys[Id] = Key;
+}
+
+std::optional<std::size_t> StructuredCFG::payloadKey(PayloadId Id) const {
+  auto It = PayloadKeys.find(Id);
+  if (It == PayloadKeys.end()) {
+    return std::nullopt;
+  }
+  return It->second;
+}
+
+bool StructuredCFG::samePayloadSemantics(PayloadRef Lhs, PayloadRef Rhs) const {
+  if (payloadOrigin(Lhs.Id) == payloadOrigin(Rhs.Id)) {
+    return true;
+  }
+  std::optional<std::size_t> LKey = payloadKey(Lhs.Id);
+  std::optional<std::size_t> RKey = payloadKey(Rhs.Id);
+  return LKey.has_value() && RKey.has_value() && *LKey == *RKey;
+}
+
 std::optional<ConditionCompare>
 StructuredCFG::conditionCompare(PayloadRef Condition) const {
   if (!Condition.isValid()) {

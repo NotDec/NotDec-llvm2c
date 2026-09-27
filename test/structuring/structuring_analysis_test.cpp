@@ -4163,6 +4163,24 @@ void testStructuredCFGCreateSyntheticBlock() {
 // names must not matter, commutative operands must be canonical, and constant
 // operations must fold, otherwise two inlined copies of one guard keep their
 // distinct forms and no deoptimization pass can match them.
+// The deoptimization passes ask "do these two payloads denote one
+// computation?"; a structural key answers it for copies whose SSA names (and
+// therefore whose origins) differ.
+void testStructuralPayloadEquivalence() {
+  StructuredCFG Cfg;
+  Cfg.setPayloadKey(7, 0x1111);
+  Cfg.setPayloadKey(8, 0x1111);
+  Cfg.setPayloadKey(9, 0x2222);
+  assert(Cfg.samePayloadSemantics({7}, {7}) &&
+         "a payload is equivalent to itself");
+  assert(Cfg.samePayloadSemantics({7}, {8}) &&
+         "equal structural keys must be equivalent");
+  assert(!Cfg.samePayloadSemantics({7}, {9}) &&
+         "different structural keys must not be equivalent");
+  assert(!Cfg.samePayloadSemantics({7}, {10}) &&
+         "without a key the comparison falls back to origin identity");
+}
+
 void testStructuralKeyIgnoresNamesAndCanonicalizes() {
   llvm::LLVMContext Context;
   std::unique_ptr<llvm::Module> Module =
@@ -15825,6 +15843,7 @@ int main() {
   testDuplicationReverterMergesGotoRelatedLinearRegionTail();
   testDuplicationReverterMergesGotoRelatedLinearRegionTailWithCopiedPrefix();
   testDuplicationReverterSkipsGotoRelatedLinearTailWithoutHint();
+  testStructuralPayloadEquivalence();
   testStructuralKeyIgnoresNamesAndCanonicalizes();
   testLLVMFunctionComparatorIsUsable();
   testCrossJumpReverterDuplicatesLinearGotoTarget();
