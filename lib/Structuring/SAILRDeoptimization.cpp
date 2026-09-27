@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <memory>
@@ -11,6 +13,22 @@
 
 namespace notdec::backend::structuring {
 namespace {
+
+// NOTDEC_DEOPT_DEBUG=1 diagnostics: why a deoptimization candidate was
+// rejected.  A pass that silently declines every candidate is invisible in the
+// output, so the rejections have to be countable to aim the next fix.
+bool deoptDebugEnabled() {
+  static const bool Enabled = std::getenv("NOTDEC_DEOPT_DEBUG") != nullptr;
+  return Enabled;
+}
+
+void deoptReject(const char *Pass, const char *Reason, BlockId Block) {
+  if (!deoptDebugEnabled()) {
+    return;
+  }
+  std::fprintf(stderr, "[deopt-reject] %s %s block=%u\n", Pass, Reason,
+               static_cast<unsigned>(Block));
+}
 
 bool containsBlock(const std::vector<BlockId> &Blocks, BlockId Id) {
   return std::find(Blocks.begin(), Blocks.end(), Id) != Blocks.end();
@@ -3839,6 +3857,7 @@ GotoManager ReturnDuplicatorLow::getNewGotos(
 bool ReturnDuplicatorLow::runOnGraph(StructuredCFG &Graph,
                                      const StructuringEvaluation &Current) {
   if (Graph.blocks().size() > MaxFunctionBlocks) {
+    deoptReject("ReturnDuplicatorLow", "function-too-large", InvalidBlockId);
     return false;
   }
 
@@ -3851,10 +3870,12 @@ bool ReturnDuplicatorLow::runOnGraph(StructuredCFG &Graph,
     ReturnRegion Region =
         findLinearReturnRegion(Graph, Block.Id, AllowBranchReturnRegion);
     if (Region.Head == InvalidBlockId) {
+      deoptReject("ReturnDuplicatorLow", "no-return-region", Block.Id);
       continue;
     }
     std::vector<BlockId> Preds = externalPredecessorsOf(Graph, Region);
     if (!hasMultipleLogicalPredecessors(Graph, Preds, Region.Head)) {
+      deoptReject("ReturnDuplicatorLow", "single-predecessor", Block.Id);
       continue;
     }
     Regions.emplace(Region.Head, std::move(Region));
@@ -3865,11 +3886,13 @@ bool ReturnDuplicatorLow::runOnGraph(StructuredCFG &Graph,
     const ReturnRegion &Region = Entry.second;
     if (statementCountInRegion(Graph, Region) > MaxDuplicatedStatements ||
         callCountInRegion(Graph, Region) > MaxDuplicatedCalls) {
+      deoptReject("ReturnDuplicatorLow", "region-budget", Entry.first);
       continue;
     }
 
     std::vector<BlockId> CurrentPreds = externalPredecessorsOf(Graph, Region);
     if (!hasMultipleLogicalPredecessors(Graph, CurrentPreds, Region.Head)) {
+      deoptReject("ReturnDuplicatorLow", "single-predecessor-reread", Entry.first);
       continue;
     }
     std::vector<BlockId> GotoPreds;
@@ -3880,6 +3903,7 @@ bool ReturnDuplicatorLow::runOnGraph(StructuredCFG &Graph,
     }
 
     if (GotoPreds.empty()) {
+      deoptReject("ReturnDuplicatorLow", "no-goto-predecessor", Entry.first);
       continue;
     }
 
