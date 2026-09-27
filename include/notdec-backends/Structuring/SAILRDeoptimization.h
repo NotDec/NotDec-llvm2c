@@ -33,8 +33,8 @@ public:
 
   explicit ReturnDuplicatorLow(
       StructuringOptimizationOptions Options = defaultOptions(),
-      std::size_t MaxFunctionBlocks = 500,
-      std::size_t MaxDuplicatedStatements = 16,
+      std::size_t MaxFunctionBlocks = 1000000,
+      std::size_t MaxDuplicatedStatements = 1000000,
       std::size_t MaxDuplicatedCalls = 2)
       : StructuringOptimizationPass(Options),
         MaxFunctionBlocks(MaxFunctionBlocks),
@@ -146,7 +146,7 @@ public:
 
   explicit CrossJumpReverter(
       StructuringOptimizationOptions Options = defaultOptions(),
-      std::size_t MaxDuplicatedStatements = 16,
+      std::size_t MaxDuplicatedStatements = 1000000,
       std::size_t MaxDuplicatedCalls = 1)
       : StructuringOptimizationPass(Options),
         MaxDuplicatedStatements(MaxDuplicatedStatements),
