@@ -36,6 +36,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/Utils/FunctionComparator.h>
 
 #include <clang/AST/Expr.h>
 
@@ -4148,6 +4149,44 @@ void testStructuredCFGCreateSyntheticBlock() {
   assert(GotoEdgeBlock->Successors == std::vector<BlockId>{10});
   assert(GotoEdgeBlock->SyntheticSource == 40);
   assert(GotoEdgeBlock->SyntheticTarget == 10);
+}
+
+// The angr deopt passes compare decompiled IR structurally (their
+// ail_graph_similarity walks AIL and ignores SSA names).  LLVM ships the
+// canonical implementation of that comparison: MergeFunctions'
+// FunctionComparator walks the def-DAG with a Value -> Value mapping, so two
+// copies that differ only in SSA names compare equal.  This pins that the
+// structuring layer can build against and call it before anything relies on it.
+void testLLVMFunctionComparatorIsUsable() {
+  llvm::LLVMContext Context;
+  std::unique_ptr<llvm::Module> Module =
+      std::make_unique<llvm::Module>("m", Context);
+  llvm::Type *I256 = llvm::Type::getIntNTy(Context, 256);
+  llvm::FunctionType *FnTy =
+      llvm::FunctionType::get(I256, {I256, I256}, false);
+  auto Build = [&](llvm::StringRef Name, uint64_t Constant,
+                   llvm::StringRef Suffix) {
+    llvm::Function *F = llvm::Function::Create(
+        FnTy, llvm::GlobalValue::ExternalLinkage, Name, Module.get());
+    llvm::BasicBlock *BB = llvm::BasicBlock::Create(Context, "entry", F);
+    llvm::IRBuilder<> Builder(BB);
+    llvm::Value *Sum = Builder.CreateAdd(F->getArg(0), F->getArg(1),
+                                         "sum" + Suffix.str());
+    llvm::Value *Scaled =
+        Builder.CreateMul(Sum, llvm::ConstantInt::get(I256, Constant),
+                          "scaled" + Suffix.str());
+    Builder.CreateRet(Scaled);
+    return F;
+  };
+  llvm::Function *Lhs = Build("lhs", 2, "1");
+  llvm::Function *SameBody = Build("same_body", 2, "2");
+  llvm::FunctionComparator Equal(Lhs, SameBody, nullptr);
+  assert(Equal.compare() == 0 &&
+         "same def-DAG with different SSA names must compare equal");
+
+  llvm::Function *OtherConstant = Build("other_constant", 3, "3");
+  llvm::FunctionComparator Different(Lhs, OtherConstant, nullptr);
+  assert(Different.compare() != 0 && "different constants must compare unequal");
 }
 
 void testCrossJumpReverterDuplicatesLinearGotoTarget() {
@@ -15742,6 +15781,7 @@ int main() {
   testDuplicationReverterMergesGotoRelatedLinearRegionTail();
   testDuplicationReverterMergesGotoRelatedLinearRegionTailWithCopiedPrefix();
   testDuplicationReverterSkipsGotoRelatedLinearTailWithoutHint();
+  testLLVMFunctionComparatorIsUsable();
   testCrossJumpReverterDuplicatesLinearGotoTarget();
   testCrossJumpReverterSkipsLargeLinearGotoTarget();
   testCrossJumpReverterSkipsCallHeavyLinearGotoTarget();
