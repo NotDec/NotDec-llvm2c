@@ -3647,6 +3647,35 @@ Block BodyBuilder::readBody(const llvm::Function &F,
     }
   }
   std::vector<Payload> Payloads;
+  // Every payload a block produces for one instruction inherits that
+  // instruction's structural key, including the statements that take one of the
+  // "continue" paths below: the destructor runs on all of them, so the tagging
+  // does not have to be repeated at each addPayload() call site.
+  class InstructionPayloadKeys {
+  public:
+    InstructionPayloadKeys(std::vector<PayloadRef> &Out,
+                           std::map<std::size_t, std::size_t> &Keys,
+                           structuring::StructuralKeyCache &Cache,
+                           const llvm::Value *V)
+        : Out(Out), Keys(Keys), Cache(Cache), V(V), Start(Out.size()) {}
+
+    ~InstructionPayloadKeys() {
+      if (V == nullptr) {
+        return;
+      }
+      for (std::size_t I = Start; I < Out.size(); ++I) {
+        Keys.emplace(Out[I].Id, Cache.key(V));
+      }
+    }
+
+  private:
+    std::vector<PayloadRef> &Out;
+    std::map<std::size_t, std::size_t> &Keys;
+    structuring::StructuralKeyCache &Cache;
+    const llvm::Value *V;
+    std::size_t Start;
+  };
+
   class SolidityPayloadProvider : public LLVMFunctionCFGBuilder::PayloadProvider {
   public:
     SolidityPayloadProvider(std::vector<Payload> &Payloads,
@@ -3674,6 +3703,7 @@ Block BodyBuilder::readBody(const llvm::Function &F,
         }
       }
       for (const llvm::Instruction &I : BB) {
+        InstructionPayloadKeys PayloadKeysScope(Out, PayloadKeys, StructKeys, &I);
         // A multi-word helper call is destructured where it is evaluated; the
         // extractvalue uses below read the locals it assigned.
         if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
