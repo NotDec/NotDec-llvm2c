@@ -295,6 +295,14 @@ LLVMFunctionCFGBuilder::build(const llvm::Function &F,
     }
   }
 
+  // Structural keys, when the renderer supplied them: the deoptimization passes
+  // then compare payloads by structure instead of only by copy origin.
+  std::map<std::size_t, std::size_t> PayloadKeys;
+  Provider.collectPayloadKeys(PayloadKeys);
+  for (const auto &Entry : PayloadKeys) {
+    Cfg.setPayloadKey(Entry.first, Entry.second);
+  }
+
   return Cfg;
 }
 

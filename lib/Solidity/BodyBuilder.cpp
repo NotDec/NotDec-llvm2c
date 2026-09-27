@@ -1,6 +1,7 @@
 #include "notdec-backends/Core/ValueUseAnalysis.h"
 #include "notdec-backends/Solidity/BodyBuilder.h"
 #include "notdec-backends/Structuring/LLVMFunctionCFGBuilder.h"
+#include "notdec-backends/Structuring/StructuralKey.h"
 #include "notdec-backends/Structuring/StructurerRegistry.h"
 
 #include <algorithm>
@@ -3811,7 +3812,9 @@ Block BodyBuilder::readBody(const llvm::Function &F,
       if (ExprPtr Condition = valueExpr(V)) {
         if (!containsUnresolvedValue(Condition) &&
             !containsBareDynamicValue(Condition)) {
-          return addPayload(Payloads, Expression{*Condition});
+          PayloadRef Ref = addPayload(Payloads, Expression{*Condition});
+          PayloadKeys.emplace(Ref.Id, StructKeys.key(&V));
+          return Ref;
         }
         if (std::getenv("NOTDEC_COND_DEBUG") != nullptr) {
           std::vector<std::string> Texts;
@@ -3824,15 +3827,20 @@ Block BodyBuilder::readBody(const llvm::Function &F,
           llvm::errs() << "\n";
         }
       }
-      return addPayload(
+      PayloadRef Ref = addPayload(
           Payloads,
           Expression{TodoConditionExpr{llvmValueDebugName(V, FallbackName)}});
+      PayloadKeys.emplace(Ref.Id, StructKeys.key(&V));
+      return Ref;
     }
 
     PayloadRef getSwitchCase(const llvm::ConstantInt &V) override {
       llvm::SmallString<32> Text;
       V.getValue().toString(Text, 10, /*isSigned=*/false);
-      return addPayload(Payloads, Expression{LiteralExpr{Text.str().str(), ""}});
+      PayloadRef Ref =
+          addPayload(Payloads, Expression{LiteralExpr{Text.str().str(), ""}});
+      PayloadKeys.emplace(Ref.Id, StructKeys.key(&V));
+      return Ref;
     }
 
     PayloadRef getPhiAssignment(const llvm::PHINode &Phi,
@@ -3860,6 +3868,10 @@ Block BodyBuilder::readBody(const llvm::Function &F,
     const MaterializedValueMap &MaterializedValues;
     const PhiValueNameMap &PhiValueNames;
     const StructReturnValueMap &StructReturns;
+    // Structural keys for the payloads this function rendered, handed to the
+    // CFG so the deoptimization passes can match copies by structure.
+    structuring::StructuralKeyCache StructKeys;
+    std::map<std::size_t, std::size_t> PayloadKeys;
   };
 
   SolidityPayloadProvider Provider(Payloads, F.getEntryBlock(), HoistedNames,

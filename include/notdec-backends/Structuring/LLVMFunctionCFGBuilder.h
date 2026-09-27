@@ -38,6 +38,14 @@ public:
                                         const llvm::Value &IncomingValue,
                                         llvm::StringRef PhiName,
                                         llvm::StringRef IncomingName) = 0;
+    // The renderer may attach a structural key per payload (see
+    // StructuralKey.h).  The deoptimization passes use it to recognize copies
+    // that differ only in SSA names; a provider that supplies no keys keeps the
+    // previous origin-only equivalence.
+    virtual void collectPayloadKeys(
+        std::map<std::size_t, std::size_t> &Out) const {
+      (void)Out;
+    }
   };
 
   static StructuredCFG build(const llvm::Function &F,
