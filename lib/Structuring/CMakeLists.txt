@@ -16,6 +16,7 @@ add_library(notdec-backend-structuring STATIC
     SAILRDeoptimization.cpp
     SAILRStructurer.cpp
     LLVMFunctionCFGBuilder.cpp
+    StructuralKey.cpp
 )
 
 target_link_libraries(notdec-backend-structuring

@@ -38,6 +38,8 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/Utils/FunctionComparator.h>
 
+#include "notdec-backends/Structuring/StructuralKey.h"
+
 #include <clang/AST/Expr.h>
 
 using namespace notdec::backend::structuring;
@@ -4157,6 +4159,48 @@ void testStructuredCFGCreateSyntheticBlock() {
 // FunctionComparator walks the def-DAG with a Value -> Value mapping, so two
 // copies that differ only in SSA names compare equal.  This pins that the
 // structuring layer can build against and call it before anything relies on it.
+// Structural keys are the reuse point for Angr's structural comparison: SSA
+// names must not matter, commutative operands must be canonical, and constant
+// operations must fold, otherwise two inlined copies of one guard keep their
+// distinct forms and no deoptimization pass can match them.
+void testStructuralKeyIgnoresNamesAndCanonicalizes() {
+  llvm::LLVMContext Context;
+  std::unique_ptr<llvm::Module> Module =
+      std::make_unique<llvm::Module>("m", Context);
+  llvm::Type *I256 = llvm::Type::getIntNTy(Context, 256);
+  llvm::FunctionType *FnTy =
+      llvm::FunctionType::get(I256, {I256, I256}, false);
+  auto Build = [&](llvm::StringRef Name, llvm::StringRef Suffix, bool Swap,
+                   uint64_t LhsConstant) {
+    llvm::Function *F = llvm::Function::Create(
+        FnTy, llvm::GlobalValue::ExternalLinkage, Name, Module.get());
+    llvm::BasicBlock *BB = llvm::BasicBlock::Create(Context, "entry", F);
+    llvm::IRBuilder<> Builder(BB);
+    llvm::Value *A = F->getArg(0);
+    llvm::Value *B = F->getArg(1);
+    if (LhsConstant != 0) {
+      // "1 + 2" and "3" are one computation once constants fold.
+      A = llvm::ConstantInt::get(I256, 1);
+      B = llvm::ConstantInt::get(I256, 2);
+    }
+    llvm::Value *Sum = Swap ? Builder.CreateAdd(B, A, "sum" + Suffix.str())
+                            : Builder.CreateAdd(A, B, "sum" + Suffix.str());
+    Builder.CreateRet(Sum);
+    return Sum;
+  };
+  StructuralKeyCache Cache;
+  llvm::Value *Base = Build("base", "1", false, 0);
+  llvm::Value *Renamed = Build("renamed", "2", false, 0);
+  assert(Cache.key(Base) == Cache.key(Renamed) &&
+         "SSA names must not participate in the structural key");
+  llvm::Value *Swapped = Build("swapped", "3", true, 0);
+  assert(Cache.key(Base) == Cache.key(Swapped) &&
+         "commutative operands must be canonicalized");
+  llvm::Value *Folded = Build("folded", "4", false, 1);
+  assert(Cache.key(Folded) == Cache.key(llvm::ConstantInt::get(I256, 3)) &&
+         "constant operands must fold");
+}
+
 void testLLVMFunctionComparatorIsUsable() {
   llvm::LLVMContext Context;
   std::unique_ptr<llvm::Module> Module =
@@ -15781,6 +15825,7 @@ int main() {
   testDuplicationReverterMergesGotoRelatedLinearRegionTail();
   testDuplicationReverterMergesGotoRelatedLinearRegionTailWithCopiedPrefix();
   testDuplicationReverterSkipsGotoRelatedLinearTailWithoutHint();
+  testStructuralKeyIgnoresNamesAndCanonicalizes();
   testLLVMFunctionComparatorIsUsable();
   testCrossJumpReverterDuplicatesLinearGotoTarget();
   testCrossJumpReverterSkipsLargeLinearGotoTarget();
