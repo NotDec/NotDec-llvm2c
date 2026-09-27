@@ -385,6 +385,48 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
             : (Name == "__evm_delegatecall" ? "delegatecall" : "staticcall");
     Asm.Body = "ok := " + Builtin.str() +
                "(gasLimit, addr, inOffset, inSize, outOffset, outSize)";
+  } else if (Name == "__evm_returndatasize" || Name == "__evm_codesize") {
+    Fn.Name = Name.str();
+    // Reading the environment cannot be pure; the callers are non-payable.
+    Fn.StateMutability = "view";
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = Name == "__evm_returndatasize" ? "value := returndatasize()"
+                                             : "value := codesize()";
+  } else if (Name == "__evm_extcodesize" || Name == "__evm_extcodehash" ||
+             Name == "__evm_tload" || Name == "__evm_blockhash") {
+    Fn.Name = Name.str();
+    Fn.StateMutability = "view";
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "arg0", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    llvm::StringRef Builtin = Name == "__evm_extcodesize"
+                                  ? "extcodesize"
+                                  : (Name == "__evm_extcodehash"
+                                         ? "extcodehash"
+                                         : (Name == "__evm_tload" ? "tload"
+                                                                  : "blockhash"));
+    Asm.Body = "value := " + Builtin.str() + "(arg0)";
+  } else if (Name == "__evm_byte") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "arg0", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "arg1", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := byte(arg0, arg1)";
+  } else if (Name == "__evm_create") {
+    Fn.Name = Name.str();
+    // Creating a contract changes the state.
+    Fn.StateMutability.clear();
+    for (const char *Param : {"arg0", "arg1", "arg2"}) {
+      Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, Param, "", false});
+    }
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := create(arg0, arg1, arg2)";
+  } else if (Name == "__evm_tstore") {
+    Fn.Name = Name.str();
+    Fn.StateMutability.clear();
+    for (const char *Param : {"arg0", "arg1"}) {
+      Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, Param, "", false});
+    }
+    Asm.Body = "tstore(arg0, arg1)";
   } else if (Name == "__evm_alloc_base") {
     Fn.Name = Name.str();
     // Distinct symbolic bases per allocation, far above any real memory offset

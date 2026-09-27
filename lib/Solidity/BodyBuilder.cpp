@@ -1848,6 +1848,62 @@ std::optional<ExprPtr> allocBaseExpr(const llvm::Value &V) {
       {makeExpr(LiteralExpr{std::to_string(Index), ""})}, {}});
 }
 
+// Low-level escapes for the remaining environment/state opcodes that have no
+// high-level Solidity form.  evm2llvm passes the EVM pop order straight through
+// and each of these mirrors a same-named Yul builtin argument for argument, so
+// the table only needs the word-argument count: everything before it is one of
+// the runtime handles the generated Solidity does not declare.
+struct EvmBuiltinEscape {
+  llvm::StringRef Callee;
+  llvm::StringRef Intrinsic;
+  unsigned Words;
+};
+
+const EvmBuiltinEscape kEvmBuiltinEscapes[] = {
+    {"evm_returndatasize", "__evm_returndatasize", 0},
+    {"evm_codesize", "__evm_codesize", 0},
+    {"evm_extcodesize", "__evm_extcodesize", 1},
+    {"evm_extcodehash", "__evm_extcodehash", 1},
+    {"evm_byte", "__evm_byte", 2},
+    {"evm_tload", "__evm_tload", 1},
+    {"evm_blockhash", "__evm_blockhash", 1},
+    {"evm_create", "__evm_create", 3},
+    {"evm_tstore", "__evm_tstore", 2},
+};
+
+std::optional<ExprPtr> evmBuiltinEscapeExpr(const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr || Call.arg_size() < 1) {
+    return std::nullopt;
+  }
+  for (const EvmBuiltinEscape &Spec : kEvmBuiltinEscapes) {
+    if (Callee->getName() != Spec.Callee ||
+        Call.arg_size() < Spec.Words) {
+      continue;
+    }
+    unsigned Leading = Call.arg_size() - Spec.Words;
+    for (unsigned I = 0; I < Leading; ++I) {
+      if (!Call.getArgOperand(I)->getType()->isPointerTy()) {
+        return std::nullopt;
+      }
+    }
+    std::vector<ExprPtr> Args;
+    Args.reserve(Spec.Words);
+    for (unsigned I = Leading; I < Call.arg_size(); ++I) {
+      const llvm::Value *Operand = Call.getArgOperand(I);
+      ExprPtr Arg = wordOperandExpr(valueExpr(*Operand), *Operand);
+      if (containsUnresolvedValue(Arg) || containsBareDynamicValue(Arg)) {
+        return std::nullopt;
+      }
+      Args.push_back(std::move(Arg));
+    }
+    recordIntrinsicUse(Spec.Intrinsic.str());
+    return makeExpr(CallExpr{makeExpr(IdentifierExpr{Spec.Intrinsic.str()}),
+                             std::move(Args), {}});
+  }
+  return std::nullopt;
+}
+
 // Low-level escape: the EVM CALL family.  Once the call data lives in memory
 // there is no high-level Solidity form for it, so the opcode is rendered through
 // the assembly prelude; the first three IR arguments are the mem/returndata/env
@@ -2757,6 +2813,9 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
     }
     if (std::optional<ExprPtr> CallEscape = evmCallEscapeExpr(*Call)) {
       return *CallEscape;
+    }
+    if (std::optional<ExprPtr> BuiltinEscape = evmBuiltinEscapeExpr(*Call)) {
+      return *BuiltinEscape;
     }
     if (Callee != nullptr && Call->arg_size() == 1) {
       if (std::optional<ExprPtr> Builtin =
@@ -3704,6 +3763,13 @@ Block BodyBuilder::readBody(const llvm::Function &F,
               CallEscape.has_value() && Call->use_empty()) {
             Out.push_back(addPayload(
                 Payloads, makeStmt(ExpressionStatement{std::move(*CallEscape)})));
+            continue;
+          }
+          if (std::optional<ExprPtr> BuiltinEscape = evmBuiltinEscapeExpr(*Call);
+              BuiltinEscape.has_value() && Call->use_empty()) {
+            Out.push_back(addPayload(
+                Payloads,
+                makeStmt(ExpressionStatement{std::move(*BuiltinEscape)})));
             continue;
           }
           if (std::optional<Statement> Return =
