@@ -21,6 +21,12 @@ public:
   // rejected rewrite never reaches the committed tree.
   virtual bool simplify(StructuredCFG &Cfg, StructuredTree &Tree,
                         NodeId Root) = 0;
+
+  // Control-flow rewrites have to prove they removed a goto before the runner
+  // commits them (angr's strictly_less_gotos).  Passes that only clean the tree
+  // up -- empty nodes, labels nothing jumps to -- are accepted as long as they
+  // do not add a goto.
+  virtual bool requiresFewerGotos() const { return true; }
 };
 
 // The chain follows angr's region_simplifier.py::_simplify() order

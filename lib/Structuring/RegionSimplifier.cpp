@@ -23,9 +23,10 @@ bool simplifyDebugEnabled() {
 }
 
 struct SimplifyCounters {
-  // The fixed-point loops rescans the tree, so a candidate is counted once per
+  // The fixed-point loops rescan the tree, so candidates are counted once per
   // node instead of once per scan.
   std::set<NodeId> Counted;
+  // IfSimplifier (the conditionally skipped tail).
   std::size_t GotoBranches = 0;
   std::size_t TailMissing = 0;
   std::size_t TailNotLinear = 0;
@@ -33,6 +34,11 @@ struct SimplifyCounters {
   std::size_t TailNotFallingToTarget = 0;
   std::size_t TailTooLarge = 0;
   std::size_t Rewritten = 0;
+  // GotoSimplifier.
+  std::size_t RedundantGotos = 0;
+  // EmptyNodeRemover.
+  std::size_t EmptyNodes = 0;
+  // Runner.
   std::size_t RejectedByQuality = 0;
 
   void dump() const {
@@ -43,10 +49,10 @@ struct SimplifyCounters {
                  "[simplify] goto-branches=%zu missing-tail=%zu "
                  "nonlinear-tail=%zu shared-tail-entry=%zu "
                  "tail-not-to-target=%zu tail-too-large=%zu rewritten=%zu "
-                 "rejected-quality=%zu\n",
+                 "redundant-gotos=%zu empty-nodes=%zu rejected-quality=%zu\n",
                  GotoBranches, TailMissing, TailNotLinear, TailSharedEntry,
                  TailNotFallingToTarget, TailTooLarge, Rewritten,
-                 RejectedByQuality);
+                 RedundantGotos, EmptyNodes, RejectedByQuality);
   }
 };
 
@@ -68,6 +74,10 @@ std::size_t totalGotos(const ControlFlowStructureCounter &Counter) {
 bool strictlyFewerGotos(const ControlFlowStructureCounter &Before,
                         const ControlFlowStructureCounter &After) {
   return totalGotos(After) < totalGotos(Before);
+}
+
+StructuredNode *mutableNode(StructuredTree &Tree, NodeId Id) {
+  return Id < Tree.nodes().size() ? &Tree.nodes()[Id] : nullptr;
 }
 
 // Every child slot of a node, in rendering order.  The structurer builds
@@ -123,6 +133,27 @@ void collectParents(const StructuredTree &Tree, NodeId Id, NodeId Parent,
   for (NodeId Child : Children) {
     collectParents(Tree, Child, Id, Parents);
   }
+}
+
+// Erases a child from its parent sequence.  Returns false when the parent is
+// not a sequence or does not list the child.
+bool detachFromSequence(StructuredTree &Tree, NodeId Id,
+                        const std::vector<NodeId> &Parents) {
+  const NodeId ParentId =
+      Parents.size() > Id ? Parents[Id] : InvalidNodeId;
+  if (ParentId == InvalidNodeId) {
+    return false;
+  }
+  StructuredNode *Parent = mutableNode(Tree, ParentId);
+  if (Parent == nullptr || Parent->Kind != StructuredNodeKind::Sequence) {
+    return false;
+  }
+  auto It = std::find(Parent->Children.begin(), Parent->Children.end(), Id);
+  if (It == Parent->Children.end()) {
+    return false;
+  }
+  Parent->Children.erase(It);
+  return true;
 }
 
 // Returns the only Goto of a branch subtree, or InvalidNodeId when the subtree
@@ -265,6 +296,54 @@ bool blockEndsControlFlow(const StructuredCFG &Cfg, BlockId Id) {
                               Block->Terminator == TerminatorKind::Unreachable);
 }
 
+// The node rendered right after Id, when nothing renders in between.  Every
+// sibling after the first one would render before the label, so only the
+// immediately following sibling is returned.  The walk crosses an If arm the
+// same way angr passes the ConditionNode's successor into both arms: a node
+// that ends an arm is followed by whatever follows the If.  Loops and switches
+// do not fall out that way, so the walk declines there.
+NodeId nextRenderedSibling(const StructuredTree &Tree,
+                           const std::vector<NodeId> &Parents, NodeId Id) {
+  NodeId Current = Id;
+  while (true) {
+    const NodeId ParentId =
+        Parents.size() > Current ? Parents[Current] : InvalidNodeId;
+    if (ParentId == InvalidNodeId) {
+      return InvalidNodeId;
+    }
+    const StructuredNode *Parent = Tree.getNode(ParentId);
+    if (Parent == nullptr) {
+      return InvalidNodeId;
+    }
+    if (Parent->Kind == StructuredNodeKind::Sequence) {
+      auto It = std::find(Parent->Children.begin(), Parent->Children.end(),
+                          Current);
+      if (It == Parent->Children.end()) {
+        return InvalidNodeId;
+      }
+      ++It;
+      if (It != Parent->Children.end()) {
+        return *It;
+      }
+      Current = ParentId;
+      continue;
+    }
+    if (Parent->Kind == StructuredNodeKind::If) {
+      const bool FromThen = !Parent->Children.empty()
+                                ? Parent->Children.back() == Current
+                                : Parent->Then == Current;
+      const bool FromElse =
+          Parent->Children.empty() && Parent->Else == Current;
+      if (!FromThen && !FromElse) {
+        return InvalidNodeId;
+      }
+      Current = ParentId;
+      continue;
+    }
+    return InvalidNodeId;
+  }
+}
+
 // A move has no duplication cost, so the guard only bounds how much control
 // flow one rewrite reshapes at once.
 constexpr std::size_t MaxTailStatements = 128;
@@ -339,7 +418,9 @@ bool tryRewriteIf(const StructuredCFG &Cfg, StructuredTree &Tree, NodeId Id,
     Current = Parent;
   }
   if (!FoundLabel || Aborted || Tail.empty()) {
-    if (FirstVisit) {
+    // An empty tail is the redundant-goto shape: GotoSimplifier removes that
+    // goto without touching the branch, so it is not counted as a miss here.
+    if (FirstVisit && (!FoundLabel || Aborted)) {
       ++Counters.TailMissing;
     }
     return false;
@@ -428,6 +509,74 @@ bool tryRewriteIf(const StructuredCFG &Cfg, StructuredTree &Tree, NodeId Id,
   return true;
 }
 
+// GotoSimplifier (angr's goto.py): a goto whose target label is the very next
+// rendered node is a no-op, because control falls there anyway.  Only the
+// sequence case is handled here; a goto inside an If arm keeps its condition
+// and is covered by R1 when a tail follows it.
+bool tryRemoveRedundantGoto(StructuredTree &Tree, NodeId Id,
+                            const std::vector<NodeId> &Parents,
+                            SimplifyCounters &Counters) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr || Node->Kind != StructuredNodeKind::Goto ||
+      Node->Target == InvalidBlockId) {
+    return false;
+  }
+  const NodeId Next = nextRenderedSibling(Tree, Parents, Id);
+  if (Next == InvalidNodeId || !startsWithLabel(Tree, Next, Node->Target)) {
+    return false;
+  }
+  if (!detachFromSequence(Tree, Id, Parents)) {
+    return false;
+  }
+  ++Counters.RedundantGotos;
+  return true;
+}
+
+// EmptyNodeRemover: a Sequence child with no children renders nothing, so
+// dropping it only exposes adjacency to the rules after it.
+bool tryRemoveEmptySequence(StructuredTree &Tree, NodeId Id,
+                            const std::vector<NodeId> &Parents,
+                            SimplifyCounters &Counters) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr || Node->Kind != StructuredNodeKind::Sequence ||
+      !Node->Children.empty()) {
+    return false;
+  }
+  if (Parents.size() <= Id || Parents[Id] == InvalidNodeId) {
+    return false; // never drop the root
+  }
+  if (!detachFromSequence(Tree, Id, Parents)) {
+    return false;
+  }
+  ++Counters.EmptyNodes;
+  return true;
+}
+
+// Runs one pass over the whole tree and keeps rescanning while a round still
+// changes something.  The parent map is rebuilt between rounds because a
+// rewrite re-parents nodes.
+template <typename TryRewrite>
+bool runRewriteRounds(StructuredTree &Tree, NodeId Root,
+                      TryRewrite Rewrite) {
+  bool Changed = false;
+  constexpr std::size_t MaxRounds = 8;
+  for (std::size_t Round = 0; Round < MaxRounds; ++Round) {
+    std::vector<NodeId> Parents;
+    collectParents(Tree, Root, InvalidNodeId, Parents);
+    std::vector<NodeId> Order;
+    collectPostOrder(Tree, Root, Order);
+    bool RoundChanged = false;
+    for (NodeId Id : Order) {
+      RoundChanged |= Rewrite(Tree, Id, Parents);
+    }
+    if (!RoundChanged) {
+      break;
+    }
+    Changed = true;
+  }
+  return Changed;
+}
+
 class IfSkipTailSimplifier final : public RegionSimplifier {
 public:
   explicit IfSkipTailSimplifier(SimplifyCounters &Counters)
@@ -437,25 +586,50 @@ public:
 
   bool simplify(StructuredCFG &Cfg, StructuredTree &Tree,
                 NodeId Root) override {
-    bool Changed = false;
-    // A committed rewrite re-parents the tail, so the parent map is rebuilt
-    // between rounds instead of being patched in place.
-    constexpr std::size_t MaxRounds = 8;
-    for (std::size_t Round = 0; Round < MaxRounds; ++Round) {
-      std::vector<NodeId> Parents;
-      collectParents(Tree, Root, InvalidNodeId, Parents);
-      std::vector<NodeId> Order;
-      collectPostOrder(Tree, Root, Order);
-      bool RoundChanged = false;
-      for (NodeId Id : Order) {
-        RoundChanged |= tryRewriteIf(Cfg, Tree, Id, Parents, Counters);
-      }
-      if (!RoundChanged) {
-        break;
-      }
-      Changed = true;
-    }
-    return Changed;
+    return runRewriteRounds(
+        Tree, Root, [&](StructuredTree &Mutable, NodeId Id,
+                        const std::vector<NodeId> &Parents) {
+          return tryRewriteIf(Cfg, Mutable, Id, Parents, Counters);
+        });
+  }
+
+private:
+  SimplifyCounters &Counters;
+};
+
+class GotoSimplifier final : public RegionSimplifier {
+public:
+  explicit GotoSimplifier(SimplifyCounters &Counters) : Counters(Counters) {}
+
+  const char *name() const override { return "GotoSimplifier"; }
+
+  bool simplify(StructuredCFG &, StructuredTree &Tree, NodeId Root) override {
+    return runRewriteRounds(
+        Tree, Root, [&](StructuredTree &Mutable, NodeId Id,
+                        const std::vector<NodeId> &Parents) {
+          return tryRemoveRedundantGoto(Mutable, Id, Parents, Counters);
+        });
+  }
+
+private:
+  SimplifyCounters &Counters;
+};
+
+class EmptyNodeRemover final : public RegionSimplifier {
+public:
+  explicit EmptyNodeRemover(SimplifyCounters &Counters)
+      : Counters(Counters) {}
+
+  const char *name() const override { return "EmptyNodeRemover"; }
+
+  bool requiresFewerGotos() const override { return false; }
+
+  bool simplify(StructuredCFG &, StructuredTree &Tree, NodeId Root) override {
+    return runRewriteRounds(
+        Tree, Root, [&](StructuredTree &Mutable, NodeId Id,
+                        const std::vector<NodeId> &Parents) {
+          return tryRemoveEmptySequence(Mutable, Id, Parents, Counters);
+        });
   }
 
 private:
@@ -468,8 +642,14 @@ buildRegionSimplifierChain(SimplifyCounters &Counters) {
   if (!regionSimplifiersEnabled()) {
     return Chain;
   }
-  // Angr order: goto -> if -> labels -> expr folding -> switch -> ifelse ->
-  // cascading ifs -> loop.  Only the first implemented rule is registered.
+  // Angr order: remove-empty -> goto -> if -> labels -> expr folding ->
+  // switch -> ifelse -> cascading ifs -> loop.  The passes implemented so far
+  // are registered here; the rest are still missing.  RedundantLabelRemover is
+  // deliberately not registered: our labels are comments, and a corpus scan
+  // found no goto blocked by an intervening label, so it would only churn the
+  // output (see logs/20260927-02).
+  Chain.push_back(std::make_unique<EmptyNodeRemover>(Counters));
+  Chain.push_back(std::make_unique<GotoSimplifier>(Counters));
   Chain.push_back(std::make_unique<IfSkipTailSimplifier>(Counters));
   return Chain;
 }
@@ -504,8 +684,10 @@ bool runRegionSimplifiers(StructuredCFG &Cfg, StructuredTree &Tree,
       }
       ControlFlowStructureCounter After =
           ControlFlowStructureCounter::collect(Candidate);
-      if (!strictlyFewerGotos(Before, After) ||
-          !improvesRelativeStructuringQuality(Before, After)) {
+      const bool GotosOk =
+          Pass->requiresFewerGotos() ? strictlyFewerGotos(Before, After)
+                                     : !strictlyFewerGotos(After, Before);
+      if (!GotosOk || !improvesRelativeStructuringQuality(Before, After)) {
         ++Counters.RejectedByQuality;
         continue;
       }
