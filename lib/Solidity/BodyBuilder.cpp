@@ -3938,6 +3938,34 @@ Block BodyBuilder::readBody(const llvm::Function &F,
       /*SupportsPredecessorRewrite=*/true,
       /*SupportsGroupedPredecessorRewrite=*/true);
 
+  // A region simplifier may copy a payload (exit duplication).  Copying a
+  // recovery gap would duplicate its TODO text, and the compile ratchet counts
+  // TODO occurrences, so the predicates that already decide whether a payload
+  // is a gap are handed to the CFG.
+  Cfg.setPayloadTodoHook([&Payloads](PayloadRef Ref) -> bool {
+    if (!Ref.isValid() || Ref.Id >= Payloads.size()) {
+      return false;
+    }
+    const BodyBuilder::Payload &Payload = Payloads[Ref.Id];
+    return std::visit(
+        [](const auto &Node) -> bool {
+          using T = std::decay_t<decltype(Node)>;
+          if constexpr (std::is_same_v<T, Expression>) {
+            return expressionContainsUnresolvedValue(Node);
+          } else {
+            // A statement payload is a Statement wrapper; the event renderer
+            // keeps its recovery TODO in a field of the inner EmitStatement,
+            // which the shared predicate does not look at.
+            const auto *Emit = std::get_if<EmitStatement>(&Node.Node);
+            if (Emit != nullptr && !Emit->Comment.empty()) {
+              return true;
+            }
+            return payloadStatementHasRecoveryGap(Node);
+          }
+        },
+        Payload);
+  });
+
   // Diagnostic A/B hook (default preserves the registered default): the
   // Solidity render path otherwise hard-codes the structurer, so --algo cannot
   // select it.  NOTDEC_STRUCTURER=structured-phoenix|structured-goto|sailr.

@@ -15838,10 +15838,9 @@ void testRegionSimplifierKeepsSharedSkippedTail() {
   CFGBlock Tail = block(2, {1});
   Tail.Statements.push_back({41});
   Cfg.addBlock(std::move(Tail));
-  CFGBlock Target = block(1, {});
-  Target.Terminator = TerminatorKind::Return;
-  Target.Statements.push_back({42});
-  Cfg.addBlock(std::move(Target));
+  // The target is not terminal, so only the move rule is under test here: the
+  // exit duplicator declines a region that falls through.
+  Cfg.addBlock(block(1, {2}));
 
   StructuredTree Tree;
   StructuredNode Goto;
@@ -15987,6 +15986,171 @@ void testRegionSimplifierMovesTailFromElseBranch() {
   assert(Then != nullptr && Then->Children.size() == 2);
   assert(Then->Children.front() == TailLabelId);
   assert(Then->Children.back() == TailBlockId);
+}
+
+struct GuardTailTree {
+  StructuredTree Tree;
+  NodeId IfId = InvalidNodeId;
+  NodeId ExitLabelId = InvalidNodeId;
+  NodeId ExitBlockId = InvalidNodeId;
+  NodeId ExitSeqId = InvalidNodeId;
+};
+
+// Guard -> small exit, with a nested If on the fallthrough path so the move
+// rule (R1) declines and the copy rule is the one under test.
+GuardTailTree buildGuardTailTree(const std::vector<PayloadId> &ExitStatements) {
+  GuardTailTree Built;
+  StructuredTree &Tree = Built.Tree;
+
+  StructuredNode Goto;
+  Goto.Kind = StructuredNodeKind::Goto;
+  Goto.Target = 1;
+  NodeId GotoId = Tree.addNode(std::move(Goto));
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Block = 0;
+  IfNode.Then = GotoId;
+  Built.IfId = Tree.addNode(std::move(IfNode));
+
+  StructuredNode InnerBody;
+  InnerBody.Kind = StructuredNodeKind::BasicBlock;
+  InnerBody.Block = 2;
+  NodeId InnerBodyId = Tree.addNode(std::move(InnerBody));
+
+  StructuredNode InnerIf;
+  InnerIf.Kind = StructuredNodeKind::If;
+  InnerIf.Block = 2;
+  InnerIf.Then = InnerBodyId;
+  NodeId InnerIfId = Tree.addNode(std::move(InnerIf));
+
+  StructuredNode TailLabel;
+  TailLabel.Kind = StructuredNodeKind::Label;
+  TailLabel.Block = 2;
+  NodeId TailLabelId = Tree.addNode(std::move(TailLabel));
+
+  StructuredNode TailSeq;
+  TailSeq.Kind = StructuredNodeKind::Sequence;
+  TailSeq.Children = {TailLabelId, InnerIfId};
+  NodeId TailSeqId = Tree.addNode(std::move(TailSeq));
+
+  StructuredNode ExitLabel;
+  ExitLabel.Kind = StructuredNodeKind::Label;
+  ExitLabel.Block = 1;
+  Built.ExitLabelId = Tree.addNode(std::move(ExitLabel));
+
+  StructuredNode ExitBlock;
+  ExitBlock.Kind = StructuredNodeKind::BasicBlock;
+  ExitBlock.Block = 1;
+  for (PayloadId Id : ExitStatements) {
+    ExitBlock.Statements.push_back({Id});
+  }
+  Built.ExitBlockId = Tree.addNode(std::move(ExitBlock));
+
+  StructuredNode ExitSeq;
+  ExitSeq.Kind = StructuredNodeKind::Sequence;
+  ExitSeq.Children = {Built.ExitLabelId, Built.ExitBlockId};
+  Built.ExitSeqId = Tree.addNode(std::move(ExitSeq));
+
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {Built.IfId, TailSeqId, Built.ExitSeqId};
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+  return Built;
+}
+
+StructuredCFG buildGuardTailCfg(bool TerminalExit) {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+  if (TerminalExit) {
+    CFGBlock Exit = block(1, {});
+    Exit.Terminator = TerminatorKind::Return;
+    Exit.Statements.push_back({61});
+    Cfg.addBlock(std::move(Exit));
+  } else {
+    Cfg.addBlock(block(1, {2}));
+  }
+  Cfg.addBlock(block(2, {3}));
+  CFGBlock Rest = block(3, {});
+  Rest.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Rest));
+  return Cfg;
+}
+
+// ExitDuplicator: the guard carries a copy of the small terminal exit instead
+// of the goto, while the original exit stays in place for the other jumps.
+void testRegionSimplifierDuplicatesSmallTerminalExit() {
+  StructuredCFG Cfg = buildGuardTailCfg(/*TerminalExit=*/true);
+  GuardTailTree Built = buildGuardTailTree({{61}});
+  StructuredTree &Tree = Built.Tree;
+
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
+  assert(runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+
+  const StructuredNode *RewrittenIf = Tree.getNode(Built.IfId);
+  assert(RewrittenIf != nullptr);
+  assert(RewrittenIf->Children.empty());
+  assert(RewrittenIf->Else == InvalidNodeId);
+  assert(!RewrittenIf->ConditionNegated);
+  const StructuredNode *Arm = Tree.getNode(RewrittenIf->Then);
+  assert(Arm != nullptr && Arm->Kind == StructuredNodeKind::Sequence);
+  assert(Arm->Children.size() == 2);
+  assert(Arm->Children[0] != Built.ExitLabelId);
+  assert(Arm->Children[1] != Built.ExitBlockId);
+  const StructuredNode *CopyLabel = Tree.getNode(Arm->Children[0]);
+  assert(CopyLabel != nullptr && CopyLabel->Kind == StructuredNodeKind::Label);
+  assert(CopyLabel->Block == 1);
+  const StructuredNode *CopyBlock = Tree.getNode(Arm->Children[1]);
+  assert(CopyBlock != nullptr &&
+         CopyBlock->Kind == StructuredNodeKind::BasicBlock);
+  assert(CopyBlock->Block == 1);
+
+  const StructuredNode *KeptExit = Tree.getNode(Built.ExitSeqId);
+  assert(KeptExit != nullptr && KeptExit->Children.size() == 2);
+  assert(KeptExit->Children[0] == Built.ExitLabelId);
+  assert(KeptExit->Children[1] == Built.ExitBlockId);
+}
+
+// An exit that never reaches a terminal block cannot be copied: the copy would
+// fall through into whatever follows the original.
+void testRegionSimplifierKeepsNonTerminalExit() {
+  StructuredCFG Cfg = buildGuardTailCfg(/*TerminalExit=*/false);
+  GuardTailTree Built = buildGuardTailTree({{61}});
+  StructuredTree &Tree = Built.Tree;
+
+  assert(!runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
+  const StructuredNode *KeptIf = Tree.getNode(Built.IfId);
+  assert(KeptIf != nullptr && KeptIf->Then != InvalidNodeId);
+  const StructuredNode *KeptArm = Tree.getNode(KeptIf->Then);
+  assert(KeptArm != nullptr && KeptArm->Kind == StructuredNodeKind::Goto);
+}
+
+// A big exit region is refused: duplicating it would bloat every guard.
+void testRegionSimplifierKeepsLargeExit() {
+  StructuredCFG Cfg = buildGuardTailCfg(/*TerminalExit=*/true);
+  std::vector<PayloadId> Statements;
+  for (PayloadId Id = 0; Id < 9; ++Id) {
+    Statements.push_back(Id);
+  }
+  GuardTailTree Built = buildGuardTailTree(Statements);
+  StructuredTree &Tree = Built.Tree;
+
+  assert(!runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
+}
+
+// A payload the renderer flags as a recovery gap is not copied: duplicating a
+// TODO would inflate the compile ratchet without recovering anything.
+void testRegionSimplifierKeepsTodoExit() {
+  StructuredCFG Cfg = buildGuardTailCfg(/*TerminalExit=*/true);
+  Cfg.setPayloadTodoHook([](PayloadRef Ref) { return Ref.Id == 61; });
+  GuardTailTree Built = buildGuardTailTree({{61}});
+  StructuredTree &Tree = Built.Tree;
+
+  assert(!runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
 }
 
 } // namespace
@@ -16313,5 +16477,9 @@ int main() {
   testRegionSimplifierMovesSkippedTailIntoBranch();
   testRegionSimplifierKeepsSharedSkippedTail();
   testRegionSimplifierMovesTailFromElseBranch();
+  testRegionSimplifierDuplicatesSmallTerminalExit();
+  testRegionSimplifierKeepsNonTerminalExit();
+  testRegionSimplifierKeepsLargeExit();
+  testRegionSimplifierKeepsTodoExit();
   return 0;
 }

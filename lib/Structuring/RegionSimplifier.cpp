@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -36,6 +37,14 @@ struct SimplifyCounters {
   std::size_t Rewritten = 0;
   // GotoSimplifier.
   std::size_t RedundantGotos = 0;
+  // ExitDuplicator (counted once per node like the If candidates).
+  std::set<NodeId> ExitCounted;
+  std::size_t ExitCandidates = 0;
+  std::size_t ExitNotStraight = 0;
+  std::size_t ExitNotTerminal = 0;
+  std::size_t ExitTooLarge = 0;
+  std::size_t ExitTodo = 0;
+  std::size_t ExitCopied = 0;
   // EmptyNodeRemover.
   std::size_t EmptyNodes = 0;
   // Runner.
@@ -49,10 +58,15 @@ struct SimplifyCounters {
                  "[simplify] goto-branches=%zu missing-tail=%zu "
                  "nonlinear-tail=%zu shared-tail-entry=%zu "
                  "tail-not-to-target=%zu tail-too-large=%zu rewritten=%zu "
-                 "redundant-gotos=%zu empty-nodes=%zu rejected-quality=%zu\n",
+                 "redundant-gotos=%zu exit-candidates=%zu exit-copied=%zu "
+                 "exit-not-straight=%zu exit-not-terminal=%zu "
+                 "exit-too-large=%zu exit-todo=%zu empty-nodes=%zu "
+                 "rejected-quality=%zu\n",
                  GotoBranches, TailMissing, TailNotLinear, TailSharedEntry,
                  TailNotFallingToTarget, TailTooLarge, Rewritten,
-                 RedundantGotos, EmptyNodes, RejectedByQuality);
+                 RedundantGotos, ExitCandidates, ExitCopied, ExitNotStraight,
+                 ExitNotTerminal, ExitTooLarge, ExitTodo, EmptyNodes,
+                 RejectedByQuality);
   }
 };
 
@@ -509,6 +523,218 @@ bool tryRewriteIf(const StructuredCFG &Cfg, StructuredTree &Tree, NodeId Id,
   return true;
 }
 
+// --- ExitDuplicator ---------------------------------------------------------
+
+// Budgets for copying one exit region.  A guard that reverts carries a copy of
+// the exit instead of a goto, so the copy has to stay small enough not to bloat
+// the body (the tree-level counterpart of angr's ReturnDuplicator budget).
+constexpr std::size_t MaxExitStatements = 8;
+// A terminal exit block can name several helpers in one rendered statement (a
+// revert with an ABI-encoded string, for instance).  Copying a call site is not
+// free: the Solidity backend partitions outlined helpers per call site, so a
+// copy can add or re-partition helper definitions.  The budget keeps that
+// bounded; anything larger is refused.
+constexpr std::size_t MaxExitCalls = 16;
+
+void collectLabelNodes(const StructuredTree &Tree, NodeId Id,
+                       std::map<BlockId, NodeId> &Labels) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  if (Node->Kind == StructuredNodeKind::Label &&
+      Labels.count(Node->Block) == 0) {
+    Labels[Node->Block] = Id;
+  }
+  std::vector<NodeId> Children;
+  nodeChildren(*Node, Children);
+  for (NodeId Child : Children) {
+    collectLabelNodes(Tree, Child, Labels);
+  }
+}
+
+// Deep copy of a straight-line subtree.  Only the Children slot is copied: exit
+// regions are labels, blocks and the Sequence wrappers around them.  A node
+// with a semantic arm is refused rather than silently losing control flow.
+NodeId copyStraightLineSubtree(StructuredTree &Tree, NodeId Id) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return InvalidNodeId;
+  }
+  if (Node->Then != InvalidNodeId || Node->Else != InvalidNodeId ||
+      Node->Body != InvalidNodeId || Node->Default != InvalidNodeId ||
+      !Node->StructuredCases.empty()) {
+    return InvalidNodeId;
+  }
+  StructuredNode Copy = *Node;
+  const std::vector<NodeId> Children = Copy.Children;
+  Copy.Children.clear();
+  for (NodeId Child : Children) {
+    const NodeId ChildCopy = copyStraightLineSubtree(Tree, Child);
+    if (ChildCopy == InvalidNodeId) {
+      return InvalidNodeId;
+    }
+    Copy.Children.push_back(ChildCopy);
+  }
+  return Tree.addNode(std::move(Copy));
+}
+
+struct ExitRunStats {
+  std::size_t Statements = 0;
+  std::size_t Calls = 0;
+};
+
+// Appends one straight-line subtree to the region.  Done is set when the region
+// reached a terminal block, which is what makes the copy safe: the copy never
+// falls through into the code after the original exit.
+bool appendExitRun(const StructuredCFG &Cfg, const StructuredTree &Tree,
+                   NodeId Id, std::vector<NodeId> &Run, ExitRunStats &Stats,
+                   bool &Done) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  switch (Node->Kind) {
+  case StructuredNodeKind::Label:
+    Run.push_back(Id);
+    return true;
+  case StructuredNodeKind::BasicBlock:
+    Run.push_back(Id);
+    Stats.Statements += Node->Statements.size();
+    if (const CFGBlock *Block = Cfg.getBlock(Node->Block)) {
+      Stats.Calls += Block->CallCount;
+    }
+    Done = blockEndsControlFlow(Cfg, Node->Block);
+    return true;
+  case StructuredNodeKind::Sequence:
+    for (NodeId Child : Node->Children) {
+      if (!appendExitRun(Cfg, Tree, Child, Run, Stats, Done)) {
+        return false;
+      }
+      if (Done) {
+        return true;
+      }
+    }
+    return true;
+  default:
+    return false;
+  }
+}
+
+// ExitDuplicator: a guard whose arm jumps to a small terminal exit region can
+// carry a copy of that region instead, which removes the goto without moving
+// any code.  Only one of the two paths ever runs, and the region cannot fall
+// through because it ends in a terminal block.
+bool tryDuplicateExit(const StructuredCFG &Cfg, StructuredTree &Tree, NodeId Id,
+                      const std::vector<NodeId> &Parents,
+                      const std::map<BlockId, NodeId> &Labels,
+                      SimplifyCounters &Counters) {
+  const StructuredNode *IfNode = Tree.getNode(Id);
+  if (IfNode == nullptr || IfNode->Kind != StructuredNodeKind::If) {
+    return false;
+  }
+  bool GotoInThen = true;
+  const NodeId GotoNode = ifBranchGoto(Tree, *IfNode, GotoInThen);
+  if (GotoNode == InvalidNodeId) {
+    return false;
+  }
+  const StructuredNode *Goto = Tree.getNode(GotoNode);
+  if (Goto == nullptr || Goto->Target == InvalidBlockId) {
+    return false;
+  }
+  const auto LabelIt = Labels.find(Goto->Target);
+  if (LabelIt == Labels.end()) {
+    return false;
+  }
+  if (Counters.ExitCounted.insert(Id).second) {
+    ++Counters.ExitCandidates;
+  }
+
+  std::vector<NodeId> Run;
+  ExitRunStats Stats;
+  bool Done = false;
+  NodeId Current = LabelIt->second;
+  while (!Done) {
+    if (!appendExitRun(Cfg, Tree, Current, Run, Stats, Done)) {
+      if (simplifyDebugEnabled()) {
+        const StructuredNode *Bad = Tree.getNode(Current);
+        std::fprintf(stderr,
+                     "[simplify-exit] target=%u not-straight node=%u kind=%u "
+                     "block=%u\n",
+                     static_cast<unsigned>(Goto->Target),
+                     static_cast<unsigned>(Current),
+                     Bad == nullptr ? 999u : static_cast<unsigned>(Bad->Kind),
+                     Bad == nullptr ? 999u : static_cast<unsigned>(Bad->Block));
+      }
+      ++Counters.ExitNotStraight;
+      return false;
+    }
+    if (Done) {
+      break;
+    }
+    Current = nextRenderedSibling(Tree, Parents, Current);
+    if (Current == InvalidNodeId) {
+      ++Counters.ExitNotTerminal;
+      return false;
+    }
+  }
+  if (Stats.Statements > MaxExitStatements || Stats.Calls > MaxExitCalls) {
+    if (simplifyDebugEnabled()) {
+      std::fprintf(stderr,
+                   "[simplify-exit] target=%u too-large statements=%zu calls=%zu\n",
+                   static_cast<unsigned>(Goto->Target), Stats.Statements,
+                   Stats.Calls);
+    }
+    ++Counters.ExitTooLarge;
+    return false;
+  }
+
+  // A copy must not duplicate a recovery gap: the compile ratchet counts TODO
+  // occurrences in the rendered text, so copying a placeholder would inflate
+  // the counter without recovering anything.
+  for (NodeId Node : Run) {
+    const StructuredNode *RunNode = Tree.getNode(Node);
+    if (RunNode == nullptr) {
+      ++Counters.ExitNotStraight;
+      return false;
+    }
+    for (PayloadRef Ref : RunNode->Statements) {
+      if (Cfg.payloadHasTodo(Ref)) {
+        ++Counters.ExitTodo;
+        return false;
+      }
+    }
+  }
+
+  std::vector<NodeId> Copies;
+  Copies.reserve(Run.size());
+  for (NodeId Node : Run) {
+    const NodeId Copy = copyStraightLineSubtree(Tree, Node);
+    if (Copy == InvalidNodeId) {
+      ++Counters.ExitNotStraight;
+      return false;
+    }
+    Copies.push_back(Copy);
+  }
+
+  StructuredNode Arm;
+  Arm.Kind = StructuredNodeKind::Sequence;
+  Arm.Children = std::move(Copies);
+  const NodeId ArmId = Tree.addNode(std::move(Arm));
+
+  // The goto was taken exactly when the arm was taken, so the condition stays
+  // as it is and only the arm content changes.
+  StructuredNode &Rewritten = Tree.nodes()[Id];
+  Rewritten.Then = ArmId;
+  Rewritten.Else = InvalidNodeId;
+  Rewritten.Children.clear();
+  if (!GotoInThen) {
+    Rewritten.ConditionNegated = !Rewritten.ConditionNegated;
+  }
+  ++Counters.ExitCopied;
+  return true;
+}
+
 // GotoSimplifier (angr's goto.py): a goto whose target label is the very next
 // rendered node is a no-op, because control falls there anyway.  Only the
 // sequence case is handled here; a goto inside an If arm keeps its condition
@@ -597,6 +823,27 @@ private:
   SimplifyCounters &Counters;
 };
 
+class ExitDuplicator final : public RegionSimplifier {
+public:
+  explicit ExitDuplicator(SimplifyCounters &Counters) : Counters(Counters) {}
+
+  const char *name() const override { return "ExitDuplicator"; }
+
+  bool simplify(StructuredCFG &Cfg, StructuredTree &Tree,
+                NodeId Root) override {
+    std::map<BlockId, NodeId> Labels;
+    collectLabelNodes(Tree, Root, Labels);
+    return runRewriteRounds(
+        Tree, Root, [&](StructuredTree &Mutable, NodeId Id,
+                        const std::vector<NodeId> &Parents) {
+          return tryDuplicateExit(Cfg, Mutable, Id, Parents, Labels, Counters);
+        });
+  }
+
+private:
+  SimplifyCounters &Counters;
+};
+
 class GotoSimplifier final : public RegionSimplifier {
 public:
   explicit GotoSimplifier(SimplifyCounters &Counters) : Counters(Counters) {}
@@ -651,6 +898,12 @@ buildRegionSimplifierChain(SimplifyCounters &Counters) {
   Chain.push_back(std::make_unique<EmptyNodeRemover>(Counters));
   Chain.push_back(std::make_unique<GotoSimplifier>(Counters));
   Chain.push_back(std::make_unique<IfSkipTailSimplifier>(Counters));
+  // The exit duplicator is not one of angr's region simplifiers: it is the
+  // tree-level counterpart of the ReturnDuplicator deoptimization pass, which
+  // runs before structuring in angr.  Here the tree is the only place the
+  // guard/goto shape can still be rewritten, so it runs after the cheap
+  // rewrites (R1 moves code, this one copies).
+  Chain.push_back(std::make_unique<ExitDuplicator>(Counters));
   return Chain;
 }
 

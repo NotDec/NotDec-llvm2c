@@ -191,6 +191,10 @@ using PayloadMaterializeResultHook =
     std::function<void(const PayloadMaterializeContext &,
                        PayloadMaterializeResult,
                        const std::vector<PayloadRef> &)>;
+// The renderer classifies a payload as a recovery gap (a TODO placeholder).
+// Region simplifiers may copy payloads, and the compile ratchet counts TODO
+// occurrences in the rendered text, so a copy has to ask first.
+using PayloadTodoHook = std::function<bool(PayloadRef)>;
 
 struct StructuredSwitchCase {
   PayloadRef Value;
@@ -301,6 +305,13 @@ public:
                                  bool SupportsPredecessorRewrite = false,
                                  bool SupportsGroupedPredecessorRewrite = false);
   void setPayloadMaterializeResultHook(PayloadMaterializeResultHook Hook);
+  void setPayloadTodoHook(PayloadTodoHook Hook) {
+    PayloadTodoHookFn = std::move(Hook);
+  }
+  bool payloadHasTodo(PayloadRef Ref) const {
+    return PayloadTodoHookFn != nullptr && Ref.isValid() &&
+           PayloadTodoHookFn(Ref);
+  }
   bool hasPayloadMaterializeHook() const;
   bool hasPredecessorRewritePayloadMaterializeHook() const;
   bool hasGroupedPredecessorRewritePayloadMaterializeHook() const;
@@ -367,6 +378,7 @@ private:
   PayloadMaterializeHook MaterializeHook;
   std::map<PayloadId, std::size_t> PayloadKeys;
   PayloadMaterializeResultHook MaterializeResultHook;
+  PayloadTodoHook PayloadTodoHookFn;
   bool MaterializeHookSupportsPredecessorRewrite = false;
   bool MaterializeHookSupportsGroupedPredecessorRewrite = false;
   std::unordered_map<PayloadId, PayloadId> PayloadOrigins;
