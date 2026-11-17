@@ -7,7 +7,7 @@ CLANG ?= clang-14
 
 # current dir should be test/sysy, and remember to create out_functional folder
 current_dir = $(shell pwd)
-LLVM2C := $(current_dir)/../../build/bin/notdec-llvm2c
+LLVM2C ?= $(current_dir)/../../build/bin/notdec-llvm2c
 
 # targets
 FUNCTIONALDIR = functional
