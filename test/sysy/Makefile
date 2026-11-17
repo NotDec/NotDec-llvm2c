@@ -3,7 +3,7 @@
 # default target
 test: cllc
 
-CLANG = clang-14
+CLANG ?= clang-14
 
 # current dir should be test/sysy, and remember to create out_functional folder
 current_dir = $(shell pwd)

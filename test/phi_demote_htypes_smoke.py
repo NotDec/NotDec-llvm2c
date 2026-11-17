@@ -28,6 +28,8 @@ def main() -> int:
                 "--dump-htypes",
                 str(htypes_path),
                 "--gen-work-dir",
+                "--work-dir",
+                str(work_dir / "notdec-workdir"),
             ],
             text=True,
             stdout=subprocess.PIPE,
