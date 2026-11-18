@@ -297,6 +297,19 @@ ExtValuePtr canonicalizeExtValue(ExtValuePtr Val, llvm::User *User,
         }
       }
       assert(User != nullptr && "llvmValue2ExtVal: Constant User is Null!");
+      // ConstantDataSequential (string/array/vector of raw elements) stores its
+      // elements instead of an operand list, so getNumOperands() is 0.
+      // ExprBuilder::visitConstant walks it with getElementAsConstant() and
+      // passes (aggregate, element index) as the use site; that pair is still a
+      // stable identity for the element, it just cannot satisfy the operand
+      // check below.
+      if (auto *CDS = dyn_cast<ConstantDataSequential>(User)) {
+        assert(OpInd >= 0 &&
+               static_cast<unsigned long>(OpInd) < CDS->getNumElements() &&
+               "llvmValue2ExtVal: ConstantDataSequential element index out of "
+               "range");
+        return UConstant{.Val = cast<Constant>(*V), .User = User, .OpInd = OpInd};
+      }
       assert(OpInd >= 0 && static_cast<unsigned long>(OpInd) < User->getNumOperands() &&
              User->getOperand(OpInd) == *V &&
              "llvmValue2ExtVal: constant not used by user");
