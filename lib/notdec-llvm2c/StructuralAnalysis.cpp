@@ -329,10 +329,26 @@ void CFGBuilder::visitAllocaInst(llvm::AllocaInst &I) {
   } else {
     auto *FD = FCtx.getSAContext().getIntrinsic("alloca");
     if (I.isArrayAllocation()) {
-      // only allow alloca char, n;
-      assert(I.getAllocatedType()->isIntegerTy(8));
+      // `alloca T, N`: the operand is the element count while C alloca() takes
+      // a byte size.  The legacy wasm2llvm shape was `alloca i8, N`; clang also
+      // emits typed VLAs (`alloca i32, i64 25`), so scale by the element size
+      // instead of requiring i8.
       auto Arg = EB.visitValue(I.getOperand(0), &I, 0);
-      Arg = getTypeBuilder().checkCast(Arg, FD->getParamDecl(0)->getType());
+      QualType SizeTy = FD->getParamDecl(0)->getType();
+      Arg = getTypeBuilder().checkCast(Arg, SizeTy);
+      auto AT = I.getAllocatedType();
+      auto &DL = I.getModule()->getDataLayout();
+      assert(AT->isSized() && "alloca: allocated type must be sized");
+      const uint64_t ElemSize = DL.getTypeAllocSize(AT).getFixedValue();
+      if (ElemSize != 1) {
+        auto *SizeLit = clang::IntegerLiteral::Create(
+            Ctx, llvm::APInt(Ctx.getTypeSize(SizeTy), ElemSize), SizeTy,
+            clang::SourceLocation());
+        Arg = clang::BinaryOperator::Create(
+            Ctx, Arg, SizeLit, clang::BO_Mul, SizeTy, clang::VK_PRValue,
+            clang::OK_Ordinary, clang::SourceLocation(),
+            clang::FPOptionsOverride());
+      }
       clang::Expr *CallArgStorage[] = {Arg};
       llvm::ArrayRef<clang::Expr *> CallArgs(CallArgStorage);
       auto Call = clang::CallExpr::Create(
@@ -443,9 +459,23 @@ std::vector<clang::Expr *> TypeBuilder::tryGepZero(clang::Expr *Val) {
 clang::Expr *handleGEP(clang::ASTContext &Ctx, ExprBuilder &EB, TypeBuilder &TB,
                        llvm::GEPOperator &I) {
   clang::Expr *Val = EB.visitValue(I.getPointerOperand(), &I, 0);
-  if (Val->getType()->isVoidPointerType()) {
-    clang::QualType SourceTy = TB.visitType(*I.getSourceElementType());
-    clang::QualType SourcePtrTy = Ctx.getPointerType(SourceTy);
+  clang::QualType SourceTy = TB.visitType(*I.getSourceElementType());
+  clang::QualType SourcePtrTy = Ctx.getPointerType(SourceTy);
+  bool NeedCast = Val->getType()->isVoidPointerType();
+  if (!NeedCast && Val->getType()->isPointerType()) {
+    clang::QualType Pointee = Val->getType()->getPointeeType();
+    // GEP carries its own source element type.  When the recovered AST type is
+    // a different kind (type-punned global, union member, layout-equivalent
+    // struct vs array), reinterpret first: otherwise the index walk below
+    // follows the wrong layout, e.g. it rejects a dynamic index into what the
+    // GEP knows is an array as a non-constant struct field index.
+    NeedCast = !Pointee.isNull() &&
+               (Pointee->isArrayType() != SourceTy->isArrayType() ||
+                Pointee->isRecordType() != SourceTy->isRecordType() ||
+                Pointee->isPointerType() != SourceTy->isPointerType() ||
+                Pointee->isIntegerType() != SourceTy->isIntegerType());
+  }
+  if (NeedCast) {
     Val = createCStyleCastExpr(Ctx, SourcePtrTy, clang::VK_PRValue,
                                clang::CK_BitCast, Val);
   }
@@ -2218,6 +2248,24 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
 
     FD = createFunctionDecl(TUD, "fabs", Names, ParamTys, RetTy);
     TUD->addDecl(FD);
+  } else if (F.getIntrinsicID() == llvm::Intrinsic::stacksave) {
+    // clang emits the stack save/restore pair for VLA-like allocations; map it
+    // to the builtins of the same name so the printed C stays compilable.
+    if (auto F1 = AM->getFuncDeclaration("__builtin_stack_save")) {
+      return F1;
+    }
+    FD = createFunctionDecl(TUD, "__builtin_stack_save", {}, {},
+                            getASTContext().VoidPtrTy);
+    TUD->addDecl(FD);
+  } else if (F.getIntrinsicID() == llvm::Intrinsic::stackrestore) {
+    if (auto F1 = AM->getFuncDeclaration("__builtin_stack_restore")) {
+      return F1;
+    }
+    const char *Names[] = {"addr"};
+    QualType ParamTys[1] = {getASTContext().VoidPtrTy};
+    FD = createFunctionDecl(TUD, "__builtin_stack_restore", Names, ParamTys,
+                            getASTContext().VoidTy);
+    TUD->addDecl(FD);
   } else if (F.getIntrinsicID() == llvm::Intrinsic::abs) {
     if (auto F1 = AM->getFuncDeclaration("abs")) {
       return F1;
@@ -2252,6 +2300,22 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
     }
 
     FD = createFunctionDecl(TUD, CFName.c_str(), Names, ParamTys, RetTy);
+    TUD->addDecl(FD);
+  } else if (F.getIntrinsicID() == llvm::Intrinsic::fmuladd) {
+    // clang contracts `a * b + c` into llvm.fmuladd by default.  A fused call
+    // is a legal choice for fmuladd (LangRef allows either), and fma/fmaf are
+    // ordinary C library declarations.
+    QualType RetTy = getTypeBuilder().visitType(*F.getReturnType());
+    const bool IsFloat = F.getReturnType()->isFloatTy();
+    assert((IsFloat || F.getReturnType()->isDoubleTy()) &&
+           "fmuladd: only scalar float/double are handled");
+    const char *FName = IsFloat ? "fmaf" : "fma";
+    if (auto F1 = AM->getFuncDeclaration(FName)) {
+      return F1;
+    }
+    const char *Names[] = {"x", "y", "z"};
+    QualType ParamTys[] = {RetTy, RetTy, RetTy};
+    FD = createFunctionDecl(TUD, FName, Names, ParamTys, RetTy);
     TUD->addDecl(FD);
   } else {
     assert(false && "unhandled intrinsic.");
@@ -2888,13 +2952,36 @@ clang::Expr *ExprBuilder::visitConstant(llvm::Constant &C, llvm::User *User,
     return addrOf(Ctx, makeDeclRefExpr(SCtx.getGlobalDecl(*GO)));
   } else if (llvm::ConstantAggregate *CA =
                  llvm::dyn_cast<llvm::ConstantAggregate>(&C)) {
-    // struct and array
+    // Struct and array initializers.  The expected type decides the element
+    // types: arrays use the element type, records use one field type per
+    // operand (global initializers pass the VarDecl's record type), and
+    // anything else falls back to untyped elements.
+    if (Ty.isNull()) {
+      Ty = TB.visitType(*CA->getType());
+    }
     llvm::SmallVector<clang::Expr *> vec(CA->getNumOperands());
-    assert(Ty->isArrayType());
-    auto ElemTy = Ty->getArrayElementTypeNoTypeQual();
-    for (unsigned i = 0; i < CA->getNumOperands(); i++) {
-      // TODO Pass type to operand.
-      vec[i] = visitValue(CA->getOperand(i), CA, i, clang::QualType(ElemTy, 0));
+    if (Ty->isArrayType()) {
+      auto ElemTy = Ty->getArrayElementTypeNoTypeQual();
+      for (unsigned i = 0; i < CA->getNumOperands(); i++) {
+        vec[i] = visitValue(CA->getOperand(i), CA, i,
+                            clang::QualType(ElemTy, 0));
+      }
+    } else if (auto *RT = Ty->getAs<clang::RecordType>()) {
+      unsigned i = 0;
+      for (clang::FieldDecl *Field : RT->getDecl()->fields()) {
+        if (i >= CA->getNumOperands()) {
+          break;
+        }
+        vec[i] = visitValue(CA->getOperand(i), CA, i, Field->getType());
+        ++i;
+      }
+      for (; i < CA->getNumOperands(); ++i) {
+        vec[i] = visitValue(CA->getOperand(i), CA, i, clang::QualType());
+      }
+    } else {
+      for (unsigned i = 0; i < CA->getNumOperands(); i++) {
+        vec[i] = visitValue(CA->getOperand(i), CA, i, clang::QualType());
+      }
     }
     return new (Ctx) clang::InitListExpr(Ctx, clang::SourceLocation(), vec,
                                          clang::SourceLocation());
