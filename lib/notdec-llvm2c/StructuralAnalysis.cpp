@@ -243,10 +243,10 @@ clang::CastKind convertCastKind(llvm::Instruction::CastOps OpCode,
     ck = clang::CK_AddressSpaceConversion;
     break;
   default:
-    llvm::errs() << __FILE__ << ":" << __LINE__ << ": "
-                 << "CFGBuilder.visitCastInst: unexpected opcode: " << OpCode
-                 << "\n";
-    std::abort();
+    // 未知 cast：按位重解释处理。打印成 C 强转，语义上是"重新解释这块内存"，
+    // 对无法命名的 cast 种类是最保守的选择。调用方（visitCastInst）负责记诊断。
+    ck = clang::CK_BitCast;
+    break;
   }
   return ck;
 }
@@ -1872,10 +1872,14 @@ void CFGBuilder::visitUnaryOperator(llvm::UnaryOperator &I) {
     op = clang::UO_Minus;
     break;
   default:
-    llvm::errs() << __FILE__ << ":" << __LINE__ << ": "
-                 << "CFGBuilder.visitUnaryOperator: unexpected opcode: "
-                 << I.getOpcode() << "\n";
-    std::abort();
+    if (FCtx.getSAContext().getOpts().strict) {
+      std::abort();
+    }
+    // 未知一元运算：记诊断并跳过这条语句，继续生成其余代码。
+    FCtx.getSAContext().getDiagnostics().warning(
+        FCtx.getFunction().getName(), llvmObjToString(&I),
+        "unexpected unary opcode skipped");
+    return;
   }
   clang::Expr *expr =
       createUnaryOperator(Ctx, EB.visitValue(I.getOperand(0), &I, 0), op,
@@ -3132,10 +3136,18 @@ clang::Expr *ExprBuilder::visitValue(llvm::Value *Val, llvm::User *User,
                    llvm::dyn_cast_or_null<llvm::Constant>(Val)) {
       Ret = visitConstant(*C, User, OpInd, Ty);
     } else {
-      llvm::errs() << __FILE__ << ":" << __LINE__ << ": "
-                   << "UnImplemented: ExprBuilder.visitValue cannot handle: "
-                   << *Val << "\n";
-      std::abort();
+      if (SCtx.getOpts().strict) {
+        std::abort();
+      }
+      // 例如 Function/BasicBlock/Argument 之外的值种类。给出零值兜底并记录，
+      // 让整份输出还能继续生成。
+      SCtx.getDiagnostics().error(
+          FCtx != nullptr ? FCtx->getFunction().getName() : llvm::StringRef(),
+          llvmObjToString(Val), "unhandled value kind lowered to a zero value");
+      Ret = makeFallbackExpr(*Val, Ty, "unhandled value");
+      if (Ret == nullptr) {
+        return nullptr;
+      }
     }
   }
 
@@ -3437,6 +3449,37 @@ clang::Expr *ExprBuilder::getNull(clang::QualType Ty) {
   }
 }
 
+// 无法转换的值/常量的兜底表达式：标量和指针用 0，其它类型返回 nullptr
+// （调用方拿不到表达式时保持旧行为）。诊断由调用方记录。
+clang::Expr *ExprBuilder::makeFallbackExpr(llvm::Value &Val, clang::QualType Ty,
+                                           llvm::StringRef Reason) {
+  if (Ty.isNull()) {
+    Ty = TB.visitType(*Val.getType());
+  }
+  if (Ty.isNull() || Ty->isVoidType()) {
+    return nullptr;
+  }
+  if (auto *FD = FCtx != nullptr ? FCtx->getSAContext().getFunctionDecl(
+                                       FCtx->getFunction())
+                                 : nullptr) {
+    (void)FD;
+  }
+  if (Ty->isPointerType()) {
+    return getNull(Ty);
+  }
+  if (Ty->isIntegerType()) {
+    return clang::IntegerLiteral::Create(Ctx, llvm::APInt(
+                                                  Ctx.getTypeSize(Ty), 0, false),
+                                         Ty, clang::SourceLocation());
+  }
+  if (Ty->isFloatingType()) {
+    return clang::FloatingLiteral::Create(
+        Ctx, llvm::APFloat::getZero(Ctx.getFloatTypeSemantics(Ty)), true, Ty,
+        clang::SourceLocation());
+  }
+  return nullptr;
+}
+
 clang::Expr *ExprBuilder::visitConstant(llvm::Constant &C, llvm::User *User,
                                         long OpInd, clang::QualType Ty) {
   // Check HighTypes for possible type.
@@ -3678,17 +3721,29 @@ clang::Expr *ExprBuilder::visitConstant(llvm::Constant &C, llvm::User *User,
                           (llvm::Instruction::BinaryOps)CE->getOpcode(), *CE,
                           CE->getOperand(0), CE->getOperand(1), nullptr);
     default:
-      llvm::errs() << __FILE__ << ":" << __LINE__ << ": "
-                   << "UnImplemented: ExprBuilder.visitConstant cannot handle "
-                      "ConstantExpr: "
-                   << *CE << "\n";
-      std::abort();
+      if (SCtx.getOpts().strict) {
+        std::abort();
+      }
+      SCtx.getDiagnostics().warning(
+          FCtx != nullptr ? FCtx->getFunction().getName() : llvm::StringRef(),
+          llvmObjToString(&C),
+          "unsupported constant expression lowered to a zero value");
+      if (auto *Fallback = makeFallbackExpr(C, Ty, "constant expression")) {
+        return Fallback;
+      }
+      return nullptr;
     }
   }
-  llvm::errs() << __FILE__ << ":" << __LINE__ << ": "
-               << "UnImplemented: ExprBuilder.visitConstant cannot handle: "
-               << C << "\n";
-  std::abort();
+  if (SCtx.getOpts().strict) {
+    std::abort();
+  }
+  SCtx.getDiagnostics().warning(
+      FCtx != nullptr ? FCtx->getFunction().getName() : llvm::StringRef(),
+      llvmObjToString(&C), "unsupported constant lowered to a zero value");
+  if (auto *Fallback = makeFallbackExpr(C, Ty, "constant")) {
+    return Fallback;
+  }
+  return nullptr;
 }
 
 /// get the label for the block. Create if not exist.

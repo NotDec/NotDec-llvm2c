@@ -326,6 +326,9 @@ protected:
   }
 
   clang::Expr *getNull(clang::QualType Ty);
+  // 标量/指针的零值兜底；其它类型返回 nullptr。
+  clang::Expr *makeFallbackExpr(llvm::Value &Val, clang::QualType Ty,
+                                llvm::StringRef Reason);
   clang::Expr *getUndef(clang::QualType Ty);
 
 public:
