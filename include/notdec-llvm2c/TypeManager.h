@@ -16,6 +16,7 @@
 #include "ASTManager.h"
 #include "Interface.h"
 #include "Interface/HType.h"
+#include "notdec-backends/Core/CodegenDiagnostics.h"
 
 namespace notdec::llvm2c {
 
@@ -45,6 +46,7 @@ class ClangTypeResult {
   // those records out, so their internal AST field type is a pointer while the
   // printer uses this original aggregate spelling to show the recovered shape.
   std::map<clang::FieldDecl *, std::string> ForcedFieldTypeStrings;
+  CodegenDiagnostics *Diag = nullptr;
   // Original HType fields that participate in a direct by-value aggregate
   // cycle.
   std::set<const ast::FieldDecl *> CyclicByValueFields;
@@ -84,6 +86,13 @@ public:
 
   clang::RecordDecl *convertUnion(ast::UnionDecl *UD);
   clang::RecordDecl *convertStruct(ast::RecordDecl *RD, bool isMemory = false);
+
+  // 可选。字段类型与恢复字节范围不一致时的降级会记录在这里。
+  void setDiagnostics(CodegenDiagnostics *D) { Diag = D; }
+  // 把字段类型调整成与恢复出来的字节范围等宽：布局是硬约束，类型只是表达。
+  clang::QualType fitFieldType(clang::QualType QT, int64_t SizeBytes,
+                               llvm::StringRef FieldName,
+                               llvm::StringRef OwnerName);
 
   void declareDecls();
   void defineDecls();

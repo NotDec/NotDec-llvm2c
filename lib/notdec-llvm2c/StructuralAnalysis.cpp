@@ -2262,6 +2262,9 @@ CodegenDiagnostics decompileModule(CodegenRequest Req,
   std::shared_ptr<ASTManager> AM = std::make_shared<ASTManager>(OS, AST);
   std::shared_ptr<ClangTypeResult> CT =
       HTR == nullptr ? nullptr : std::make_shared<ClangTypeResult>(HTR, AM);
+  if (CT != nullptr) {
+    CT->setDiagnostics(&Diags);
+  }
 
   // 布局一致性是 C 产物可用的前提：AST 里的指针宽度必须等于模块 DataLayout。
   {

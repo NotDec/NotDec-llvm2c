@@ -856,6 +856,7 @@ clang::RecordDecl *ClangTypeResult::convertUnion(ast::UnionDecl *UD) {
   for (auto &Member : UD->getMembers()) {
     auto *ValueTy = Member.Type;
     auto QT = toLValueType(Ctx, convertType(ValueTy));
+    QT = fitFieldType(QT, Member.R.Size, Member.Name, UD->getName());
     auto *CycleTarget = getDirectAggregateFieldValueDecl(Member.Type);
     bool BreakCycle = CycleTarget != nullptr && isCyclicByValueField(Member);
     if (BreakCycle) {
@@ -876,6 +877,40 @@ clang::RecordDecl *ClangTypeResult::convertUnion(ast::UnionDecl *UD) {
   return Ret;
 }
 
+// 字段类型必须与恢复出来的字节范围一致，否则打印出的 C 结构体会整体漂移：
+// 例如恢复布局说 field 在 [0,4)，而它的类型是 8 字节指针，后续字段就会被推到
+// 错误偏移。类型和布局不一致时以布局为准，退化成等宽整数/字节数组。
+clang::QualType ClangTypeResult::fitFieldType(clang::QualType QT,
+                                              int64_t SizeBytes,
+                                              llvm::StringRef FieldName,
+                                              llvm::StringRef OwnerName) {
+  if (SizeBytes <= 0) {
+    return QT;
+  }
+  auto ActualOpt = llvm::expectedToOptional(getTypeSizeInChars(QT));
+  if (ActualOpt && *ActualOpt == SizeBytes) {
+    return QT;
+  }
+  clang::QualType Fallback;
+  if (SizeBytes == 1 || SizeBytes == 2 || SizeBytes == 4 || SizeBytes == 8) {
+    Fallback =
+        Ctx.getIntTypeForBitwidth(static_cast<unsigned>(SizeBytes * 8), false);
+  }
+  if (Fallback.isNull()) {
+    Fallback = Ctx.getConstantArrayType(
+        Ctx.CharTy, llvm::APInt(32, static_cast<uint64_t>(SizeBytes)), nullptr,
+        clang::ArraySizeModifier::Normal, 0);
+  }
+  if (Diag != nullptr) {
+    std::string Msg = "field type does not match its recovered byte range (" +
+                      std::to_string(ActualOpt.value_or(-1)) + " vs " +
+                      std::to_string(SizeBytes) +
+                      " bytes); using a width-preserving type";
+    Diag->warning(OwnerName, FieldName, Msg);
+  }
+  return Fallback;
+}
+
 clang::RecordDecl *ClangTypeResult::convertStruct(ast::RecordDecl *RD,
                                                   bool isMemory) {
   auto *TUD = AM->getTypeDefinitions();
@@ -888,6 +923,7 @@ clang::RecordDecl *ClangTypeResult::convertStruct(ast::RecordDecl *RD,
   for (auto &Field : RD->getFields()) {
     auto *ValueTy = Field.Type;
     auto QT = toLValueType(Ctx, convertType(ValueTy));
+    QT = fitFieldType(QT, Field.R.Size, Field.Name, RD->getName());
     auto *CycleTarget = getDirectAggregateFieldValueDecl(Field.Type);
     bool BreakCycle = CycleTarget != nullptr && isCyclicByValueField(Field);
     if (BreakCycle) {
