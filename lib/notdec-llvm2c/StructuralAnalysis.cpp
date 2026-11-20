@@ -2707,9 +2707,11 @@ void SAContext::createDecls() {
     for (llvm::Argument &Arg : F.args()) {
       clang::IdentifierInfo *ArgII =
           getIdentifierInfo(getValueNamer().getArgName(Arg));
+      // 参数声明必须和 FD 的函数类型用同一套 ABI 规则，否则打印出来的
+      // 参数类型会和函数类型不一致（`extern int printf(long, ...)`）。
       clang::ParmVarDecl *PVD = clang::ParmVarDecl::Create(
           getASTContext(), FD, clang::SourceLocation(), clang::SourceLocation(),
-          ArgII, TB.getTypeL(&Arg), nullptr, clang::SC_None, nullptr);
+          ArgII, TB.getParamType(Arg), nullptr, clang::SC_None, nullptr);
       Params.push_back(PVD);
     }
     FD->setParams(Params);
@@ -2833,9 +2835,10 @@ void SAFuncContext::run() {
       getASTContext(), TUD, clang::SourceLocation(), clang::SourceLocation(),
       II, PrevFD->getType(), nullptr, SAContext::getStorageClass(Func));
   FD->setPreviousDeclaration(PrevFD);
-
-  // We do not need to create ParamDecl because we handle it in the entry
-  // block.
+  // 复用声明的 ParmVarDecl。以前这里不设置 params：FunctionDecl::getNumParams()
+  // 读的是函数类型上的参数个数，而 ParamInfo 是空的，打印时等于越界读，得到
+  // 的类型也可能和声明不一致（`void* arg_2` 的声明配 `long arg_2` 的定义）。
+  FD->setParams(PrevFD->parameters());
 
   std::deque<llvm::BasicBlock *> TopoSort;
   for (llvm::po_iterator<llvm::BasicBlock *>
@@ -3053,13 +3056,40 @@ clang::QualType TypeBuilder::getFunctionType(
   return visitFunctionType(*F.getFunctionType(), EPI, &F);
 }
 
+clang::QualType TypeBuilder::reconcileAbiType(llvm::Type *IRTy,
+                                              clang::QualType Recovered,
+                                              llvm::StringRef FuncName) {
+  // ABI 边界上"指针永不打成整数"：IR 说这个参数/返回值是 ptr，就必须打印成
+  // 指针类型。恢复结果给出 64 位整数（top:64 / sint:64）时，C 里把它当整数
+  // 传递会得到 `printf(long, ...)` 这类既不可读也不可靠的签名。反方向保留
+  // 恢复结果（IR 是整数而恢复成指针，正是 PNDiff 要表达的）。
+  if (IRTy == nullptr || !IRTy->isPointerTy()) {
+    return Recovered;
+  }
+  if (!Recovered.isNull() && Recovered->isPointerType()) {
+    return Recovered;
+  }
+  if (Diag != nullptr) {
+    Diag->note(FuncName, llvmObjToString(IRTy),
+               "IR pointer type had a non-pointer recovered type at an ABI "
+               "boundary; using void*");
+  }
+  return Ctx.getPointerType(Ctx.VoidTy);
+}
+
+clang::QualType TypeBuilder::getParamType(const llvm::Argument &Arg) {
+  return reconcileAbiType(Arg.getType(),
+                          getTypeL(const_cast<llvm::Argument *>(&Arg)),
+                          Arg.getParent()->getName());
+}
+
 clang::QualType TypeBuilder::visitFunctionType(
     llvm::FunctionType &Ty, const clang::FunctionProtoType::ExtProtoInfo &EPI,
     llvm::Function *ActualFunc) {
   llvm::SmallVector<clang::QualType, 8> Args(Ty.getNumParams());
   for (unsigned i = 0; i < Ty.getNumParams(); i++) {
     if (ActualFunc != nullptr) {
-      Args[i] = getTypeL(ActualFunc->getArg(i));
+      Args[i] = getParamType(*ActualFunc->getArg(i));
     } else {
       Args[i] = visitType(*Ty.getParamType(i));
     }
@@ -3070,7 +3100,8 @@ clang::QualType TypeBuilder::visitFunctionType(
     auto RetV = ReturnValue{.Func = ActualFunc};
     if (CT != nullptr && CT->hasType(RetV)) {
       InHighType = true;
-      RetTy = getTypeL(RetV);
+      RetTy = reconcileAbiType(ActualFunc->getReturnType(), getTypeL(RetV),
+                               ActualFunc->getName());
     }
   }
 

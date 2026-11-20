@@ -201,6 +201,12 @@ public:
   clang::QualType
   getFunctionType(llvm::Function &Func,
                   const clang::FunctionProtoType::ExtProtoInfo &EPI);
+  // ABI 边界规则：IR 是 ptr 而恢复类型不是指针时，用 void*。返回值和参数都必须
+  // 走这里，否则同一声明在不同打印路径下会得到不同的参数类型。
+  clang::QualType reconcileAbiType(llvm::Type *IRTy,
+                                   clang::QualType Recovered,
+                                   llvm::StringRef FuncName);
+  clang::QualType getParamType(const llvm::Argument &Arg);
   clang::QualType visitStructType(llvm::StructType &Ty);
   clang::QualType visitType(llvm::Type &Ty);
 
@@ -646,10 +652,12 @@ public:
     for (llvm::Argument &Arg : FCtx.getFunction().args()) {
       clang::IdentifierInfo *II =
           FCtx.getIdentifierInfo(FCtx.getValueNamer().getArgName(Arg));
+      // 和声明侧用同一套 ABI 规则：IR 是 ptr 的参数不能打印成整数类型，
+      // 否则定义与声明的签名会不一致。
       clang::ParmVarDecl *PD = clang::ParmVarDecl::Create(
           Ctx, FCtx.getFunctionDecl(), clang::SourceLocation(),
           clang::SourceLocation(), II,
-          FCtx.getTypeBuilder().getTypeL(&Arg), nullptr,
+          FCtx.getTypeBuilder().getParamType(Arg), nullptr,
           clang::SC_None, nullptr);
       addExprOrStmt(Arg, *makeDeclRefExpr(PD));
       FCtx.getFunctionDecl()->addDecl(PD);
