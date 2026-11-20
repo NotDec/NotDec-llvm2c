@@ -69,11 +69,15 @@ struct HTypeResult {
     }
     return Ty;
   }
+  // 返回删除的 key 数（lower/upper 各算一次）。IR 变换删除指令后，结果里
+  // 指向已释放 Value 的条目必须清掉，否则后续打印会解引用悬空指针。
   template <class Pred>
-  void eraseValueTypesIf(Pred &&ShouldErase) {
+  std::size_t eraseValueTypesIf(Pred &&ShouldErase) {
+    std::size_t Erased = 0;
     for (auto It = ValueTypesLower.begin(); It != ValueTypesLower.end();) {
       if (ShouldErase(It->first)) {
         It = ValueTypesLower.erase(It);
+        ++Erased;
       } else {
         ++It;
       }
@@ -81,10 +85,12 @@ struct HTypeResult {
     for (auto It = ValueTypesUpper.begin(); It != ValueTypesUpper.end();) {
       if (ShouldErase(It->first)) {
         It = ValueTypesUpper.erase(It);
+        ++Erased;
       } else {
         ++It;
       }
     }
+    return Erased;
   }
   template <class Pred>
   void eraseContraVariantValuesIf(Pred &&ShouldErase) {

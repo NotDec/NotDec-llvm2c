@@ -2207,6 +2207,65 @@ void demoteSSAFixHT(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
   }
 }
 
+namespace {
+
+// 收集模块里所有"活着的" llvm::Value，用于在 IR 变换之后清理 HType 结果里
+// 指向已删除值的条目。只做指针比较，不解引用被删掉的对象。
+std::set<const llvm::Value *> collectModuleValues(const llvm::Module &M) {
+  std::set<const llvm::Value *> Values;
+  for (const llvm::GlobalVariable &GV : M.globals()) {
+    Values.insert(&GV);
+    if (GV.hasInitializer()) {
+      for (const llvm::Value *Op : GV.getInitializer()->operand_values()) {
+        Values.insert(Op);
+      }
+    }
+  }
+  for (const llvm::Function &F : M) {
+    Values.insert(&F);
+    for (const llvm::Argument &Arg : F.args()) {
+      Values.insert(&Arg);
+    }
+    for (const llvm::BasicBlock &BB : F) {
+      Values.insert(&BB);
+      for (const llvm::Instruction &I : BB) {
+        Values.insert(&I);
+        for (const llvm::Value *Op : I.operand_values()) {
+          Values.insert(Op);
+        }
+      }
+    }
+  }
+  return Values;
+}
+
+// 把结果里指向"曾经在模块里、现在不在了"的条目标记为过期。
+bool isStaleValue(const ExtValuePtr &Value,
+                  const std::set<const llvm::Value *> &Before,
+                  const std::set<const llvm::Value *> &After) {
+  auto Gone = [&](const llvm::Value *V) {
+    return V != nullptr && Before.count(V) != 0 && After.count(V) == 0;
+  };
+  if (auto *V = std::get_if<llvm::Value *>(&Value)) {
+    return Gone(*V);
+  }
+  if (auto *C = std::get_if<UConstant>(&Value)) {
+    return Gone(C->Val) || Gone(C->User);
+  }
+  if (auto *S = std::get_if<StackObject>(&Value)) {
+    return Gone(S->Allocator);
+  }
+  if (auto *H = std::get_if<HeapObject>(&Value)) {
+    return Gone(H->Allocator);
+  }
+  if (auto *R = std::get_if<ReturnValue>(&Value)) {
+    return Gone(R->Func);
+  }
+  return false;
+}
+
+} // namespace
+
 /// Decompile the module to c and print to a file.
 CodegenDiagnostics decompileModule(CodegenRequest Req,
                                    llvm::raw_fd_ostream &OS) {
@@ -2227,6 +2286,14 @@ CodegenDiagnostics decompileModule(CodegenRequest Req,
 
   if (llvm::verifyModule(M, &llvm::errs())) {
     Diags.error("", M.getName(), "input module does not verify");
+  }
+
+  // 之后会改 IR（demote SSA、GEP 规范化）。先记下当前所有值，改完再把
+  // HTypeResult 里指向已删除值的条目清掉——否则打印阶段会解引用悬空指针
+  // （实测：-g 触发 writeValueCTypes 时 SIGSEGV）。
+  std::set<const llvm::Value *> ValuesBefore;
+  if (HT != nullptr) {
+    ValuesBefore = collectModuleValues(M);
   }
 
   bool UseLegacyPhiDemotion =
@@ -2253,6 +2320,20 @@ CodegenDiagnostics decompileModule(CodegenRequest Req,
     if (llvm::verifyModule(M, &llvm::errs())) {
       Diags.error("", M.getName(),
                   "module does not verify after GEP canonicalization");
+    }
+  }
+
+  if (HT != nullptr && !ValuesBefore.empty()) {
+    const std::set<const llvm::Value *> ValuesAfter = collectModuleValues(M);
+    const std::size_t Erased = HT->eraseValueTypesIf(
+        [&](const ExtValuePtr &V) {
+          return isStaleValue(V, ValuesBefore, ValuesAfter);
+        });
+    if (Erased != 0) {
+      Diags.note("", M.getName(),
+                 "dropped " + std::to_string(Erased) +
+                     " recovered type entr(ies) for values removed by IR "
+                     "preparation (SSA demotion / GEP canonicalization)");
     }
   }
 
