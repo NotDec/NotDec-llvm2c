@@ -65,6 +65,23 @@ struct DemotePhiPass : llvm::PassInfoMixin<DemotePhiPass> {
   static bool isRequired() { return true; }
 };
 
+// 把"后端没法按结构形式解释"的 GEP 改写成 `gep i8, ptr %base, i64 %off`。
+//
+// 设计原因：C 后端有两种 GEP 表达——按结构/数组访问（p->field、p[i]）和按
+// 字节偏移（(char*)p + off）。前者可读但要求恢复类型与 IR 类型形状一致，后者
+// 永远正确但不可读。IR 层的 GEP 形态本身就分这两类：结构体字段访问、数组元素
+// 访问可以保留；标量/向量/指针元素、多级混合索引在 IR 层就表达不了"可读访问"，
+// 提前折叠成字节偏移可以让后端只剩三种情况，也避免恢复类型参与步长计算。
+//
+// 保留形式：`gep T, ptr %p, i64 0, i64 <const>`（T 为 struct）和
+// `gep T, ptr %p, i64 0, i64 %i`（T 为数组）。
+struct CanonicalizeGEPPass : llvm::PassInfoMixin<CanonicalizeGEPPass> {
+  llvm::PreservedAnalyses run(llvm::Function &F,
+                              llvm::FunctionAnalysisManager &);
+
+  static bool isRequired() { return true; }
+};
+
 // ===============
 // Precedence
 // ===============

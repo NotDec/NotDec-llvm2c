@@ -44,6 +44,9 @@ struct Options {
   std::string workDir;
   // 空表示不写诊断文件。交互式工作流把它指到 out/ 下的 JSON。
   std::string diagnosticsPath;
+  // GEP 规范化：把 IR 层无法表达"可读访问"的 GEP 折叠成 gep i8 + 字节偏移。
+  // 关掉只用于 A/B 对比，后端本身两条路径都支持。
+  bool canonicalizeGEP = true;
   // strict=true 保留旧的 abort/assert 语义：不支持的构造直接中断，用于回归
   // 测试确认降级路径没有掩盖新问题。默认 best-effort：降级 + 诊断。
   bool strict = false;

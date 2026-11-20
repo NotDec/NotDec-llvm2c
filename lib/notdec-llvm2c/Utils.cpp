@@ -241,6 +241,139 @@ llvm::PreservedAnalyses DemotePhiPass::run(llvm::Function &F,
   return llvm::PreservedAnalyses::none();
 }
 
+namespace {
+
+// 判断一个 GEP 是否已经是"可读访问"形式，不需要折叠成字节偏移。
+// 保留：`gep T, ptr %p, i64 0, i64 <const>`（T 为 struct）和
+//       `gep T, ptr %p, i64 0, i64 <i>`（T 为数组）。
+bool isReadableGEPShape(llvm::GetElementPtrInst &GEP) {
+  using namespace llvm;
+  if (GEP.hasAllZeroIndices()) {
+    return true;
+  }
+  // 已经是字节偏移形式。
+  if (GEP.getNumIndices() == 1 && GEP.getSourceElementType()->isIntegerTy(8)) {
+    return true;
+  }
+  if (GEP.getNumIndices() != 2) {
+    return false;
+  }
+  auto *Zero = dyn_cast<ConstantInt>(GEP.getOperand(1));
+  if (Zero == nullptr || !Zero->isZero()) {
+    return false;
+  }
+  auto *SourceTy = GEP.getSourceElementType();
+  if (isa<StructType>(SourceTy)) {
+    // 结构体字段索引必须是常量。
+    return isa<ConstantInt>(GEP.getOperand(2));
+  }
+  return isa<ArrayType>(SourceTy) || isa<FixedVectorType>(SourceTy);
+}
+
+// 把 GEP 折叠成 `gep i8, ptr %base, i64 %off`。返回 false 表示这个 GEP 的
+// 索引不是纯整数（例如向量索引），保持原样。
+bool canonicalizeGEP(llvm::GetElementPtrInst &GEP, const llvm::DataLayout &DL) {
+  using namespace llvm;
+  for (Value *Idx : GEP.indices()) {
+    if (!Idx->getType()->isIntegerTy()) {
+      return false;
+    }
+  }
+  if (!GEP.getSourceElementType()->isSized()) {
+    return false;
+  }
+
+  int64_t ConstOff = 0;
+  llvm::SmallVector<std::pair<llvm::Value *, int64_t>, 4> Terms;
+  llvm::Type *CurTy = GEP.getSourceElementType();
+  for (unsigned i = 0; i < GEP.getNumIndices(); ++i) {
+    Value *Idx = GEP.getOperand(i + 1);
+    int64_t Stride = 0;
+    if (i == 0) {
+      Stride = static_cast<int64_t>(DL.getTypeAllocSize(CurTy).getFixedValue());
+    } else if (auto *AT = dyn_cast<ArrayType>(CurTy)) {
+      Stride = static_cast<int64_t>(
+          DL.getTypeAllocSize(AT->getElementType()).getFixedValue());
+      CurTy = AT->getElementType();
+    } else if (auto *VT = dyn_cast<FixedVectorType>(CurTy)) {
+      Stride = static_cast<int64_t>(
+          DL.getTypeAllocSize(VT->getElementType()).getFixedValue());
+      CurTy = VT->getElementType();
+    } else if (auto *ST = dyn_cast<StructType>(CurTy)) {
+      auto *CI = dyn_cast<ConstantInt>(Idx);
+      if (CI == nullptr) {
+        return false;
+      }
+      const uint64_t FieldIndex = CI->getValue().getZExtValue();
+      if (FieldIndex >= ST->getNumElements()) {
+        return false;
+      }
+      ConstOff += static_cast<int64_t>(
+          DL.getStructLayout(ST)->getElementOffset(FieldIndex));
+      CurTy = ST->getElementType(FieldIndex);
+      continue;
+    } else {
+      return false;
+    }
+
+    if (auto *CI = dyn_cast<ConstantInt>(Idx)) {
+      ConstOff += CI->getValue().getSExtValue() * Stride;
+    } else {
+      Terms.emplace_back(Idx, Stride);
+    }
+  }
+
+  IRBuilder<> B(&GEP);
+  auto *I64Ty = B.getInt64Ty();
+  // 常量部分为 0 且存在动态项时不生成 `0 + x` 这样的噪音。
+  Value *Off = (ConstOff == 0 && !Terms.empty())
+                   ? nullptr
+                   : B.getInt64(static_cast<uint64_t>(ConstOff));
+  for (auto &Term : Terms) {
+    Value *Idx = Term.first;
+    if (Idx->getType() != I64Ty) {
+      // GEP 语义：索引按指针位宽做符号扩展/截断。
+      Idx = B.CreateSExtOrTrunc(Idx, I64Ty, "gep.idx");
+    }
+    if (Term.second != 1) {
+      Idx = B.CreateMul(Idx, B.getInt64(static_cast<uint64_t>(Term.second)),
+                        "gep.off");
+    }
+    Off = Off == nullptr ? Idx : B.CreateAdd(Off, Idx, "gep.off");
+  }
+  if (Off == nullptr) {
+    Off = B.getInt64(0);
+  }
+  Value *NewGEP = B.CreateGEP(B.getInt8Ty(), GEP.getPointerOperand(), Off);
+  GEP.replaceAllUsesWith(NewGEP);
+  GEP.eraseFromParent();
+  return true;
+}
+
+} // namespace
+
+llvm::PreservedAnalyses
+CanonicalizeGEPPass::run(llvm::Function &F, llvm::FunctionAnalysisManager &) {
+  using namespace llvm;
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  llvm::SmallVector<llvm::GetElementPtrInst *, 16> Worklist;
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+        if (!isReadableGEPShape(*GEP)) {
+          Worklist.push_back(GEP);
+        }
+      }
+    }
+  }
+  bool Changed = false;
+  for (auto *GEP : Worklist) {
+    Changed |= canonicalizeGEP(*GEP, DL);
+  }
+  return Changed ? llvm::PreservedAnalyses::none()
+                 : llvm::PreservedAnalyses::all();
+}
+
 // https://github.com/llvm/llvm-project/blob/7cf1fef45f13991e2d3b97e0612cfb88bf906a50/llvm/examples/IRTransforms/SimplifyCFG.cpp#L63
 static bool removeDeadBlocks_v1(llvm::Function &F) {
   using namespace llvm;

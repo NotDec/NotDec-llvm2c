@@ -638,9 +638,10 @@ clang::Expr *buildByteOffsetGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
   if (!BasePtr->getType()->isPointerType()) {
     BasePtr = createCStyleCastExpr(Ctx, CharPtrTy, clang::VK_PRValue,
                                    clang::CK_IntegralToPointer, BasePtr);
-  } else if (BasePtr->getType()->isVoidPointerType() ||
-             Ctx.getTypeSize(BasePtr->getType()) !=
-                 Ctx.getTypeSize(CharPtrTy)) {
+  } else if (!Ctx.hasSameType(BasePtr->getType()->getPointeeType(),
+                              Ctx.CharTy)) {
+    // 必须显式转 char*：否则 `p + 8` 会按 p 的元素大小步进，语义就错了
+    // （例如 struct* + 8 是 8 个结构体，不是 8 字节）。
     BasePtr = createCStyleCastExpr(Ctx, CharPtrTy, clang::VK_PRValue,
                                    clang::CK_BitCast, BasePtr);
   }
@@ -2240,6 +2241,19 @@ CodegenDiagnostics decompileModule(CodegenRequest Req,
 
   if (llvm::verifyModule(M, &llvm::errs())) {
     Diags.error("", M.getName(), "module does not verify after SSA demotion");
+  }
+
+  if (opts.canonicalizeGEP) {
+    // GEP 规范化和降级放在 SSA demote 之后、结构分析之前：新插入的 i64
+    // 偏移算术不需要恢复类型，backend 会按 IR 类型打印它们。
+    llvm::ModulePassManager GEPMPM;
+    GEPMPM.addPass(
+        llvm::createModuleToFunctionPassAdaptor(CanonicalizeGEPPass()));
+    GEPMPM.run(M, MAM);
+    if (llvm::verifyModule(M, &llvm::errs())) {
+      Diags.error("", M.getName(),
+                  "module does not verify after GEP canonicalization");
+    }
   }
 
   LLVM_DEBUG(

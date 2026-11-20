@@ -155,6 +155,10 @@ static cl::opt<std::string> codegenDiagnosticsPath(
     cl::desc("Write structured codegen diagnostics (JSON) to this file."),
     cl::init(""), cl::value_desc("path.json"), cl::Optional,
     cl::cat(NotdecLLVM2CCat));
+static cl::opt<bool> noCanonicalizeGEP(
+    "no-canonicalize-gep",
+    cl::desc("Keep non-structural GEPs instead of folding them into i8 GEPs."),
+    cl::init(false), cl::cat(NotdecLLVM2CCat));
 static cl::opt<bool> strictCodegen(
     "llvm2c-strict",
     cl::desc("Abort on unsupported IR constructs instead of degrading."),
@@ -173,6 +177,7 @@ static cl::opt<bool> strictCodegen(
       .structurer = std::string(Algo.getValue().Name),
       .workDir = "",
       .diagnosticsPath = codegenDiagnosticsPath,
+      .canonicalizeGEP = !noCanonicalizeGEP,
       .strict = strictCodegen,
   };
   ::notdec::backend::structuring::setDefaultSAILRDeoptimizationPipelineOptions(
