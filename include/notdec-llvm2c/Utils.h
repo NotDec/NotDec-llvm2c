@@ -24,7 +24,10 @@ bool isSPByMetadata(llvm::GlobalVariable *GV);
 unsigned getLLVMTypeSize(llvm::Type *Ty, unsigned PointerSizeInBits = 0);
 std::string join(std::string path, std::string elem);
 void printModule(llvm::Module &M, const char *path);
-std::unique_ptr<clang::ASTUnit> buildAST(llvm::StringRef FileName);
+// 用模块自己的 target triple 建 clang AST。`TargetTriple` 为空时退回
+// wasm32-unknown-wasi（历史默认值），由调用方决定是否告警。
+std::unique_ptr<clang::ASTUnit> buildAST(llvm::StringRef FileName,
+                                         llvm::StringRef TargetTriple = "");
 clang::QualType getBoolTy(clang::ASTContext &Ctx);
 
 // ===============

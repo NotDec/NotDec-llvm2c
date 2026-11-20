@@ -4,6 +4,7 @@
 #include <clang/Sema/Ownership.h>
 #include <cstddef>
 #include <cstdlib>
+#include <limits>
 #include <llvm/IR/Instruction.h>
 #include <map>
 #include <memory>
@@ -309,7 +310,15 @@ void CFGBuilder::visitAllocaInst(llvm::AllocaInst &I) {
         Ctx, PTy->getPointeeType().isNull() ? PTy : PTy->getPointeeType());
 
     if (VDTy->isVoidType()) {
-      VDTy = FCtx.getTypeBuilder().visitType(*I.getType())->getPointeeType();
+      // 恢复类型只到 void* 时，退回 IR 的分配类型；两者都不可表达就退到 char，
+      // 至少能打印出合法声明，而不是 `void temp_0;`。
+      VDTy = FCtx.getTypeBuilder().visitType(*I.getAllocatedType());
+      if (VDTy->isVoidType()) {
+        VDTy = Ctx.CharTy;
+      }
+      FCtx.getSAContext().getDiagnostics().note(
+          FCtx.getFunction().getName(), llvmObjToString(&I),
+          "alloca with unknown pointee type lowered to a byte buffer");
     }
 
     // TODO: ensure that type size is the same to ensure semantic.
@@ -577,9 +586,21 @@ void CFGBuilder::visitStoreInst(llvm::StoreInst &I) {
 
   // use simple int if the type is not found.
   if (Ty.isNull()) {
-    llvm::errs() << "Warning: Cannot find type for store inst: " << I << "\n";
-    assert(StoreSize && "aggregate store should have a type by now");
-    Ty = Ctx.getIntTypeForBitwidth(*StoreSize, true);
+    FCtx.getSAContext().getDiagnostics().warning(
+        FCtx.getFunction().getName(), llvmObjToString(&I),
+        "no recovered type for store; falling back to the IR width");
+    // 聚合 store 一定在前面拿到类型；走到这里说明恢复结果和 IR 宽度对不上。
+    // release 下 assert 被编掉后再解引用空 optional 就是 UB，这里显式退化。
+    if (!StoreSize) {
+      StoreSize =
+          getLLVMTypeSize(StoreTy, getTypeBuilder().getPointerSizeInBits());
+    }
+    if (StoreSize) {
+      Ty = Ctx.getIntTypeForBitwidth(*StoreSize, true);
+    }
+    if (Ty.isNull()) {
+      Ty = getTypeBuilder().visitType(*StoreTy);
+    }
   }
 
   Ty = toLValueType(Ctx, Ty);
@@ -643,8 +664,9 @@ void CFGBuilder::visitLoadInst(llvm::LoadInst &I) {
   }
 
   if (Ty.isNull()) {
-    llvm::errs() << "Warning: Cannot find type for load inst: " << I << "\n";
-    assert(Size && "aggregate load should have a type by now");
+    FCtx.getSAContext().getDiagnostics().warning(
+        FCtx.getFunction().getName(), llvmObjToString(&I),
+        "no recovered type for load; falling back to the IR type");
     Ty = getTypeBuilder().visitType(*LoadTy);
   }
 
@@ -1933,12 +1955,15 @@ void demoteSSAFixHT(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
 }
 
 /// Decompile the module to c and print to a file.
-void decompileModule(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
-                     llvm::raw_fd_ostream &OS, Options opts,
-                     std::unique_ptr<HTypeResult> HT) {
+CodegenDiagnostics decompileModule(CodegenRequest Req,
+                                   llvm::raw_fd_ostream &OS) {
+  llvm::Module &M = Req.M;
+  llvm::ModuleAnalysisManager &MAM = Req.MAM;
+  Options opts = std::move(Req.Opts);
+  std::unique_ptr<HTypeResult> HT = std::move(Req.Types);
+  CodegenDiagnostics Diags;
 
-  auto WorkDir =
-      opts.workDir.empty() ? nullptr : opts.workDir.c_str();
+  auto WorkDir = opts.workDir.empty() ? nullptr : opts.workDir.c_str();
   if (WorkDir) {
     if (std::error_code EC = llvm::sys::fs::create_directories(WorkDir)) {
       llvm::errs() << "Error: failed to create work directory '" << WorkDir
@@ -1948,7 +1973,7 @@ void decompileModule(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
   }
 
   if (llvm::verifyModule(M, &llvm::errs())) {
-    assert(false && "Broken Module!");
+    Diags.error("", M.getName(), "input module does not verify");
   }
 
   bool UseLegacyPhiDemotion =
@@ -1962,7 +1987,7 @@ void decompileModule(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
   }
 
   if (llvm::verifyModule(M, &llvm::errs())) {
-    assert(false && "Broken Module!");
+    Diags.error("", M.getName(), "module does not verify after SSA demotion");
   }
 
   LLVM_DEBUG(
@@ -1973,10 +1998,35 @@ void decompileModule(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
 
   // convert to shared ptr for easier usage
   std::shared_ptr<HTypeResult> HTR = (HT == nullptr ? nullptr : std::move(HT));
-  std::shared_ptr<ASTUnit> AST = buildAST(M.getName());
+  // 用模块自己的 triple 建 AST；空 triple 退回历史默认 wasm32 并告警，
+  // 因为那意味着后续所有布局计算都按 32 位指针走。
+  std::string Triple = M.getTargetTriple().str();
+  if (Triple.empty()) {
+    Diags.warning("", M.getName(),
+                  "module has no target triple; building the clang AST for "
+                  "wasm32, which can disagree with the module data layout");
+  }
+  std::shared_ptr<ASTUnit> AST = buildAST(M.getName(), Triple);
   std::shared_ptr<ASTManager> AM = std::make_shared<ASTManager>(OS, AST);
   std::shared_ptr<ClangTypeResult> CT =
       HTR == nullptr ? nullptr : std::make_shared<ClangTypeResult>(HTR, AM);
+
+  // 布局一致性是 C 产物可用的前提：AST 里的指针宽度必须等于模块 DataLayout。
+  {
+    clang::ASTContext &ASTCtx = AM->getASTContext();
+    const unsigned ASTPtrBits =
+        static_cast<unsigned>(ASTCtx.getTypeSize(ASTCtx.VoidPtrTy));
+    const unsigned ModPtrBits = M.getDataLayout().getPointerSizeInBits();
+    if (ASTPtrBits != ModPtrBits) {
+      Diags.error("", M.getName(),
+                  llvm::Twine("clang target pointer width ")
+                          .concat(llvm::Twine(ASTPtrBits))
+                          .concat(" bits disagrees with module data layout ")
+                          .concat(llvm::Twine(ModPtrBits))
+                          .concat(" bits")
+                          .str());
+    }
+  }
 
   if (CT != nullptr) {
     CT->defineDecls();
@@ -1985,7 +2035,7 @@ void decompileModule(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
     }
   }
 
-  SAContext Ctx(const_cast<llvm::Module &>(M), MAM, AM, opts, CT);
+  SAContext Ctx(const_cast<llvm::Module &>(M), MAM, AM, opts, CT, Diags);
   Ctx.createDecls();
 
   for (const llvm::Function &F : M) {
@@ -2004,6 +2054,15 @@ void decompileModule(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
   DeclPrinter DP(OS, Ctx.getASTContext().getPrintingPolicy(),
                  Ctx.getASTContext(), 0, MyPrintingPolicy(), CT);
   AM->print(DP, opts.filterUnusedDefinitions);
+
+  Diags.printSummary(llvm::errs());
+  if (!opts.diagnosticsPath.empty()) {
+    std::string Error;
+    if (!Diags.writeJSON(opts.diagnosticsPath, Error)) {
+      llvm::errs() << "Error: " << Error << "\n";
+    }
+  }
+  return Diags;
 }
 
 clang::StorageClass SAContext::getStorageClass(llvm::GlobalValue &GV) {
@@ -2020,6 +2079,13 @@ SAContext::createFunctionDecl(TranslationUnitDecl *TUD, const char *Name,
                               bool isVariadic) {
   auto ParamSize = ParamNames.size();
   assert(ParamSize == ParamTys.size());
+  // C 函数不能返回数组或函数类型。类型降级会把无法表达的 IR 类型映射成
+  // char[N]，返回值位置必须换成 void*，否则打印出非法 C。
+  if (RetTy->isArrayType() || RetTy->isFunctionType()) {
+    Diags.warning("", Name,
+                  "function return type cannot be expressed in C; using void*");
+    RetTy = getASTContext().VoidPtrTy;
+  }
   clang::FunctionDecl *FD = nullptr;
   // create function type
   auto FTy = getASTContext().getFunctionType(
@@ -2318,7 +2384,27 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
     FD = createFunctionDecl(TUD, FName, Names, ParamTys, RetTy);
     TUD->addDecl(FD);
   } else {
-    assert(false && "unhandled intrinsic.");
+    // 未知 intrinsic：按 IR 的函数类型声明一个同名函数。以前这里 assert(false)，
+    // release 下被编掉后返回 nullptr，调用点再解引用——静默 UB。声明成同名函数
+    // 至少让打印可以继续，诊断里会列出这个 intrinsic 的名字。
+    if (getOpts().strict) {
+      assert(false && "unhandled intrinsic.");
+    }
+    Diags.warning("", F.getName(),
+                  "unhandled intrinsic declared from its IR signature");
+    auto CFName = escapeName(F.getName().str());
+    llvm::SmallVector<std::string, 4> NameStorage;
+    llvm::SmallVector<const char *, 4> Names;
+    llvm::SmallVector<QualType, 4> ParamTys;
+    for (auto &Arg : F.args()) {
+      NameStorage.push_back("a" + std::to_string(Arg.getArgNo()));
+      Names.push_back(NameStorage.back().c_str());
+      ParamTys.push_back(getTypeBuilder().visitType(*Arg.getType()));
+    }
+    QualType RetTy = getTypeBuilder().visitType(*F.getReturnType());
+    FD = createFunctionDecl(TUD, CFName.c_str(), Names, ParamTys, RetTy,
+                            F.isVarArg());
+    TUD->addDecl(FD);
   }
   return FD;
 }
@@ -2326,7 +2412,13 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
 void SAContext::createDecls() {
   // visit all record definitions
   for (llvm::StructType *Ty : M.getIdentifiedStructTypes()) {
-    llvm::errs() << "Creating struct: " << *Ty << "\n";
+    // 之前这里无条件 errs() 一行 "Creating struct: ..."，交互循环每次重跑都会
+    // 刷屏。结构性信息降级成 note，只进诊断 JSON。
+    std::string TyText;
+    llvm::raw_string_ostream TyOS(TyText);
+    TyOS << *Ty;
+    TyOS.flush();
+    Diags.note("", TyText, "declaring IR struct type");
     // create RecordDecls
     TB.visitStructType(*Ty);
   }
@@ -2385,6 +2477,14 @@ void SAContext::createDecls() {
     if (!F.isIntrinsic()) {
       continue;
     }
+    // 未使用的 intrinsic 声明不需要进 C 产物：它们的参数/返回类型常常是
+    // `<4 x i32>` 这类 C 里没有对应物的向量类型，为它们生成声明只会把
+    // 降级占位（char[N]）带进输出，还可能引入非法签名。clang -O2 的 IR 在
+    // 标量化后仍保留大量这种残留声明，跳过是安全的：没有调用点。
+    if (F.use_empty()) {
+      Diags.note("", F.getName(), "skipped unused intrinsic declaration");
+      continue;
+    }
     clang::FunctionDecl *FD = getIntrinsic(F);
 
     globalDecls.insert(std::make_pair(&F, FD));
@@ -2424,6 +2524,14 @@ void SAContext::createDecls() {
       }
     }
 
+    // C 不允许 void 变量。恢复结果是 bottom/void 时（LLVM 22 的不透明指针让
+    // `getPointeeType` 拿到 void 很常见），按 IR 值的种类退回 void*/char。
+    if (PTy->isVoidType()) {
+      Diags.warning("", GV.getName(),
+                    "global recovered as void; using pointer/char instead");
+      PTy = GV.getValueType()->isPointerTy() ? getASTContext().VoidPtrTy
+                                             : getASTContext().CharTy;
+    }
     if (GV.isConstant()) {
       PTy = PTy.withConst();
     }
@@ -2765,7 +2873,8 @@ clang::QualType TypeBuilder::visitStructType(llvm::StructType &Ty) {
   // return if is cached in type map
   if (typeMap.find(&Ty) != typeMap.end()) {
     clang::RecordDecl *decl = llvm::cast<clang::RecordDecl>(typeMap[&Ty]);
-    return Ctx.getTagType(clang::ElaboratedTypeKeyword::None, std::nullopt,
+    // 带 Struct 关键字，否则打印出的 `struct_item *` 在 C 里是未声明的标识符。
+    return Ctx.getTagType(clang::ElaboratedTypeKeyword::Struct, std::nullopt,
                           decl, false);
   }
   // if type not visited yet, create it.
@@ -2782,7 +2891,7 @@ clang::QualType TypeBuilder::visitStructType(llvm::StructType &Ty) {
     return ElabTy;
   } else {
     // insertion is done in createRecordDecl
-    return Ctx.getTagType(clang::ElaboratedTypeKeyword::None, std::nullopt,
+    return Ctx.getTagType(clang::ElaboratedTypeKeyword::Struct, std::nullopt,
                           createRecordDecl(Ty, true, true), false);
   }
 }
@@ -2860,16 +2969,37 @@ clang::QualType TypeBuilder::getType(ExtValuePtr Val) {
     // TODO create unk32
     auto ret = Ctx.getIntTypeForBitwidth(Ty.getIntegerBitWidth(), true);
     if (ret.isNull()) {
-      llvm::errs() << "Warning: cannot find exact type for: " << Ty << "\n";
+      reportTypeFallback(Ty, "no exact integer type for this bit width");
       ret = Ctx.getBitIntType(true, Ty.getIntegerBitWidth());
     }
     return ret;
-  } else {
-    llvm::errs() << __FILE__ << ":" << __LINE__ << ": "
-                 << "UnImplemented: TypeBuilder.visitType cannot handle: " << Ty
-                 << "\n";
-    std::abort();
   }
+
+  // 其余类型（向量、可扩展向量、x86_mmx、token、metadata 等）在 C 里没有
+  // 直接对应物。以前这里 abort，一个未使用的向量 intrinsic 声明就能杀掉整份
+  // 输出。改成"按大小退化成字节数组"：作为存储类型是合法的 C，作为值类型
+  // 也至少能通过打印，配合诊断告诉用户这里是占位。
+  reportTypeFallback(Ty, "unsupported IR type lowered to an opaque byte blob");
+  if (Ty.isSized()) {
+    const uint64_t SizeBytes = DL.getTypeAllocSize(&Ty).getFixedValue();
+    if (SizeBytes != 0 && SizeBytes <= std::numeric_limits<unsigned>::max()) {
+      return Ctx.getConstantArrayType(Ctx.CharTy,
+                                      llvm::APInt(32, SizeBytes), nullptr,
+                                      clang::ArraySizeModifier::Normal, 0);
+    }
+  }
+  return Ctx.VoidTy;
+}
+
+void TypeBuilder::reportTypeFallback(llvm::Type &Ty, llvm::StringRef Reason) {
+  if (Diag == nullptr) {
+    return;
+  }
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  OS << Ty;
+  OS.flush();
+  Diag->warning("", Text, Reason.str());
 }
 
 // This is separated because zero initializer requires type information

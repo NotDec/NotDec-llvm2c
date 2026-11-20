@@ -10,6 +10,7 @@ add_library(notdec-backend-c SHARED STATIC
     PostOrderCFGView.cpp
     Dominators.cpp
     CompoundConditionBuilder.cpp
+    CodegenDiagnostics.cpp
     TypeManager.cpp
     ASTPrinter/StmtPrinter.cpp
     ASTPrinter/DeclPrinter.cpp

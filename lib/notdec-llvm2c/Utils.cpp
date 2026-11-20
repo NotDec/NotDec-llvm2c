@@ -86,14 +86,23 @@ void printModule(llvm::Module &M, const char *path) {
   M.print(os, nullptr);
 }
 
-std::unique_ptr<clang::ASTUnit> buildAST(llvm::StringRef FileName) {
+std::unique_ptr<clang::ASTUnit> buildAST(llvm::StringRef FileName,
+                                        llvm::StringRef TargetTriple) {
   auto FileNameStr = FileName.str();
   bool UseCppMode = useDualPointerTemplateMode();
   if (!FileName.ends_with(".c") && !FileName.ends_with(".cpp") &&
       !FileName.ends_with(".cc")) {
     FileNameStr += UseCppMode ? ".cpp" : ".c";
   }
-  std::vector<std::string> Args = {"-target", "wasm32-unknown-wasi",
+  // 以前这里硬编码 wasm32：对 wasm 输入是对的，对 x86-64/arm 输入会让
+  // ASTContext 的 long/指针宽度和模块 DataLayout 不一致，所有按
+  // Ctx.getTypeSize/getTypeAlign 做的布局计算（全局 offset、alloca 尺寸、
+  // 数组 stride）都会算错。改成用模块 triple，空 triple 才退回历史默认值。
+  std::string EffectiveTriple = TargetTriple.str();
+  if (EffectiveTriple.empty()) {
+    EffectiveTriple = "wasm32-unknown-wasi";
+  }
+  std::vector<std::string> Args = {"-target", EffectiveTriple,
                                    "-fparse-all-comments"};
   if (UseCppMode) {
     Args.push_back("-xc++");
@@ -103,9 +112,6 @@ std::unique_ptr<clang::ASTUnit> buildAST(llvm::StringRef FileName) {
       "", Args, FileNameStr, "clang-tool",
       std::make_shared<clang::PCHContainerOperations>());
   assert(AST != nullptr && "Failed to build AST");
-  auto Int64Ty = AST->getASTContext().getIntTypeForBitwidth(64, true);
-  auto Int64Name = clangObjToString(Int64Ty);
-  assert(Int64Name != "long" && "long should not be 64 bit in wasm32");
   return AST;
 }
 

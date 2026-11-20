@@ -10,6 +10,7 @@
 #include <llvm/IR/PassManager.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include "notdec-backends/Core/CodegenDiagnostics.h"
 #include "notdec-backends/Core/HTypeResult.h"
 
 namespace notdec::llvm2c {
@@ -41,12 +42,34 @@ struct Options {
       SAILRDefaultRewriteMode::SyntheticGoto;
   std::string structurer;
   std::string workDir;
+  // 空表示不写诊断文件。交互式工作流把它指到 out/ 下的 JSON。
+  std::string diagnosticsPath;
+  // strict=true 保留旧的 abort/assert 语义：不支持的构造直接中断，用于回归
+  // 测试确认降级路径没有掩盖新问题。默认 best-effort：降级 + 诊断。
+  bool strict = false;
+};
+
+// 后端输入。把 IR、恢复类型和选项打包成一个显式请求，替代"参数列表 + 全局
+// 状态"的隐式契约；后续要加值名覆盖/函数子集时只动这里。
+struct CodegenRequest {
+  llvm::Module &M;
+  llvm::ModuleAnalysisManager &MAM;
+  // 可为空：tr-level < 2 时不带类型恢复结果。
+  std::unique_ptr<HTypeResult> Types;
+  Options Opts;
 };
 
 // main interface
-void decompileModule(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
-                     llvm::raw_fd_ostream &os, Options opts,
-                     std::unique_ptr<HTypeResult> HT = nullptr);
+CodegenDiagnostics decompileModule(CodegenRequest Req,
+                                   llvm::raw_fd_ostream &os);
+
+// 兼容壳：旧的调用点（NotDec 的 DecodeOutput、tools/notdec-llvm2c）继续可用。
+inline void decompileModule(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
+                            llvm::raw_fd_ostream &os, Options opts,
+                            std::unique_ptr<HTypeResult> HT = nullptr) {
+  CodegenRequest Req{M, MAM, std::move(HT), std::move(opts)};
+  (void)decompileModule(std::move(Req), os);
+}
 
 void demoteSSA(llvm::Module &M, llvm::ModuleAnalysisManager &MAM);
 

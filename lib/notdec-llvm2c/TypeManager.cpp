@@ -746,11 +746,16 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
                                         clang::ArraySizeModifier::Star, 0);
       }
     } else if (auto *RT = llvm::dyn_cast<ast::RecordType>(T)) {
-      return Ctx.getTagType(clang::ElaboratedTypeKeyword::None, std::nullopt,
+      // 必须带 Struct 关键字：getTagType(None, ...) 打印出来是裸名字
+      // `struct_77 *field;`，在 C 里非法（clang: must use 'struct' tag）。
+      // IR 结构体走 visitStructType 时用的是同一个关键字，两条路径因此一致。
+      // C++ 模式下 `struct <name>` 同样合法，不需要额外分支。
+      return Ctx.getTagType(clang::ElaboratedTypeKeyword::Struct,
+                            std::nullopt,
                             llvm::cast<clang::RecordDecl>(getDecl(RT->getDecl())),
                             false);
     } else if (auto *UT = llvm::dyn_cast<ast::UnionType>(T)) {
-      return Ctx.getTagType(clang::ElaboratedTypeKeyword::None, std::nullopt,
+      return Ctx.getTagType(clang::ElaboratedTypeKeyword::Union, std::nullopt,
                             llvm::cast<clang::RecordDecl>(getDecl(UT->getDecl())),
                             false);
     } else if (auto *TT = llvm::dyn_cast<ast::TypedefType>(T)) {
@@ -766,13 +771,15 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
     } else if (auto *RT = llvm::dyn_cast<ast::RecursiveBindingType>(T)) {
       auto *Anchor = RT->getBinder()->getAnchorDecl();
       assert(Anchor != nullptr && "recursive binding missing anchor decl");
-      return Ctx.getTagType(clang::ElaboratedTypeKeyword::None, std::nullopt,
+      return Ctx.getTagType(clang::ElaboratedTypeKeyword::Struct,
+                            std::nullopt,
                             llvm::cast<clang::RecordDecl>(getDecl(Anchor)),
                             false);
     } else if (auto *RT = llvm::dyn_cast<ast::RecursiveRefType>(T)) {
       auto *Anchor = RT->getBinder()->getAnchorDecl();
       assert(Anchor != nullptr && "recursive ref missing anchor decl");
-      return Ctx.getTagType(clang::ElaboratedTypeKeyword::None, std::nullopt,
+      return Ctx.getTagType(clang::ElaboratedTypeKeyword::Struct,
+                            std::nullopt,
                             llvm::cast<clang::RecordDecl>(getDecl(Anchor)),
                             false);
     } else {
@@ -1167,7 +1174,13 @@ ClangTypeResult::decodeInitializer(std::variant<QualType, ValueDecl *> DeclOrTy,
     return getGlobal(Val.getSExtValue());
   } else if (Ty->isRecordType()) {
     auto *RD = Ty->getAsRecordDecl();
-    auto ASTDecl = DeclMap.at(RD)->getAs<ast::RecordDecl>();
+    auto DeclIt = DeclMap.find(RD);
+    if (DeclIt == DeclMap.end()) {
+      // IR 结构体（TypeBuilder::visitStructType 直接建的）没有 ast::TypedDecl，
+      // 不能按恢复布局构造初始化器；返回 nullptr 让调用方走通用路径。
+      return nullptr;
+    }
+    auto ASTDecl = DeclIt->second->getAs<ast::RecordDecl>();
     llvm::SmallVector<clang::Expr *> Inits;
     if (RD->getTagKind() == clang::TagTypeKind::Struct) {
       auto &FS = ASTDecl->getFields();
@@ -1496,7 +1509,11 @@ std::vector<clang::Expr *> ClangTypeResult::tryAddZero(clang::Expr *Val) {
       auto *Decl = llvm::cast<clang::RecordDecl>(PointeeTy->getAsTagDecl());
       auto *StructVal = deref(Ctx, Val);
       if (Decl->getTagKind() == clang::TagTypeKind::Struct) {
-        auto ASTDecl = DeclMap.at(Decl)->getAs<ast::RecordDecl>();
+        auto DeclIt = DeclMap.find(Decl);
+        if (DeclIt == DeclMap.end()) {
+          return;
+        }
+        auto ASTDecl = DeclIt->second->getAs<ast::RecordDecl>();
         const ast::FieldDecl *Target = ASTDecl->getFieldAt(0);
         if (Target != nullptr) {
           auto *FD = getClangDecl<clang::FieldDecl>(Target->ASTDecl);
@@ -1600,7 +1617,14 @@ clang::Expr *tryDivideBySize(clang::ASTContext &Ctx, clang::Expr *Index,
 
 llvm::Expected<int64_t> ClangTypeResult::getTypeSize(const clang::Type *Ty) {
   if (llvm::isa<clang::RecordType>(Ty)) {
-    auto ASTDecl = DeclMap.at(Ty->getAsRecordDecl());
+    // .at() 会在"IR 结构体 decl 不在 DeclMap 里"时抛 out_of_range——这类 decl
+    // 由 TypeBuilder::visitStructType 直接从 IR 建，不属于 HTypeResult。降级
+    // 到 ASTContext 的真实布局而不是终止进程。
+    auto It = DeclMap.find(Ty->getAsRecordDecl());
+    if (It == DeclMap.end()) {
+      return Ctx.getTypeSize(Ty);
+    }
+    auto ASTDecl = It->second;
     auto Range = ast::getRange(ASTDecl);
     if (Range.Start < 0) {
       return llvm::createStringError(
@@ -1615,7 +1639,11 @@ llvm::Expected<int64_t> ClangTypeResult::getTypeSize(const clang::Type *Ty) {
 llvm::Expected<int64_t>
 ClangTypeResult::getTypeSizeInChars(const clang::Type *Ty) {
   if (llvm::isa<clang::RecordType>(Ty)) {
-    auto ASTDecl = DeclMap.at(Ty->getAsRecordDecl());
+    auto It = DeclMap.find(Ty->getAsRecordDecl());
+    if (It == DeclMap.end()) {
+      return Ctx.getTypeSizeInChars(Ty).getQuantity();
+    }
+    auto ASTDecl = It->second;
     auto Range = ast::getRange(ASTDecl);
     if (Range.Start < 0) {
       return llvm::createStringError(
@@ -1691,7 +1719,12 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
       }
       auto *Decl = llvm::cast<clang::RecordDecl>(PointeeTy->getAsTagDecl());
       if (Decl->getTagKind() == clang::TagTypeKind::Struct) {
-        auto ASTDecl = DeclMap.at(Decl)->getAs<ast::RecordDecl>();
+        auto DeclIt = DeclMap.find(Decl);
+        if (DeclIt == DeclMap.end()) {
+          // IR 结构体没有恢复布局，按字节偏移继续。
+          return nullptr;
+        }
+        auto ASTDecl = DeclIt->second->getAs<ast::RecordDecl>();
         const ast::FieldDecl *Target = ASTDecl->getFieldAt(*OffsetNum);
         if (Target == nullptr) {
           Decl->dump();

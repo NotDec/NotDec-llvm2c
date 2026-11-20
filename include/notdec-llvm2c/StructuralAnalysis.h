@@ -41,6 +41,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include "ASTManager.h"
+#include "notdec-backends/Core/CodegenDiagnostics.h"
 #include "notdec-llvm2c/CCodeTransform.h"
 #include "notdec-llvm2c/CFG.h"
 #include "notdec-llvm2c/Interface.h"
@@ -142,10 +143,17 @@ class TypeBuilder {
   std::map<llvm::Type *, clang::Decl *> typeMap;
   llvm::StringSet<> &Names;
   std::shared_ptr<ASTManager> AM;
+  // 可为空。类型降级（无法表达的 IR 类型换成 char[N]/void）时记录原因，
+  // 让调用方知道产物里哪一段是占位而不是真实恢复结果。
+  CodegenDiagnostics *Diag = nullptr;
 
 public:
   std::shared_ptr<ClangTypeResult> CT;
   llvm::DataLayout DL;
+
+  void setDiagnostics(CodegenDiagnostics *D) { Diag = D; }
+  CodegenDiagnostics *getDiagnostics() const { return Diag; }
+  void reportTypeFallback(llvm::Type &Ty, llvm::StringRef Reason);
 
   auto getPointerSizeInBits() const { return DL.getPointerSizeInBits(); }
 
@@ -526,6 +534,8 @@ protected:
   TypeBuilder TB;
   ValueNamer VN;
   ExprBuilder EB; // for building initialize exprs
+  // 生命周期由 decompileModule 持有；SAContext 只借用。
+  CodegenDiagnostics &Diags;
 
 public:
   clang::ValueDecl *Memory = nullptr;
@@ -535,14 +545,14 @@ public:
   // unittests/Analysis/CFGTest.cpp, so we don't need to create ASTContext.
   SAContext(llvm::Module &Mod, llvm::ModuleAnalysisManager &MAM,
             std::shared_ptr<ASTManager> AM, Options opts,
-            std::shared_ptr<ClangTypeResult> CT)
+            std::shared_ptr<ClangTypeResult> CT, CodegenDiagnostics &Diags)
       : M(Mod), MAM(MAM), AM(AM), CT(CT), opts(opts),
         Names(std::make_unique<llvm::StringSet<>>()),
         TB(getASTContext(), VN, *Names, AM, CT, M.getDataLayout()),
-        EB(*this, getASTContext(), TB) {
-    // TODO: set target arch by cmdline or input arch, so that TargetInfo is set
-    // and int width is correct.
+        EB(*this, getASTContext(), TB), Diags(Diags) {
+    TB.setDiagnostics(&this->Diags);
   }
+  CodegenDiagnostics &getDiagnostics() { return Diags; }
   void createDecls();
 
   clang::FunctionDecl *createFunctionDecl(TranslationUnitDecl *TUD,

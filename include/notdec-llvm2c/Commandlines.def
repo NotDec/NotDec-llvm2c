@@ -150,6 +150,16 @@ static cl::opt<bool> sailrUseSyntheticForwarder(
     cl::desc("Compatibility alias for --sailr-default-rewrite-mode=forwarder."),
     cl::init(false), cl::cat(NotdecLLVM2CCat));
 
+static cl::opt<std::string> codegenDiagnosticsPath(
+    "llvm2c-diag",
+    cl::desc("Write structured codegen diagnostics (JSON) to this file."),
+    cl::init(""), cl::value_desc("path.json"), cl::Optional,
+    cl::cat(NotdecLLVM2CCat));
+static cl::opt<bool> strictCodegen(
+    "llvm2c-strict",
+    cl::desc("Abort on unsupported IR constructs instead of degrading."),
+    cl::init(false), cl::cat(NotdecLLVM2CCat));
+
 ::notdec::llvm2c::Options getLLVM2COptions() {
   ::notdec::llvm2c::SAILRDefaultRewriteMode DefaultRewriteMode =
       ::notdec::llvm2c::normalizeSAILRDefaultRewriteMode(
@@ -162,6 +172,8 @@ static cl::opt<bool> sailrUseSyntheticForwarder(
       .sailrDefaultRewriteMode = DefaultRewriteMode,
       .structurer = std::string(Algo.getValue().Name),
       .workDir = "",
+      .diagnosticsPath = codegenDiagnosticsPath,
+      .strict = strictCodegen,
   };
   ::notdec::backend::structuring::setDefaultSAILRDeoptimizationPipelineOptions(
       {.SharedDefaultMode =
