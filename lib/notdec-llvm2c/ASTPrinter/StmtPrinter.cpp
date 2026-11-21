@@ -1,3 +1,9 @@
+// Vendored copy of clang's StmtPrinter.cpp, kept in-tree because the printer is
+// internal to libclangAST and we need hooks for recovered HType printing.
+//
+// Origin: clang/lib/AST/StmtPrinter.cpp (LLVM 22), Apache-2.0 WITH LLVM-exception.
+// Local changes exist (namespace, include paths, printing-policy hooks): do not
+// assume a pure copy when syncing to a new LLVM release.
 
 #include <clang/AST/Attr.h>
 #include <clang/AST/Type.h>
