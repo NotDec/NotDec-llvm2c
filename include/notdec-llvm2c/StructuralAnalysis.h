@@ -800,6 +800,17 @@ clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
                           std::map<clang::Decl *, StructInfo> *StructInfos,
                           QualType ExpectedTy = QualType());
 
+clang::Expr *handleCmp(clang::ASTContext &Ctx, TypeBuilder &TB, ExprBuilder &EB,
+                       llvm::CmpInst::Predicate OpCode, llvm::User *Result,
+                       llvm::Value *Op0, llvm::Value *Op1);
+
+// 显式类型转换（zext/sext/trunc/bitcast/ptrtoint/...）的唯一入口；ExprBuilder
+// 的 cast 指令和常量表达式都走它。
+clang::Expr *createCCast(clang::ASTContext &Ctx, ExprBuilder &EB,
+                         TypeBuilder &TB, llvm::Instruction::CastOps OpCode,
+                         llvm::User *User, clang::QualType destTy,
+                         clang::Expr *Val);
+
 } // namespace notdec::llvm2c
 
 #endif
