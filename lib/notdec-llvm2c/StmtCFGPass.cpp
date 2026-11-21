@@ -227,4 +227,39 @@ void CFGCleaner::execute() {
   doRemoveBlocks();
 }
 
+
+/// get the label for the block. Create if not exist.
+clang::LabelDecl *StmtCFGPass::getBlockLabel(CFGBlock *Blk,
+                                                     bool prepend) {
+  if (auto label = Blk->getLabel()) {
+    return llvm::cast<clang::LabelStmt>(label)->getDecl();
+  } else {
+    // if prepend and already has a label, return the label
+    if (prepend) {
+      if (Blk->size() > 0 && Blk->front().getAs<CFGStmt>().has_value()) {
+        if (auto label = llvm::dyn_cast<clang::LabelStmt>(
+                Blk->front().getAs<CFGStmt>()->getStmt())) {
+          return label->getDecl();
+        }
+      }
+    }
+    auto &astCtx = FCtx.getASTContext();
+    auto bb = FCtx.getBlock(*Blk);
+    clang::IdentifierInfo *II = FCtx.getIdentifierInfo(
+        getIdentifierNamer().getBlockName(*bb, Blk->getBlockID()));
+    auto LabelDecl = clang::LabelDecl::Create(astCtx, FCtx.getFunctionDecl(),
+                                              clang::SourceLocation(), II);
+    // create LabelStmt
+    clang::LabelStmt *LabelStmt = new (astCtx)
+        clang::LabelStmt(clang::SourceLocation(), LabelDecl,
+                         new (astCtx) clang::NullStmt(clang::SourceLocation()));
+    if (prepend) {
+      Blk->prependStmt(LabelStmt);
+    } else {
+      Blk->setLabel(LabelStmt);
+    }
+    return LabelDecl;
+  }
+}
+
 } // namespace notdec::llvm2c

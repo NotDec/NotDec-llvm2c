@@ -493,4 +493,8 @@ clang::Expr *ExprBuilder::visitConstant(llvm::Constant &C, llvm::User *User,
 }
 
 
+ExprBuilder::ExprBuilder(SAFuncContext &FCtx)
+    : FCtx(&FCtx), SCtx(FCtx.getSAContext()), Ctx(FCtx.getASTContext()),
+      TB(FCtx.getTypeBuilder()) {}
+
 } // namespace notdec::llvm2c

@@ -34,6 +34,8 @@ std::optional<llvm::Instruction::BinaryOps>
 overflowIntrinsicBinaryOp(llvm::Intrinsic::ID ID);
 bool isHandledOverflowIntrinsic(const llvm::Function &F);
 llvm::StringRef overflowIntrinsicHelperPrefix(llvm::Intrinsic::ID ID);
+// 从伪造 helper 名反推类型后缀（`llvm_sadd_is_overflow_i32` -> `i32`）。
+std::optional<std::string> overflowHelperTypeSuffix(llvm::StringRef FName);
 
 } // namespace notdec::llvm2c
 

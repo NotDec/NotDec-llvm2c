@@ -3,6 +3,8 @@ add_library(notdec-backend-c SHARED STATIC
     ASTManager.cpp
     StmtCFGPass.cpp
     StructuralAnalysis.cpp
+    CBackend.cpp
+    CBackendHelpers.cpp
     CFG.cpp
     CFGBuilder.cpp
     GEPLowering.cpp
