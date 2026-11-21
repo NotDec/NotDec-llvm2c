@@ -1,0 +1,380 @@
+#include "notdec-llvm2c/GEPLowering.h"
+
+#include <llvm/IR/Operator.h>
+#include <llvm/Support/Error.h>
+
+#include "notdec-llvm2c/StructuralAnalysis.h"
+#include "notdec-llvm2c/Utils.h"
+
+namespace notdec::llvm2c {
+
+
+// GEP 的结构化索引遍历。
+//
+// 设计原因：以前这里只按"恢复出来的 clang 类型"walk 索引列表，遇到形状不一致
+// 就 abort。但恢复类型只是 IR 的更好读表达，不是布局真值；clang -O2 的 IR 里
+// 指针元素、标量元素、多级聚合索引都会让形状对不上。现在遍历时并行跟踪 IR
+// 类型和 clang 类型，每一步都比较步长/元素大小：两边一致才走结构形式
+// （p->field / p[i]），不一致就返回 nullptr 交给字节偏移兜底。
+//
+// 返回 nullptr 时设置 Why 说明原因，供诊断使用。
+clang::Expr *tryStructuralGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
+                              clang::Expr *Val, llvm::GEPOperator &I,
+                              llvm::ArrayRef<clang::Expr *> Indexes,
+                              std::string &Why) {
+  const llvm::DataLayout &DL = TB.DL;
+  const clang::Type *Ty = Val->getType().getTypePtr();
+  llvm::Type *IRTy = I.getSourceElementType();
+
+  auto ClangSize = [&](clang::QualType T) -> std::optional<int64_t> {
+    auto R = expectedToOptional(TB.getTypeSizeInChars(T));
+    return R;
+  };
+  auto IRSize = [&](llvm::Type *T) -> std::optional<int64_t> {
+    if (T == nullptr || !T->isSized()) {
+      return std::nullopt;
+    }
+    return static_cast<int64_t>(DL.getTypeAllocSize(T).getFixedValue());
+  };
+  auto IsZeroIndex = [](clang::Expr *Index) {
+    if (Index == nullptr) {
+      return true;
+    }
+    auto *IL = llvm::dyn_cast<clang::IntegerLiteral>(Index);
+    return IL != nullptr && IL->getValue().isZero();
+  };
+
+  for (unsigned i = 0; i < Indexes.size(); i++) {
+    clang::Expr *Index = Indexes[i];
+    if (i == 0) {
+      // 第 0 个索引按 SourceElementType 的整个对象大小步进。
+      auto *PointerTy = Ty->getAs<clang::PointerType>();
+      if (PointerTy == nullptr) {
+        Why = "base expression is not a pointer";
+        return nullptr;
+      }
+      auto PointeeTy = PointerTy->getPointeeType();
+      auto CTSize = ClangSize(PointeeTy);
+      auto IRStep = IRSize(IRTy);
+      if (!CTSize || !IRStep || *CTSize != *IRStep) {
+        Why = "pointer step size does not match the GEP source element type";
+        return nullptr;
+      }
+      Ty = PointeeTy.getTypePtr();
+      if (IsZeroIndex(Index)) {
+        Val = deref(Ctx, Val);
+      } else {
+        Val = createBinaryOperator(Ctx, Val, Index, clang::BO_Add,
+                                   Val->getType(), clang::VK_LValue);
+        Val = deref(Ctx, Val);
+      }
+      continue;
+    }
+
+    if (auto *ArrayTy = Ty->getAsArrayTypeUnsafe()) {
+      auto *IRArray = llvm::dyn_cast<llvm::ArrayType>(IRTy);
+      auto *IRVector = llvm::dyn_cast<llvm::VectorType>(IRTy);
+      auto IRStep = IRArray != nullptr
+                        ? IRSize(IRArray->getElementType())
+                        : (IRVector != nullptr
+                               ? IRSize(llvm::cast<llvm::VectorType>(IRTy)
+                                            ->getElementType())
+                               : std::nullopt);
+      auto CTSize = ClangSize(ArrayTy->getElementType());
+      if (!IRStep || !CTSize || *CTSize != *IRStep) {
+        Why = "array element size does not match the GEP element type";
+        return nullptr;
+      }
+      Ty = ArrayTy->getElementType().getTypePtr();
+      IRTy = IRArray != nullptr ? IRArray->getElementType()
+                                : llvm::cast<llvm::VectorType>(IRTy)
+                                      ->getElementType();
+      Val = new (Ctx) clang::ArraySubscriptExpr(
+          addParenthesis<ArraySubscriptExpr>(Ctx, Val, false), Index,
+          ArrayTy->getElementType(), clang::VK_LValue, clang::OK_Ordinary,
+          clang::SourceLocation());
+      continue;
+    }
+
+    if (auto *RecordTy = Ty->getAs<clang::RecordType>()) {
+      auto *IRStruct = llvm::dyn_cast<llvm::StructType>(IRTy);
+      auto *IL = llvm::dyn_cast_or_null<clang::IntegerLiteral>(Index);
+      if (IRStruct == nullptr || IL == nullptr) {
+        // 结构体字段索引必须是常量；IR 保证这一点，不满足说明两边类型已经
+        // 走到不同的分支上了。
+        Why = "struct field access is not a constant index";
+        return nullptr;
+      }
+      const uint64_t IndexNum = IL->getValue().getZExtValue();
+      clang::RecordDecl *Decl = RecordTy->getDecl();
+      Decl = Decl->getDefinition() != nullptr ? Decl->getDefinition() : Decl;
+      if (IndexNum >= Decl->getNumFields() ||
+          IndexNum >= IRStruct->getNumElements()) {
+        Why = "struct field index is out of range";
+        return nullptr;
+      }
+      clang::FieldDecl *TargetField = nullptr;
+      auto FieldIt = Decl->field_begin();
+      std::advance(FieldIt, IndexNum);
+      TargetField = *FieldIt;
+      if (TargetField == nullptr) {
+        Why = "struct field index does not resolve to a field";
+        return nullptr;
+      }
+      auto CTSize = ClangSize(TargetField->getType());
+      auto IRStep = IRSize(IRStruct->getElementType(IndexNum));
+      if (!CTSize || !IRStep || *CTSize != *IRStep) {
+        Why = "struct field size does not match the GEP field type";
+        return nullptr;
+      }
+      Val = createMemberExpr(Ctx, Val, TargetField);
+      Ty = TargetField->getType().getTypePtr();
+      IRTy = IRStruct->getElementType(IndexNum);
+      continue;
+    }
+
+    Why = "index applied to a non-aggregate type";
+    return nullptr;
+  }
+  // implicit addrOf at the end of GEP
+  return addrOf(Ctx, Val);
+}
+
+// GEP 的字节偏移兜底形式：(T*)((char*)base + off)。
+//
+// 偏移按 IR 自己的类型和 DataLayout 计算：第一索引乘 SourceElementType 的
+// alloc size，后续数组索引乘元素 size，结构体索引直接累加字段 offset。动态
+// 索引用 i64 乘法物化。GEP 的语义本来就是字节偏移，所以这条路径与恢复类型
+// 无关、永远可用。
+clang::Expr *buildByteOffsetGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
+                                clang::Expr *Base, llvm::GEPOperator &I,
+                                llvm::ArrayRef<clang::Expr *> Indexes) {
+  const llvm::DataLayout &DL = TB.DL;
+  llvm::Type *CurTy = I.getSourceElementType();
+  int64_t ConstOff = 0;
+  clang::Expr *DynOff = nullptr;
+
+  clang::QualType PtrDiffTy = Ctx.getPointerDiffType();
+  auto MakeOffsetLiteral = [&](int64_t Value) -> clang::Expr * {
+    return clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt(64, static_cast<uint64_t>(Value), /*isSigned=*/true),
+        PtrDiffTy, clang::SourceLocation());
+  };
+  auto WidenToPtrDiff = [&](clang::Expr *E) -> clang::Expr * {
+    if (E == nullptr) {
+      return nullptr;
+    }
+    if (Ctx.getTypeSize(E->getType()) == Ctx.getTypeSize(PtrDiffTy)) {
+      return E;
+    }
+    return createCStyleCastExpr(Ctx, PtrDiffTy, clang::VK_PRValue,
+                                clang::CK_IntegralCast, E);
+  };
+  auto Accumulate = [&](clang::Expr *Index, int64_t Stride) -> bool {
+    if (Index == nullptr) {
+      // 零索引由 visitValue 表示为 nullptr，常量部分已经在 ConstOff 里。
+      return false;
+    }
+    clang::Expr *Widened = WidenToPtrDiff(Index);
+    if (Widened == nullptr) {
+      return false;
+    }
+    clang::Expr *Term =
+        Stride == 1
+            ? Widened
+            : createBinaryOperator(Ctx, Widened, MakeOffsetLiteral(Stride),
+                                   clang::BO_Mul, clang::QualType(PtrDiffTy),
+                                   clang::VK_PRValue);
+    DynOff = DynOff == nullptr
+                 ? Term
+                 : createBinaryOperator(Ctx, DynOff, Term, clang::BO_Add,
+                                        clang::QualType(PtrDiffTy),
+                                        clang::VK_PRValue);
+    return true;
+  };
+
+  for (unsigned i = 0; i < I.getNumIndices(); ++i) {
+    llvm::Value *IndexV = *(I.idx_begin() + i);
+    auto *CI = llvm::dyn_cast<llvm::ConstantInt>(IndexV);
+    clang::Expr *IndexE = i < Indexes.size() ? Indexes[i] : nullptr;
+
+    if (i == 0) {
+      if (!CurTy->isSized()) {
+        return nullptr;
+      }
+      const int64_t Stride =
+          static_cast<int64_t>(DL.getTypeAllocSize(CurTy).getFixedValue());
+      if (CI != nullptr) {
+        ConstOff += CI->getValue().getSExtValue() * Stride;
+      } else if (!Accumulate(IndexE, Stride)) {
+        return nullptr;
+      }
+      continue;
+    }
+
+    if (auto *AT = llvm::dyn_cast<llvm::ArrayType>(CurTy)) {
+      const int64_t Stride = static_cast<int64_t>(
+          DL.getTypeAllocSize(AT->getElementType()).getFixedValue());
+      if (CI != nullptr) {
+        ConstOff += CI->getValue().getSExtValue() * Stride;
+      } else if (!Accumulate(IndexE, Stride)) {
+        return nullptr;
+      }
+      CurTy = AT->getElementType();
+      continue;
+    }
+
+    if (auto *VT = llvm::dyn_cast<llvm::FixedVectorType>(CurTy)) {
+      const int64_t Stride = static_cast<int64_t>(
+          DL.getTypeAllocSize(VT->getElementType()).getFixedValue());
+      if (CI != nullptr) {
+        ConstOff += CI->getValue().getSExtValue() * Stride;
+      } else if (!Accumulate(IndexE, Stride)) {
+        return nullptr;
+      }
+      CurTy = VT->getElementType();
+      continue;
+    }
+
+    if (auto *ST = llvm::dyn_cast<llvm::StructType>(CurTy)) {
+      if (CI == nullptr) {
+        return nullptr;
+      }
+      const uint64_t IndexNum = CI->getValue().getZExtValue();
+      if (IndexNum >= ST->getNumElements()) {
+        return nullptr;
+      }
+      ConstOff += static_cast<int64_t>(
+          DL.getStructLayout(ST)->getElementOffset(IndexNum));
+      CurTy = ST->getElementType(IndexNum);
+      continue;
+    }
+
+    return nullptr;
+  }
+
+  // 拼出 (char*)base + off。
+  clang::QualType CharPtrTy = Ctx.getPointerType(Ctx.CharTy);
+  clang::Expr *BasePtr = Base;
+  if (!BasePtr->getType()->isPointerType()) {
+    BasePtr = createCStyleCastExpr(Ctx, CharPtrTy, clang::VK_PRValue,
+                                   clang::CK_IntegralToPointer, BasePtr);
+  } else if (!Ctx.hasSameType(BasePtr->getType()->getPointeeType(),
+                              Ctx.CharTy)) {
+    // 必须显式转 char*：否则 `p + 8` 会按 p 的元素大小步进，语义就错了
+    // （例如 struct* + 8 是 8 个结构体，不是 8 字节）。
+    BasePtr = createCStyleCastExpr(Ctx, CharPtrTy, clang::VK_PRValue,
+                                   clang::CK_BitCast, BasePtr);
+  }
+
+  clang::Expr *Offset = DynOff;
+  if (ConstOff != 0) {
+    clang::Expr *ConstExpr = MakeOffsetLiteral(ConstOff);
+    Offset = Offset == nullptr
+                 ? ConstExpr
+                 : createBinaryOperator(Ctx, Offset, ConstExpr, clang::BO_Add,
+                                        clang::QualType(PtrDiffTy),
+                                        clang::VK_PRValue);
+  }
+  clang::Expr *Addr = BasePtr;
+  if (Offset != nullptr) {
+    Addr = createBinaryOperator(Ctx, BasePtr, Offset, clang::BO_Add,
+                                clang::QualType(CharPtrTy), clang::VK_PRValue);
+  }
+  clang::QualType ResultTy = Ctx.getPointerType(
+      TB.visitType(*I.getResultElementType()));
+  return createCStyleCastExpr(Ctx, ResultTy, clang::VK_PRValue,
+                              clang::CK_BitCast, Addr);
+}
+
+
+clang::Expr *TypeBuilder::ptrAdd(clang::Expr *Val, clang::Expr *Index) {
+  if (CT) {
+    return CT->handlePtrAdd(Val, Index);
+  } else {
+    // create cast to char* and add.
+    auto CharPtrTy = Ctx.getPointerType(Ctx.CharTy);
+    auto Casted = createCStyleCastExpr(Ctx, CharPtrTy, clang::VK_LValue,
+                                       clang::CK_BitCast, Val);
+    auto Add = createBinaryOperator(Ctx, Casted, Index, clang::BO_Add,
+                                    CharPtrTy, clang::VK_LValue);
+    return Add;
+  }
+}
+
+std::vector<clang::Expr *> TypeBuilder::tryGepZero(clang::Expr *Val) {
+  return CT->tryAddZero(Val);
+}
+
+clang::Expr *handleGEP(clang::ASTContext &Ctx, ExprBuilder &EB, TypeBuilder &TB,
+                       llvm::GEPOperator &I, llvm::StringRef FunctionName) {
+  clang::Expr *Val = EB.visitValue(I.getPointerOperand(), &I, 0);
+  clang::QualType SourceTy = TB.visitType(*I.getSourceElementType());
+  clang::QualType SourcePtrTy = Ctx.getPointerType(SourceTy);
+  bool NeedCast = Val->getType()->isVoidPointerType();
+  if (!NeedCast && Val->getType()->isPointerType()) {
+    clang::QualType Pointee = Val->getType()->getPointeeType();
+    // GEP carries its own source element type.  When the recovered AST type is
+    // a different kind (type-punned global, union member, layout-equivalent
+    // struct vs array), reinterpret first: otherwise the index walk below
+    // follows the wrong layout, e.g. it rejects a dynamic index into what the
+    // GEP knows is an array as a non-constant struct field index.
+    NeedCast = !Pointee.isNull() &&
+               (Pointee->isArrayType() != SourceTy->isArrayType() ||
+                Pointee->isRecordType() != SourceTy->isRecordType() ||
+                Pointee->isPointerType() != SourceTy->isPointerType() ||
+                Pointee->isIntegerType() != SourceTy->isIntegerType());
+  }
+  if (NeedCast) {
+    Val = createCStyleCastExpr(Ctx, SourcePtrTy, clang::VK_PRValue,
+                               clang::CK_BitCast, Val);
+  }
+  llvm::SmallVector<clang::Expr *, 8> Indices;
+
+  if (I.hasAllZeroIndices()) {
+    return Val;
+  }
+
+  for (unsigned i = 0; i < I.getNumIndices(); i++) {
+    llvm::Value *LIndex = *(I.idx_begin() + i);
+    clang::Expr *Index = EB.visitValue(LIndex, &I, i + 1);
+    Indices.push_back(Index);
+  }
+
+  // i8 GEP 是字节偏移语义（CanonicalizeGEPPass 产出的规范形式）。结构化 walk
+  // 会把它当成"按恢复类型的元素步进"，步长完全可能不对，所以直接走字节路径。
+  const bool IsByteGEP = I.getSourceElementType()->isIntegerTy(8) &&
+                         I.getNumIndices() == 1 &&
+                         llvm::cast<llvm::IntegerType>(I.getSourceElementType())
+                                 ->getBitWidth() == 8;
+
+  std::string Why;
+  clang::Expr *Structural = IsByteGEP
+                                ? nullptr
+                                : tryStructuralGEP(Ctx, TB, Val, I, Indices, Why);
+  if (Structural != nullptr) {
+    return Structural;
+  }
+
+  clang::Expr *BytePath = buildByteOffsetGEP(Ctx, TB, Val, I, Indices);
+  if (BytePath != nullptr) {
+    if (!IsByteGEP && TB.getDiagnostics() != nullptr) {
+      // 结构化访问不可用是常态（恢复类型和 IR 形状不一致），只在 strict 之下
+      // 才值得当错误；这里记 note，交互流程里能数出有多少处退化成字节访问。
+      TB.getDiagnostics()->note(FunctionName, llvmObjToString(&I),
+                                std::string("GEP lowered to byte-offset "
+                                            "arithmetic: ") +
+                                    Why);
+    }
+    return BytePath;
+  }
+
+  if (TB.getDiagnostics() != nullptr) {
+    TB.getDiagnostics()->error(
+        FunctionName, llvmObjToString(&I),
+        "GEP cannot be lowered to either structural or byte-offset form");
+  }
+  return Val;
+}
+
+} // namespace notdec::llvm2c

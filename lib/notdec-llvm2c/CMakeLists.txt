@@ -4,6 +4,7 @@ add_library(notdec-backend-c SHARED STATIC
     StmtCFGPass.cpp
     StructuralAnalysis.cpp
     CFG.cpp
+    GEPLowering.cpp
     GotoFallback.cpp
     StructuringDriver.cpp
     Utils.cpp
