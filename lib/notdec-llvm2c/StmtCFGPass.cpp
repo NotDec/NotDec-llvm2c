@@ -1,4 +1,4 @@
-#include "notdec-llvm2c/StructuringContext.h"
+#include "notdec-llvm2c/StmtCFGPass.h"
 
 #include <cassert>
 #include <set>
@@ -21,10 +21,10 @@ clang::Stmt *getStmt(CFGElement Element) {
   return nullptr;
 }
 
-IStructuralAnalysis::IStructuralAnalysis(SAFuncContext &ctx)
+StmtCFGPass::StmtCFGPass(SAFuncContext &ctx)
     : FCtx(ctx), Cfg(FCtx.getCFG()), Ctx(ctx.getASTContext()) {}
 
-clang::Expr *IStructuralAnalysis::invertCond(clang::Expr *cond) {
+clang::Expr *StmtCFGPass::invertCond(clang::Expr *cond) {
   if (auto *BO = llvm::dyn_cast<clang::BinaryOperator>(cond)) {
     switch (BO->getOpcode()) {
     case clang::BO_EQ:
@@ -53,20 +53,20 @@ clang::Expr *IStructuralAnalysis::invertCond(clang::Expr *cond) {
                              FCtx.getASTContext().IntTy, clang::VK_PRValue);
 }
 
-clang::GotoStmt *IStructuralAnalysis::createGotoStmt(clang::LabelDecl *label) {
+clang::GotoStmt *StmtCFGPass::createGotoStmt(clang::LabelDecl *label) {
   return FCtx.createGotoStmt(label);
 }
 
-void IStructuralAnalysis::replaceAllUsesWith(clang::LabelDecl *label,
+void StmtCFGPass::replaceAllUsesWith(clang::LabelDecl *label,
                                              clang::LabelDecl *newLabel) {
   FCtx.replaceAllUsesWith(label, newLabel);
 }
 
-ValueNamer &IStructuralAnalysis::getValueNamer() {
-  return FCtx.getSAContext().getValueNamer();
+IdentifierNamer &StmtCFGPass::getIdentifierNamer() {
+  return FCtx.getSAContext().getIdentifierNamer();
 }
 
-clang::Expr *IStructuralAnalysis::castSwitchConditionToInt(clang::Expr *Cond) {
+clang::Expr *StmtCFGPass::castSwitchConditionToInt(clang::Expr *Cond) {
   if (Cond == nullptr || !Cond->getType()->isPointerType()) {
     return Cond;
   }
@@ -75,23 +75,23 @@ clang::Expr *IStructuralAnalysis::castSwitchConditionToInt(clang::Expr *Cond) {
                 FCtx.getTypeBuilder().getPointerSizeInBits(), 1));
 }
 
-void IStructuralAnalysis::removeLabelUse(clang::LabelStmt *Label,
+void StmtCFGPass::removeLabelUse(clang::LabelStmt *Label,
                                          clang::GotoStmt *Goto) {
   FCtx.removeLabelUse(Label, Goto);
 }
 
-bool IStructuralAnalysis::eraseLabelUseIfEmpty(clang::LabelStmt *Label) {
+bool StmtCFGPass::eraseLabelUseIfEmpty(clang::LabelStmt *Label) {
   return FCtx.eraseLabelUseIfEmpty(Label);
 }
 
-clang::Expr *IStructuralAnalysis::takeBinaryCond(CFGBlock &B) {
+clang::Expr *StmtCFGPass::takeBinaryCond(CFGBlock &B) {
   assert(B.succ_size() == 2 && "getBinaryCond: block should have 2 successors!");
   auto ret = llvm::cast<clang::Expr>(B.getTerminatorStmt());
   B.setTerminator(nullptr);
   return ret;
 }
 
-void IStructuralAnalysis::addAllStmtTo(CFGBlock *From, CFGBlock *To) {
+void StmtCFGPass::addAllStmtTo(CFGBlock *From, CFGBlock *To) {
   auto label = llvm::cast_or_null<clang::LabelStmt>(From->getLabel());
   if (label != nullptr) {
     To->appendStmt(label);
@@ -107,7 +107,7 @@ void IStructuralAnalysis::addAllStmtTo(CFGBlock *From, CFGBlock *To) {
   From->clear();
 }
 
-void IStructuralAnalysis::addAllStmtTo(CFGBlock *B,
+void StmtCFGPass::addAllStmtTo(CFGBlock *B,
                                        std::vector<clang::Stmt *> &stmts,
                                        bool noAssert) {
   auto label = llvm::cast_or_null<clang::LabelStmt>(B->getLabel());
@@ -125,7 +125,7 @@ void IStructuralAnalysis::addAllStmtTo(CFGBlock *B,
   B->clear();
 }
 
-clang::Stmt *IStructuralAnalysis::makeCompoundStmt(CFGBlock *B,
+clang::Stmt *StmtCFGPass::makeCompoundStmt(CFGBlock *B,
                                                    clang::Stmt *tail) {
   std::vector<clang::Stmt *> stmts;
   addAllStmtTo(B, stmts);
@@ -142,7 +142,7 @@ clang::Stmt *IStructuralAnalysis::makeCompoundStmt(CFGBlock *B,
                                      clang::SourceLocation());
 }
 
-clang::Stmt *IStructuralAnalysis::createWhileTrue(clang::Stmt *body) {
+clang::Stmt *StmtCFGPass::createWhileTrue(clang::Stmt *body) {
   auto &AstCtx = FCtx.getASTContext();
   auto tru = clang::IntegerLiteral::Create(
       AstCtx, llvm::APInt(32, 1, true), AstCtx.IntTy, clang::SourceLocation());
@@ -151,7 +151,7 @@ clang::Stmt *IStructuralAnalysis::createWhileTrue(clang::Stmt *body) {
       clang::SourceLocation(), clang::SourceLocation());
 }
 
-void IStructuralAnalysis::replaceSuccessors(CFGBlock *From, CFGBlock *To) {
+void StmtCFGPass::replaceSuccessors(CFGBlock *From, CFGBlock *To) {
   assert(To->succ_size() == 0);
   To->moveSuccFrom(From);
   for (auto Ent : std::set<CFGBlock *>(To->succ_begin(), To->succ_end())) {
@@ -159,21 +159,21 @@ void IStructuralAnalysis::replaceSuccessors(CFGBlock *From, CFGBlock *To) {
   }
 }
 
-CFGBlock *IStructuralAnalysis::linearSuccessor(CFGBlock *Block) {
+CFGBlock *StmtCFGPass::linearSuccessor(CFGBlock *Block) {
   if (Block->succ_size() != 1) {
     return nullptr;
   }
   return *Block->succ_begin();
 }
 
-CFGBlock *IStructuralAnalysis::singlePredecessor(CFGBlock *Block) {
+CFGBlock *StmtCFGPass::singlePredecessor(CFGBlock *Block) {
   if (Block->pred_size() != 1) {
     return nullptr;
   }
   return *Block->pred_begin();
 }
 
-bool IStructuralAnalysis::onlyPred(CFGBlock *Block, CFGBlock *Pred) {
+bool StmtCFGPass::onlyPred(CFGBlock *Block, CFGBlock *Pred) {
   for (auto &P : Block->preds()) {
     if (P.getBlock() != Pred) {
       return false;
@@ -182,7 +182,7 @@ bool IStructuralAnalysis::onlyPred(CFGBlock *Block, CFGBlock *Pred) {
   return true;
 }
 
-void IStructuralAnalysis::deferredRemove(CFGBlock *B) {
+void StmtCFGPass::deferredRemove(CFGBlock *B) {
   assert(B->succ_size() == 0);
   assert(B->pred_size() == 0);
   assert(B->getLabel() == nullptr);
@@ -191,7 +191,7 @@ void IStructuralAnalysis::deferredRemove(CFGBlock *B) {
   toRemove.insert(B);
 }
 
-bool IStructuralAnalysis::doRemoveBlocks() {
+bool StmtCFGPass::doRemoveBlocks() {
   bool changed = false;
   Cfg.sanityCheck();
   for (auto block : toRemove) {
@@ -204,7 +204,7 @@ bool IStructuralAnalysis::doRemoveBlocks() {
   return changed;
 }
 
-CFGCleaner::CFGCleaner(SAFuncContext &Ctx) : IStructuralAnalysis(Ctx) {}
+CFGCleaner::CFGCleaner(SAFuncContext &Ctx) : StmtCFGPass(Ctx) {}
 
 void CFGCleaner::execute() {
   std::vector<CFGBlock *> blks(Cfg.begin(), Cfg.end());

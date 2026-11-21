@@ -1,4 +1,4 @@
-#include "notdec-llvm2c/Interface/StructManager.h"
+#include "notdec-backends/Core/StructManager.h"
 
 #include <cassert>
 #include <llvm/IR/Constants.h>

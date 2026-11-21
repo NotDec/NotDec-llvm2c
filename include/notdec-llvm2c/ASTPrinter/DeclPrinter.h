@@ -2,7 +2,7 @@
 #ifndef _NOTDEC_DECLPRINTER_H_
 #define _NOTDEC_DECLPRINTER_H_
 
-#include "notdec-llvm2c/Interface/StructManager.h"
+#include "notdec-backends/Core/StructManager.h"
 #include <clang/AST/DeclVisitor.h>
 #include <clang/AST/DeclTemplate.h>
 #include <llvm/Support/raw_ostream.h>

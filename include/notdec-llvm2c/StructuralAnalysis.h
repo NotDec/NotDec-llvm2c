@@ -45,7 +45,7 @@
 #include "notdec-llvm2c/CCodeTransform.h"
 #include "notdec-llvm2c/CFG.h"
 #include "notdec-llvm2c/Interface.h"
-#include "notdec-llvm2c/StructuringContext.h"
+#include "notdec-llvm2c/StmtCFGPass.h"
 #include "notdec-llvm2c/TypeManager.h"
 #include "notdec-llvm2c/Utils.h"
 
@@ -70,7 +70,7 @@ inline bool isAddrOf(clang::Expr *E) {
 clang::DeclRefExpr *
 makeDeclRefExpr(clang::ValueDecl *D,
                 bool RefersToEnclosingVariableOrCapture = false);
-struct ValueNamer {
+struct IdentifierNamer {
   llvm::SmallString<128> Buf;
   unsigned int FuncCount = 0;
   unsigned int StructCount = 0;
@@ -138,7 +138,7 @@ class SAFuncContext;
 class TypeBuilder {
   clang::ASTContext &Ctx;
   // For creating names for structs.
-  ValueNamer *VN = nullptr;
+  IdentifierNamer *VN = nullptr;
   // Map from llvm struct type to clang RecordDecl type.
   std::map<llvm::Type *, clang::Decl *> typeMap;
   llvm::StringSet<> &Names;
@@ -182,7 +182,7 @@ public:
     return getTypeSizeInChars(Ty.getTypePtr());
   }
 
-  TypeBuilder(clang::ASTContext &Ctx, ValueNamer &VN, llvm::StringSet<> &Names,
+  TypeBuilder(clang::ASTContext &Ctx, IdentifierNamer &VN, llvm::StringSet<> &Names,
               std::shared_ptr<ASTManager> AM,
               std::shared_ptr<ClangTypeResult> CT, const llvm::DataLayout &DL)
       : Ctx(Ctx), VN(&VN), Names(Names), AM(AM), CT(CT), DL(DL) {}
@@ -465,7 +465,7 @@ public:
   clang::ASTContext &getASTContext();
   class CFG &getCFG() { return *Cfg; }
   TypeBuilder &getTypeBuilder() { return TB; }
-  ValueNamer &getValueNamer();
+  IdentifierNamer &getIdentifierNamer();
   bool isExpr(ExtValuePtr V) { return ExprMap.count(V) > 0; }
   clang::Expr *getExpr(ExtValuePtr V) { return ExprMap.at(V); }
   CFGBlock *getEntryBlock() { return ll2cfg.at(&Func.getEntryBlock()); }
@@ -541,7 +541,7 @@ protected:
   std::map<llvm::GlobalObject *, clang::ValueDecl *> globalDecls;
 
   TypeBuilder TB;
-  ValueNamer VN;
+  IdentifierNamer VN;
   ExprBuilder EB; // for building initialize exprs
   // 生命周期由 decompileModule 持有；SAContext 只借用。
   CodegenDiagnostics &Diags;
@@ -575,7 +575,7 @@ public:
   clang::FunctionDecl *declareFunctionFromIR(llvm::Function &F);
   ASTManager &getASTManager() { return *AM; }
   clang::ASTContext &getASTContext() { return AM->getASTContext(); }
-  ValueNamer &getValueNamer() { return VN; }
+  IdentifierNamer &getIdentifierNamer() { return VN; }
   TypeBuilder &getTypeBuilder() { return TB; }
 
   static clang::StorageClass getStorageClass(llvm::GlobalValue &GV);
@@ -654,7 +654,7 @@ public:
     // create param var decl for arguments
     for (llvm::Argument &Arg : FCtx.getFunction().args()) {
       clang::IdentifierInfo *II =
-          FCtx.getIdentifierInfo(FCtx.getValueNamer().getArgName(Arg));
+          FCtx.getIdentifierInfo(FCtx.getIdentifierNamer().getArgName(Arg));
       // 和声明侧用同一套 ABI 规则：IR 是 ptr 的参数不能打印成整数类型，
       // 否则定义与声明的签名会不一致。
       clang::ParmVarDecl *PD = clang::ParmVarDecl::Create(
@@ -717,7 +717,7 @@ public:
   void visitPHINode(llvm::PHINode &I) {
     if (FCtx.getOpts().sailrDephicationMode ==
         SAILRDephicationMode::AngrSharedDephication) {
-      auto II = FCtx.getIdentifierInfo(FCtx.getValueNamer().getTempName(I));
+      auto II = FCtx.getIdentifierInfo(FCtx.getIdentifierNamer().getTempName(I));
       auto Ty = FCtx.getTypeBuilder().getType(&I);
       clang::VarDecl *VD = clang::VarDecl::Create(
           Ctx, FCtx.getFunctionDecl(), clang::SourceLocation(),

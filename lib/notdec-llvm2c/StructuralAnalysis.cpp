@@ -67,17 +67,17 @@
 
 #include "ASTManager.h"
 #include "ASTPrinter/DeclPrinter.h"
-#include "Interface/HType.h"
-#include "Interface/Utils.h"
+#include "notdec-backends/Core/HType.h"
+#include "notdec-backends/Core/Utils.h"
 #include "TypeManager.h"
 #include "notdec-backends/Core/ValueUseAnalysis.h"
 #include "notdec-backends/Structuring/StructurerRegistry.h"
 #include "notdec-llvm2c/CFG.h"
 #include "notdec-llvm2c/CompoundConditionBuilder.h"
-#include "notdec-llvm2c/Goto.h"
+#include "notdec-llvm2c/GotoFallback.h"
 #include "notdec-llvm2c/Interface.h"
 #include "notdec-llvm2c/StructuralAnalysis.h"
-#include "notdec-llvm2c/StructuredGoto.h"
+#include "notdec-llvm2c/StructuringDriver.h"
 #include "notdec-llvm2c/Utils.h"
 
 #define DEBUG_TYPE "structural-analysis"
@@ -302,7 +302,7 @@ void CFGBuilder::visitAllocaInst(llvm::AllocaInst &I) {
   // check if the instruction is in the entry block.
   if (isEntryLikeBlock(*I.getParent()) && !I.isArrayAllocation()) {
     // create a local variable
-    auto II = FCtx.getIdentifierInfo(FCtx.getValueNamer().getTempName(I));
+    auto II = FCtx.getIdentifierInfo(FCtx.getIdentifierNamer().getTempName(I));
     auto PTy = FCtx.getTypeBuilder().getType(&I);
 
     // for array type, we do not need to get pointee type.
@@ -1449,7 +1449,7 @@ clang::Expr *materializeAggregateCallField(clang::ASTContext &Ctx,
   }
 
   if (llvm::isa<clang::CallExpr>(Base)) {
-    auto II = FCtx.getIdentifierInfo(FCtx.getValueNamer().getTempName(Call));
+    auto II = FCtx.getIdentifierInfo(FCtx.getIdentifierNamer().getTempName(Call));
     auto *VD = clang::VarDecl::Create(
         Ctx, FCtx.getFunctionDecl(), clang::SourceLocation(),
         clang::SourceLocation(), II, StructQTy, nullptr, clang::SC_None);
@@ -1614,15 +1614,15 @@ clang::Expr *TypeBuilder::checkCast(clang::Expr *Val, clang::QualType To) {
                               Val);
 }
 
-ValueNamer &SAFuncContext::getValueNamer() {
-  return getSAContext().getValueNamer();
+IdentifierNamer &SAFuncContext::getIdentifierNamer() {
+  return getSAContext().getIdentifierNamer();
 }
 
 clang::Expr *SAFuncContext::cacheExpr(llvm::Instruction &Inst,
                                       clang::Expr *Expr, CFGBlock &block,
                                       QualType Ty, std::optional<size_t> Slot) {
   // Create a local variable for it, in order to be faithful to the IR.
-  auto Name = getValueNamer().getTempName(Inst);
+  auto Name = getIdentifierNamer().getTempName(Inst);
 
   llvm::SmallString<128> Buf;
   clang::IdentifierInfo *II2 = getIdentifierInfo(Name);
@@ -2492,7 +2492,7 @@ static QualType getFallbackQualType(clang::ASTContext &Ctx, llvm::Type *Ty) {
 clang::FunctionDecl *SAContext::declareFunctionFromIR(llvm::Function &F) {
   auto *TUD = AM->getFunctionDeclarations();
   std::string Name = F.isIntrinsic() ? escapeName(F.getName().str())
-                                     : getValueNamer().getFuncName(F).str();
+                                     : getIdentifierNamer().getFuncName(F).str();
   if (auto *FD = AM->getFuncDeclaration(Name.c_str())) {
     globalDecls[&F] = FD;
     return FD;
@@ -2789,12 +2789,12 @@ void SAContext::createDecls() {
     if (F.isIntrinsic()) {
       continue;
     }
-    getValueNamer().clearFuncCount();
+    getIdentifierNamer().clearFuncCount();
     // llvm::errs() << "SAContext: Declare Function: " << F.getName() << "\n";
 
     // create function decl
     clang::IdentifierInfo *II =
-        getIdentifierInfo(getValueNamer().getFuncName(F));
+        getIdentifierInfo(getIdentifierNamer().getFuncName(F));
     clang::FunctionProtoType::ExtProtoInfo EPI;
     EPI.Variadic = F.isVarArg();
     clang::FunctionDecl *FD = clang::FunctionDecl::Create(
@@ -2805,7 +2805,7 @@ void SAContext::createDecls() {
     llvm::SmallVector<clang::ParmVarDecl *, 8> Params;
     for (llvm::Argument &Arg : F.args()) {
       clang::IdentifierInfo *ArgII =
-          getIdentifierInfo(getValueNamer().getArgName(Arg));
+          getIdentifierInfo(getIdentifierNamer().getArgName(Arg));
       // 参数声明必须和 FD 的函数类型用同一套 ABI 规则，否则打印出来的
       // 参数类型会和函数类型不一致（`extern int printf(long, ...)`）。
       clang::ParmVarDecl *PVD = clang::ParmVarDecl::Create(
@@ -2857,7 +2857,7 @@ void SAContext::createDecls() {
       }
     }
     clang::IdentifierInfo *II =
-        getIdentifierInfo(getValueNamer().getGlobName(GV));
+        getIdentifierInfo(getIdentifierNamer().getGlobName(GV));
     // LLVM 22 global pointers are opaque. Use the stored value type here so
     // array/struct globals keep their real declaration shape.
     QualType StorageTy = TB.visitType(*GV.getValueType());
@@ -2917,7 +2917,7 @@ void SAContext::createDecls() {
 void SAFuncContext::run() {
   // will not run over declaration
   assert(!Func.isDeclaration());
-  Ctx.getValueNamer().clearFuncCount();
+  Ctx.getIdentifierNamer().clearFuncCount();
   auto PrevFD = Ctx.getFunctionDecl(Func);
   assert(PrevFD != nullptr && "SAFuncContext::run: FunctionDecl is null, not "
                               "created by `SAContext::createDecls`?");
@@ -2927,7 +2927,7 @@ void SAFuncContext::run() {
 
   // create function decl again, and set the previous declaration.
   clang::IdentifierInfo *II =
-      Ctx.getIdentifierInfo(getSAContext().getValueNamer().getFuncName(Func));
+      Ctx.getIdentifierInfo(getSAContext().getIdentifierNamer().getFuncName(Func));
   clang::FunctionProtoType::ExtProtoInfo EPI;
   EPI.Variadic = Func.isVarArg();
   FD = clang::FunctionDecl::Create(
@@ -3003,7 +3003,7 @@ void SAFuncContext::run() {
                  << getOpts().structurer << "\n";
     std::abort();
   }
-  StructuredGoto SA(*this, StructurerName);
+  StructuringDriver SA(*this, StructurerName);
   SA.execute();
 
   LLVM_DEBUG(llvm::dbgs() << "========" << Func.getName() << ": "
@@ -3012,7 +3012,7 @@ void SAFuncContext::run() {
   LLVM_DEBUG(Cfg->dump(getASTContext().getLangOpts(), getOpts().enableColor));
 
   if (Cfg->size() > 1) {
-    Goto SA(*this);
+    GotoFallback SA(*this);
     SA.execute();
   }
 
@@ -3025,7 +3025,7 @@ void SAFuncContext::run() {
   assert(&Cfg->front() == &Cfg->getEntry());
   for (auto BB : *Cfg) {
     // add labelStmt
-    IStructuralAnalysis::addAllStmtTo(BB, Stmts, true);
+    StmtCFGPass::addAllStmtTo(BB, Stmts, true);
   }
 
   // create a compound stmt as function body
@@ -3747,7 +3747,7 @@ clang::Expr *ExprBuilder::visitConstant(llvm::Constant &C, llvm::User *User,
 }
 
 /// get the label for the block. Create if not exist.
-clang::LabelDecl *IStructuralAnalysis::getBlockLabel(CFGBlock *Blk,
+clang::LabelDecl *StmtCFGPass::getBlockLabel(CFGBlock *Blk,
                                                      bool prepend) {
   if (auto label = Blk->getLabel()) {
     return llvm::cast<clang::LabelStmt>(label)->getDecl();
@@ -3764,7 +3764,7 @@ clang::LabelDecl *IStructuralAnalysis::getBlockLabel(CFGBlock *Blk,
     auto &astCtx = FCtx.getASTContext();
     auto bb = FCtx.getBlock(*Blk);
     clang::IdentifierInfo *II = FCtx.getIdentifierInfo(
-        getValueNamer().getBlockName(*bb, Blk->getBlockID()));
+        getIdentifierNamer().getBlockName(*bb, Blk->getBlockID()));
     auto LabelDecl = clang::LabelDecl::Create(astCtx, FCtx.getFunctionDecl(),
                                               clang::SourceLocation(), II);
     // create LabelStmt
@@ -3787,7 +3787,7 @@ SAFuncContext::SAFuncContext(SAContext &Ctx, llvm::Function &Func,
   Names = std::make_unique<llvm::StringSet<>>();
 }
 
-void ValueNamer::escapeBuf() {
+void IdentifierNamer::escapeBuf() {
   for (auto &c : Buf) {
     if (!std::isalnum(c) && c != '_') {
       c = '_';
@@ -3795,7 +3795,7 @@ void ValueNamer::escapeBuf() {
   }
 }
 
-llvm::StringRef ValueNamer::getValueName(llvm::Value &Val, const char *prefix,
+llvm::StringRef IdentifierNamer::getValueName(llvm::Value &Val, const char *prefix,
                                          unsigned int &id) {
   Buf.clear();
   llvm::raw_svector_ostream OS(Buf);
@@ -3817,7 +3817,7 @@ llvm::StringRef ValueNamer::getValueName(llvm::Value &Val, const char *prefix,
   return OS.str();
 }
 
-llvm::StringRef ValueNamer::getTypeName(llvm::StructType &Ty,
+llvm::StringRef IdentifierNamer::getTypeName(llvm::StructType &Ty,
                                         const char *prefix, unsigned int &id) {
   Buf.clear();
   llvm::raw_svector_ostream OS(Buf);

@@ -1,11 +1,11 @@
 include(AddLLVM)
 add_library(notdec-backend-c SHARED STATIC
     ASTManager.cpp
-    StructuringContext.cpp
+    StmtCFGPass.cpp
     StructuralAnalysis.cpp
     CFG.cpp
-    Goto.cpp
-    StructuredGoto.cpp
+    GotoFallback.cpp
+    StructuringDriver.cpp
     Utils.cpp
     PostOrderCFGView.cpp
     Dominators.cpp

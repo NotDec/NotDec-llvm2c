@@ -1,5 +1,5 @@
-#include "notdec-llvm2c/Interface/ExtValuePtr.h"
-#include "notdec-llvm2c/Interface/ValueNamer.h"
+#include "notdec-backends/Core/ExtValuePtr.h"
+#include "notdec-backends/Core/ValueNamer.h"
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>

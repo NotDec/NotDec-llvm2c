@@ -1,7 +1,7 @@
 add_library(notdec-backend-core STATIC
-    ../notdec-llvm2c/Interface/StructManager.cpp
-    ../notdec-llvm2c/Interface/ExtValuePtr.cpp
-    ../notdec-llvm2c/Interface/ValueNamer.cpp
+    StructManager.cpp
+    ExtValuePtr.cpp
+    ValueNamer.cpp
 )
 
 if (NOTDEC_HAVE_SHARED_LLVM AND NOTDEC_HAVE_SHARED_CLANG)

@@ -1,8 +1,8 @@
 #include "notdec-llvm2c/TypeManager.h"
 #include "CCodeTransform.h"
 #include "DependencyVisitors.h"
-#include "Interface/HType.h"
-#include "Interface/StructManager.h"
+#include "notdec-backends/Core/HType.h"
+#include "notdec-backends/Core/StructManager.h"
 #include "StructuralAnalysis.h"
 #include "Utils.h"
 #include <cassert>

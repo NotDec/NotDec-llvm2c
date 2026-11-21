@@ -19,7 +19,7 @@
 #include "notdec-backends/Structuring/StructurerRegistry.h"
 #include "notdec-llvm2c/CFG.h"
 #include "notdec-llvm2c/StructuralAnalysis.h"
-#include "notdec-llvm2c/StructuredGoto.h"
+#include "notdec-llvm2c/StructuringDriver.h"
 #include "notdec-llvm2c/Utils.h"
 
 namespace notdec::llvm2c {
@@ -144,10 +144,10 @@ clang::FunctionDecl *directZeroArgCallee(clang::CallExpr *Call) {
   return llvm::dyn_cast_or_null<clang::FunctionDecl>(DeclRef->getDecl());
 }
 
-class StructuredGotoAdapter {
+class StructuringDriverAdapter {
   CFG &Cfg;
   clang::ASTContext &Ctx;
-  StructuredGoto &SA;
+  StructuringDriver &SA;
 
   std::vector<clang::Stmt *> Payloads;
   st::StructuredCFG SharedCfg;
@@ -178,7 +178,7 @@ class StructuredGotoAdapter {
   };
 
 public:
-  StructuredGotoAdapter(StructuredGoto &SA)
+  StructuringDriverAdapter(StructuringDriver &SA)
       : Cfg(SA.getRenderCFG()), Ctx(SA.getRenderASTContext()), SA(SA) {}
 
   void execute() {
@@ -1465,13 +1465,13 @@ private:
 
 } // namespace
 
-void StructuredGoto::execute() {
-  StructuredGotoAdapter Adapter(*this);
+void StructuringDriver::execute() {
+  StructuringDriverAdapter Adapter(*this);
   Adapter.execute();
 }
 
 clang::LabelStmt *
-StructuredGoto::createStructuredBlockLabelStmt(unsigned BlockId) {
+StructuringDriver::createStructuredBlockLabelStmt(unsigned BlockId) {
   std::string Name = "structured_block_" + std::to_string(BlockId);
   clang::IdentifierInfo *II = FCtx.getIdentifierInfo(Name);
   auto *Decl = clang::LabelDecl::Create(Ctx, FCtx.getFunctionDecl(),

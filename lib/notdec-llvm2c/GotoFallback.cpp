@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "notdec-llvm2c/CFG.h"
-#include "notdec-llvm2c/Goto.h"
+#include "notdec-llvm2c/GotoFallback.h"
 #include "notdec-llvm2c/Utils.h"
 
 namespace notdec::llvm2c {
@@ -26,7 +26,7 @@ next(ForwardIt it,
 }
 
 // 1. Look at the CFG edges, instead of the basic block terminator edges.
-void Goto::execute() {
+void GotoFallback::execute() {
   auto &ASTCtx = getASTContext();
   // for each block, insert goto statement to represent outgoing edges.
 
@@ -155,7 +155,7 @@ void Goto::execute() {
 }
 
 // remote all NullStmt and merge GotoStmt with LabelStmt
-void Goto::simplifyBlock(CFGBlock &Block) {
+void GotoFallback::simplifyBlock(CFGBlock &Block) {
   // remove two adjacent goto + label
   for (auto it = Block.begin(); it != Block.end();) {
     if (auto stmt = getStmt(*it)) {

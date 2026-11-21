@@ -1,22 +1,9 @@
-#ifndef _NOTDEC_INTERFACE_UTILS_H_
-#define _NOTDEC_INTERFACE_UTILS_H_
+#ifndef NOTDEC_LLVM2C_INTERFACE_UTILS_H
+#define NOTDEC_LLVM2C_INTERFACE_UTILS_H
 
-#include <llvm/IR/Value.h>
-#include <sstream>
-namespace notdec {
-
-bool inline startswith(std::string str, const char *prefix) {
-  return str.rfind(prefix, 0) == 0;
-}
-
-template <typename T> std::string int_to_hex(T i) {
-  std::stringstream stream;
-  stream << "0x"
-         //  << std::setfill ('0') << std::setw(sizeof(T)*2)
-         << std::hex << i;
-  return stream.str();
-}
-
-} // namespace notdec
+// 过渡期兼容层：真实定义已经搬到 include/notdec-backends/Core/Utils.h。
+// 保留这个文件是为了不让 NotDec 之外的消费者（例如 microsub2）立刻断掉；
+// 下一次破坏性版本时删除，届时同步删除本目录。
+#include "notdec-backends/Core/Utils.h"
 
 #endif

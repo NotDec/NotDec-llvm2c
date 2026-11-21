@@ -1,4 +1,4 @@
-#include "notdec-llvm2c/Interface/ValueNamer.h"
+#include "notdec-backends/Core/ValueNamer.h"
 #include <iostream>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/Value.h>

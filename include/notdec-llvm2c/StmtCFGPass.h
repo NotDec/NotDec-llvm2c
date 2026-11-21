@@ -1,5 +1,5 @@
-#ifndef _NOTDEC_BACKEND_STRUCTURING_CONTEXT_H_
-#define _NOTDEC_BACKEND_STRUCTURING_CONTEXT_H_
+#ifndef _NOTDEC_BACKEND_STMT_CFG_PASS_H_
+#define _NOTDEC_BACKEND_STMT_CFG_PASS_H_
 
 #include <set>
 #include <vector>
@@ -17,15 +17,15 @@
 namespace notdec::llvm2c {
 
 class SAFuncContext;
-struct ValueNamer;
+struct IdentifierNamer;
 
 clang::Stmt *getStmt(CFGElement Element);
 
 // This is the minimal C-backend bridge that shared structuring still needs
 // while the old StructuralAnalysis monolith is being split apart. Keep the CFG
-// editing helpers here so StructuredGoto/Goto/CFG cleanup stop depending on the
+// editing helpers here so StructuringDriver/Goto/CFG cleanup stop depending on the
 // legacy Phoenix implementation header.
-class IStructuralAnalysis {
+class StmtCFGPass {
 protected:
   std::set<CFGBlock *> toRemove;
   SAFuncContext &FCtx;
@@ -37,15 +37,15 @@ protected:
   void replaceAllUsesWith(clang::LabelDecl *label, clang::LabelDecl *newLabel);
 
 public:
-  IStructuralAnalysis(SAFuncContext &ctx);
-  virtual ~IStructuralAnalysis() = default;
+  StmtCFGPass(SAFuncContext &ctx);
+  virtual ~StmtCFGPass() = default;
   virtual void execute() = 0;
 
   clang::ASTContext &getASTContext() { return Ctx; }
   class CFG &getCurrentCFG() { return Cfg; }
   clang::LabelDecl *getBlockLabel(CFGBlock *blk, bool prepend = false);
   void mergeBlock(llvm::BasicBlock &bb, llvm::BasicBlock &next);
-  ValueNamer &getValueNamer();
+  IdentifierNamer &getIdentifierNamer();
 
   clang::Expr *castSwitchConditionToInt(clang::Expr *Cond);
   void removeLabelUse(clang::LabelStmt *Label, clang::GotoStmt *Goto);
@@ -64,7 +64,7 @@ public:
   bool doRemoveBlocks();
 };
 
-class CFGCleaner : public IStructuralAnalysis {
+class CFGCleaner : public StmtCFGPass {
 public:
   CFGCleaner(SAFuncContext &Ctx);
   void execute() override;

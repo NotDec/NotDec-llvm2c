@@ -15,7 +15,7 @@
 
 #include "ASTManager.h"
 #include "Interface.h"
-#include "Interface/HType.h"
+#include "notdec-backends/Core/HType.h"
 #include "notdec-backends/Core/CodegenDiagnostics.h"
 
 namespace notdec::llvm2c {

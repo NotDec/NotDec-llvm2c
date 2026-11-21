@@ -1,59 +1,9 @@
-#ifndef _NOTDEC_INTERFACE_VALUENAMER_H_
-#define _NOTDEC_INTERFACE_VALUENAMER_H_
+#ifndef NOTDEC_LLVM2C_INTERFACE_VALUENAMER_H
+#define NOTDEC_LLVM2C_INTERFACE_VALUENAMER_H
 
-#include <cstddef>
-#include <iostream>
-#include <set>
-#include <string>
+// 过渡期兼容层：真实定义已经搬到 include/notdec-backends/Core/ValueNamer.h。
+// 保留这个文件是为了不让 NotDec 之外的消费者（例如 microsub2）立刻断掉；
+// 下一次破坏性版本时删除，届时同步删除本目录。
+#include "notdec-backends/Core/ValueNamer.h"
 
-#include "binarysub/FreshName.h"
-
-namespace llvm {
-class Value;
-}
-
-namespace notdec {
-
-using llvm::Value;
-
-extern std::set<size_t> TraceIds;
-void loadTraceStr(const char *Traces);
-
-#define PRINT_TRACE(ID)                                                        \
-  std::cerr << "TraceID=" << ID << " " << __FUNCTION__ << ": "
-
-struct ValueNamer {
-protected:
-  static ValueNamer Instance;
-
-public:
-  size_t getNewId() { return FreshName::getId(); }
-  std::string getNewName(Value &Val,
-                         const char *prefix = ValueNamer::DefaultPrefix,
-                         bool Unique = false);
-  std::string getNewName(const char *prefix = ValueNamer::DefaultPrefix) {
-    return prefix + std::to_string(getId());
-  }
-  static size_t getId() { return Instance.getNewId(); }
-  static std::string getName(Value &Val,
-                             const char *prefix = ValueNamer::DefaultPrefix,
-                             bool Unique = false) {
-    return Instance.getNewName(Val, prefix, Unique);
-  }
-  static std::string getName(const char *prefix = ValueNamer::DefaultPrefix) {
-    return Instance.getNewName(prefix);
-  }
-  static const char *DefaultPrefix;
-  static const char *FuncPrefix;
-  static const char *PhiPrefix;
-  static const char *SelectPrefix;
-  static const char *NewPrefix;
-  static const char *AddPrefix;
-  static const char *SubPrefix;
-  static const char *StackPrefix;
-  static const char *AllocaPrefix;
-  static const char *LoadPrefix;
-  static const char *StorePrefix;
-};
-} // namespace notdec
 #endif
