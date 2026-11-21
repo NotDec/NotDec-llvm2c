@@ -13,6 +13,7 @@ add_library(notdec-backend-c SHARED STATIC
     GotoFallback.cpp
     StructuringDriver.cpp
     Utils.cpp
+    Passes.cpp
     PostOrderCFGView.cpp
     Dominators.cpp
     ExprBuilder.cpp
