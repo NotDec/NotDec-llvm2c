@@ -12,6 +12,7 @@ add_library(notdec-backend-c SHARED STATIC
     Dominators.cpp
     CompoundConditionBuilder.cpp
     CodegenDiagnostics.cpp
+    TypeBuilder.cpp
     TypeManager.cpp
     ASTPrinter/StmtPrinter.cpp
     ASTPrinter/DeclPrinter.cpp
