@@ -30,7 +30,23 @@ add_test(NAME structuring-source-cases
 )
 
 add_executable(structuring-analysis-test
-  structuring_analysis_test.cpp
+  structuring_analysis_test_main.cpp
+  cases/goto.cpp
+  cases/misc.cpp
+  cases/overlay.cpp
+  cases/phoenix.cpp
+  cases/pipeline.cpp
+  cases/refine_cyclic.cpp
+  cases/region.cpp
+  cases/return.cpp
+  cases/simplify.cpp
+  cases/solidity.cpp
+  cases/structured_cfg.cpp
+  cases/switch.cpp
+)
+target_include_directories(structuring-analysis-test
+  PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR}
 )
 target_link_libraries(structuring-analysis-test
   PRIVATE
