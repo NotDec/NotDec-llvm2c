@@ -1,0 +1,415 @@
+#include "notdec-llvm2c/StructuralAnalysis.h"
+
+#include <clang/AST/Expr.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Instructions.h>
+
+#include "notdec-llvm2c/TypeManager.h"
+#include "notdec-llvm2c/Utils.h"
+
+namespace notdec::llvm2c {
+
+// 表达式层面的自由函数：cast 选择、比较/二元运算、有符号性转换。
+//
+// 从 StructuralAnalysis.cpp 和 CFGBuilder.cpp 里抽出来的：它们既被
+// ExprBuilder（常量表达式）调用，也被 CFGBuilder（指令）调用，放在任何一个
+// 指令发射 TU 里都别扭。
+// 声明仍在 StructuralAnalysis.h（handleBinary/handleCmp/createCCast 等），
+// 因为 ExprBuilder/CFGBuilder 都要用。
+
+clang::CastKind convertCastKind(llvm::Instruction::CastOps OpCode,
+                                bool isBool) {
+  clang::CastKind ck;
+  switch (OpCode) {
+  case llvm::Instruction::Trunc:
+    ck = clang::CK_IntegralCast;
+    break;
+  case llvm::Instruction::ZExt:
+    ck = clang::CK_IntegralCast;
+    break;
+  case llvm::Instruction::SExt:
+    ck = clang::CK_IntegralCast;
+    break;
+  case llvm::Instruction::FPTrunc:
+    ck = clang::CK_FloatingCast;
+    break;
+  case llvm::Instruction::FPExt:
+    ck = clang::CK_FloatingCast;
+    break;
+  case llvm::Instruction::UIToFP:
+    ck = clang::CK_IntegralToFloating;
+    break;
+  case llvm::Instruction::SIToFP:
+    ck = clang::CK_IntegralToFloating;
+    break;
+  case llvm::Instruction::FPToUI:
+    if (isBool) {
+      ck = clang::CK_FloatingToBoolean;
+    } else {
+      ck = clang::CK_FloatingToIntegral;
+    }
+    break;
+  case llvm::Instruction::FPToSI:
+    ck = clang::CK_FloatingToIntegral;
+    break;
+  case llvm::Instruction::PtrToInt:
+    if (isBool) {
+      ck = clang::CK_PointerToBoolean;
+    } else {
+      ck = clang::CK_PointerToIntegral;
+    }
+    break;
+  case llvm::Instruction::IntToPtr:
+    ck = clang::CK_IntegralToPointer;
+    break;
+  case llvm::Instruction::BitCast:
+    ck = clang::CK_BitCast;
+    break;
+  case llvm::Instruction::AddrSpaceCast:
+    ck = clang::CK_AddressSpaceConversion;
+    break;
+  default:
+    // 未知 cast：按位重解释处理。打印成 C 强转，语义上是"重新解释这块内存"，
+    // 对无法命名的 cast 种类是最保守的选择。调用方（visitCastInst）负责记诊断。
+    ck = clang::CK_BitCast;
+    break;
+  }
+  return ck;
+}
+clang::Expr *createCCast(clang::ASTContext &Ctx, ExprBuilder &EB,
+                         TypeBuilder &TB, llvm::Instruction::CastOps OpCode,
+                         llvm::User *User, clang::QualType destTy,
+                         clang::Expr *Val) {
+  auto srcTy = Val->getType();
+  if (destTy->canDecayToPointerType()) {
+    destTy = Ctx.getDecayedType(destTy);
+  }
+  if (TB.isTypeCompatible(srcTy, destTy)) {
+    // no need to cast
+    return Val;
+  }
+  bool isBool = destTy->isBooleanType();
+
+  clang::CastKind ck = convertCastKind(OpCode, isBool);
+  // Fixup CastKind. Actually we should not use OpCode to infer ck here.
+  if (srcTy->isPointerType() && destTy->isPointerType()) {
+    ck = clang::CK_BitCast;
+  }
+
+  clang::Expr *expr =
+      createCStyleCastExpr(Ctx, destTy, clang::VK_PRValue, ck, Val);
+  return expr;
+}
+Conversion getSignedness(llvm::Instruction::BinaryOps op) {
+  switch (op) {
+  case llvm::Instruction::Add:
+  case llvm::Instruction::Sub:
+  case llvm::Instruction::Mul:
+  case llvm::Instruction::And:
+  case llvm::Instruction::Or:
+  case llvm::Instruction::Xor:
+  case llvm::Instruction::Shl:
+    return None;
+  case llvm::Instruction::LShr:
+    return Logical;
+  case llvm::Instruction::AShr:
+    return Arithmetic;
+  case llvm::Instruction::UDiv:
+  case llvm::Instruction::URem:
+    return Unsigned;
+  case llvm::Instruction::SDiv:
+  case llvm::Instruction::SRem:
+    return Signed;
+  case llvm::Instruction::FAdd:
+  case llvm::Instruction::FSub:
+  case llvm::Instruction::FMul:
+  case llvm::Instruction::FDiv:
+  case llvm::Instruction::FRem:
+    return None;
+  default:
+    return None;
+  }
+}
+Conversion getSignedness(llvm::CmpInst::Predicate op) {
+  switch (op) {
+  case llvm::CmpInst::ICMP_UGT:
+  case llvm::CmpInst::ICMP_UGE:
+  case llvm::CmpInst::ICMP_ULT:
+  case llvm::CmpInst::ICMP_ULE:
+    return Unsigned;
+  case llvm::CmpInst::ICMP_SGT:
+  case llvm::CmpInst::ICMP_SGE:
+  case llvm::CmpInst::ICMP_SLT:
+  case llvm::CmpInst::ICMP_SLE:
+    return Signed;
+  case llvm::CmpInst::ICMP_EQ:
+  case llvm::CmpInst::ICMP_NE:
+    return None;
+  default:
+    return None;
+  }
+}
+std::optional<clang::BinaryOperatorKind>
+convertOp(llvm::CmpInst::Predicate op) {
+  switch (op) {
+  case llvm::CmpInst::Predicate::ICMP_EQ:
+    return clang::BO_EQ;
+  case llvm::CmpInst::Predicate::ICMP_NE:
+    return clang::BO_NE;
+  case llvm::CmpInst::Predicate::ICMP_UGT:
+    return clang::BO_GT;
+  case llvm::CmpInst::Predicate::ICMP_UGE:
+    return clang::BO_GE;
+  case llvm::CmpInst::Predicate::ICMP_ULT:
+    return clang::BO_LT;
+  case llvm::CmpInst::Predicate::ICMP_ULE:
+    return clang::BO_LE;
+  case llvm::CmpInst::Predicate::ICMP_SGT:
+    return clang::BO_GT;
+  case llvm::CmpInst::Predicate::ICMP_SGE:
+    return clang::BO_GE;
+  case llvm::CmpInst::Predicate::ICMP_SLT:
+    return clang::BO_LT;
+  case llvm::CmpInst::Predicate::ICMP_SLE:
+    return clang::BO_LE;
+  case llvm::CmpInst::FCMP_FALSE:
+  case llvm::CmpInst::FCMP_TRUE:
+    llvm_unreachable("CFGBuilder.convertOp: FCMP_FALSE or FCMP_TRUE should "
+                     "be considered ahead of time.");
+  // TODO handle ordered and unordered comparison
+  // probably by converting unordered comparison to ordered comparison plus
+  // negation, or a function call.
+  case llvm::CmpInst::FCMP_OEQ:
+  case llvm::CmpInst::FCMP_UEQ:
+    return clang::BO_EQ;
+  case llvm::CmpInst::FCMP_OGT:
+  case llvm::CmpInst::FCMP_UGT:
+    return clang::BO_GT;
+  case llvm::CmpInst::FCMP_OGE:
+  case llvm::CmpInst::FCMP_UGE:
+    return clang::BO_GE;
+  case llvm::CmpInst::FCMP_OLT:
+  case llvm::CmpInst::FCMP_ULT:
+    return clang::BO_LT;
+  case llvm::CmpInst::FCMP_OLE:
+  case llvm::CmpInst::FCMP_ULE:
+    return clang::BO_LE;
+  case llvm::CmpInst::FCMP_ONE:
+  case llvm::CmpInst::FCMP_UNE:
+    return clang::BO_NE;
+  case llvm::CmpInst::FCMP_ORD:
+  case llvm::CmpInst::FCMP_UNO:
+    llvm_unreachable("CFGBuilder.convertOp: FCMP_ORD or FCMP_UNO should "
+                     "already be handled");
+  case llvm::CmpInst::BAD_FCMP_PREDICATE:
+  case llvm::CmpInst::BAD_ICMP_PREDICATE:
+    return std::nullopt;
+  }
+  assert(false && "Error: unhandled llvm::CmpInst::Predicate");
+  return std::nullopt;
+}
+std::optional<clang::BinaryOperatorKind>
+convertOp(llvm::Instruction::BinaryOps op) {
+  switch (op) {
+  case llvm::Instruction::Add:
+  case llvm::Instruction::FAdd:
+    return clang::BO_Add;
+  case llvm::Instruction::Sub:
+  case llvm::Instruction::FSub:
+    return clang::BO_Sub;
+  case llvm::Instruction::Mul:
+  case llvm::Instruction::FMul:
+    return clang::BO_Mul;
+  case llvm::Instruction::UDiv:
+  case llvm::Instruction::SDiv:
+  case llvm::Instruction::FDiv:
+    return clang::BO_Div;
+  case llvm::Instruction::URem:
+  case llvm::Instruction::SRem:
+  case llvm::Instruction::FRem:
+    return clang::BO_Rem;
+
+  case llvm::Instruction::Shl:
+    return clang::BO_Shl;
+  case llvm::Instruction::LShr:
+    return clang::BO_Shr;
+  case llvm::Instruction::AShr:
+    return clang::BO_Shl;
+
+  case llvm::Instruction::And:
+    return clang::BO_And;
+  case llvm::Instruction::Or:
+    return clang::BO_Or;
+  case llvm::Instruction::Xor:
+    return clang::BO_Xor;
+  default:
+    return std::nullopt;
+  }
+}
+clang::DeclRefExpr *makeDeclRefExpr(clang::ValueDecl *D,
+                                    bool RefersToEnclosingVariableOrCapture) {
+  clang::ASTContext &Ctx = D->getASTContext();
+  clang::QualType Type = D->getType().getNonReferenceType();
+
+  clang::DeclRefExpr *DR = clang::DeclRefExpr::Create(
+      Ctx, clang::NestedNameSpecifierLoc(), clang::SourceLocation(), D,
+      RefersToEnclosingVariableOrCapture, clang::SourceLocation(), Type,
+      clang::VK_LValue);
+  return DR;
+}
+clang::Expr *castSigned(clang::ASTContext &Ctx, TypeBuilder &TB,
+                        clang::Expr *E) {
+  if (E->getType()->isUnsignedIntegerType()) {
+    auto ty = TB.makeSigned(Ctx, E->getType());
+    return createCStyleCastExpr(Ctx, ty, clang::VK_PRValue,
+                                clang::CK_IntegralCast, E);
+  }
+  return E;
+}
+clang::Expr *castUnsigned(clang::ASTContext &Ctx, TypeBuilder &TB,
+                          clang::Expr *E) {
+  if (E->getType()->isSignedIntegerType()) {
+    auto ty = TB.makeUnsigned(Ctx, E->getType());
+    return createCStyleCastExpr(Ctx, ty, clang::VK_PRValue,
+                                clang::CK_IntegralCast, E);
+  }
+  return E;
+}
+
+clang::Expr *handleCmp(clang::ASTContext &Ctx, TypeBuilder &TB, ExprBuilder &EB,
+                       llvm::CmpInst::Predicate OpCode, llvm::User *Result,
+                       llvm::Value *Op0, llvm::Value *Op1) {
+  clang::Expr *cmp;
+  clang::Expr *lhs = EB.visitValue(Op0, Result, 0);
+  clang::Expr *rhs = nullptr;
+  // handle FCMP_FALSE and FCMP_TRUE case
+  // TODO: return typedef TRUE and FALSE
+  if (OpCode == llvm::CmpInst::FCMP_FALSE) {
+    // create int 0
+    return clang::IntegerLiteral::Create(Ctx, llvm::APInt(32, 0, false),
+                                         Ctx.IntTy, clang::SourceLocation());
+  } else if (OpCode == llvm::CmpInst::FCMP_TRUE) {
+    return clang::IntegerLiteral::Create(Ctx, llvm::APInt(32, 1, false),
+                                         Ctx.IntTy, clang::SourceLocation());
+  } else if (OpCode == llvm::CmpInst::FCMP_ORD ||
+             OpCode == llvm::CmpInst::FCMP_UNO) {
+    // ord: yields true if both operands are not a QNAN.
+    // convert to op1 == op1 && op2 == op2.
+    // uno: yields true if either operand is a QNAN.
+    // convert to op1 != op1 || op2 != op2.
+    // https://stackoverflow.com/a/570694/13798540
+    // op1 != op1 can check if one number is NAN.
+    // Specialize for case where op2 is Constant.
+    assert(!llvm::isa<llvm::Constant>(Op0)); // because of inst combine.
+    lhs = createBinaryOperator(
+        Ctx, lhs, lhs,
+        OpCode == llvm::CmpInst::FCMP_ORD ? clang::BO_EQ : clang::BO_NE,
+        TB.getType(Result), clang::VK_PRValue);
+    if (llvm::isa<llvm::Constant>(Op1)) {
+      return lhs;
+    } else {
+      rhs = EB.visitValue(Op1, Result, 1);
+      rhs = createBinaryOperator(Ctx, rhs, rhs, clang::BO_NE,
+                                 TB.getType(Result), clang::VK_PRValue);
+      cmp = createBinaryOperator(
+          Ctx, lhs, rhs,
+          OpCode == llvm::CmpInst::FCMP_ORD ? clang::BO_LAnd : clang::BO_LOr,
+          TB.getType(Result), clang::VK_PRValue);
+      return cmp;
+    }
+    // unreachable.
+    llvm_unreachable(
+        "CFGBuilder.visitCmpInst FCMP_ORD / FCMP_UNO: unreachable");
+  }
+
+  auto op = convertOp(OpCode);
+  assert(op.has_value() && "CFGBuilder.visitCmpInst: unexpected predicate");
+  Conversion cv = getSignedness(OpCode);
+  if (cv == Signed) {
+    lhs = castSigned(Ctx, TB, lhs);
+  } else if (cv == Unsigned) {
+    lhs = castUnsigned(Ctx, TB, lhs);
+  }
+  rhs = EB.visitValue(Op1, Result, 1);
+  if (cv == Signed) {
+    lhs = castSigned(Ctx, TB, lhs);
+  } else if (cv == Unsigned) {
+    lhs = castUnsigned(Ctx, TB, lhs);
+  }
+  // ensure both pointer type or integer type, for eq and ne.
+  if (op == clang::BO_EQ || op == clang::BO_NE) {
+    if (lhs->getType()->isAnyPointerType() &&
+        !rhs->getType()->isAnyPointerType()) {
+      rhs = TB.checkCast(rhs, lhs->getType());
+    }
+    if (!lhs->getType()->isAnyPointerType() &&
+        rhs->getType()->isAnyPointerType()) {
+      lhs = TB.checkCast(lhs, rhs->getType());
+    }
+  }
+  cmp = createBinaryOperator(Ctx, lhs, rhs, *op, TB.getType(Result),
+                             clang::VK_PRValue);
+  return cmp;
+}
+clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
+                          TypeBuilder &TB, llvm::Instruction::BinaryOps OpCode,
+                          llvm::User &Result, llvm::Value *L, llvm::Value *R,
+                          std::map<clang::Decl *, StructInfo> *StructInfos,
+                          QualType ExpectedTy) {
+  auto op = convertOp(OpCode);
+  assert(op.has_value() && "CFGBuilder.visitBinaryOperator: unexpected op type");
+  Conversion cv = getSignedness(OpCode);
+  // insert conversion if needed
+  clang::Expr *lhs = EB.visitValue(L, &Result, 0);
+  clang::Expr *rhs = EB.visitValue(R, &Result, 1);
+
+  // If it is add or sub with ptr, handle it like a gep
+  if (OpCode == llvm::Instruction::Add || OpCode == llvm::Instruction::Sub) {
+    // Check if it is ptr/array + number or ptr/array - number
+    if (OpCode == llvm::Instruction::Add && lhs->getType()->isIntegerType() &&
+        (rhs->getType()->isPointerType() || rhs->getType()->isArrayType())) {
+      std::swap(L, R);
+      std::swap(lhs, rhs);
+    }
+    if ((lhs->getType()->isPointerType() || lhs->getType()->isArrayType()) &&
+        rhs->getType()->isIntegerType()) {
+      return TB.ptrAdd(lhs, rhs);
+    }
+  }
+
+  if (cv == Signed || cv == Arithmetic) {
+    lhs = castSigned(Ctx, TB, lhs);
+  } else if (cv == Unsigned || cv == Logical) {
+    lhs = castUnsigned(Ctx, TB, lhs);
+  }
+  if (cv == Signed) {
+    rhs = castSigned(Ctx, TB, rhs);
+  } else if (cv == Unsigned) {
+    rhs = castUnsigned(Ctx, TB, rhs);
+  }
+
+  // handle logical and/or
+  if (*op == clang::BO_And && Result.getType()->isIntegerTy(1)) {
+    op = clang::BO_LAnd;
+  }
+  if (*op == clang::BO_Or && Result.getType()->isIntegerTy(1)) {
+    op = clang::BO_LOr;
+  }
+
+  if (ExpectedTy.isNull()) {
+    ExpectedTy = TB.getType(&Result);
+  }
+  auto ArithTy = ExpectedTy;
+  if (ArithTy->isPointerType()) {
+    ArithTy = Ctx.getIntTypeForBitwidth(TB.getPointerSizeInBits(), 0);
+  }
+  lhs = TB.checkCast(lhs, ArithTy);
+  rhs = TB.checkCast(rhs, ArithTy);
+  // for normal arithmetic addition, use lhs's type.
+  clang::Expr *binop = createBinaryOperator(Ctx, lhs, rhs, *op,
+                                            lhs->getType(), clang::VK_PRValue);
+  binop = TB.checkCast(binop, ExpectedTy);
+  return binop;
+}
+
+} // namespace notdec::llvm2c

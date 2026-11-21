@@ -12,6 +12,7 @@ add_library(notdec-backend-c SHARED STATIC
     PostOrderCFGView.cpp
     Dominators.cpp
     ExprBuilder.cpp
+    ExprLowering.cpp
     CompoundConditionBuilder.cpp
     CodegenDiagnostics.cpp
     TypeBuilder.cpp
