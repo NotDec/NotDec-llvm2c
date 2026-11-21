@@ -127,7 +127,17 @@ protected:
 template <class SetTy>
 clang::IdentifierInfo *getNewIdentifierInfo(SetTy &Names,
                                             clang::IdentifierTable &Idents,
-                                            llvm::StringRef Name);
+                                            llvm::StringRef Name) {
+  llvm::SmallString<128> Buf;
+  auto Iter = Names.find(Name);
+  unsigned ID = 0;
+  while (Iter != Names.end()) {
+    // Already present: append a numeric suffix and try again.
+    Iter = Names.find((Name + llvm::Twine(ID)).toStringRef(Buf));
+    ++ID;
+  }
+  return &Idents.get(Name);
+}
 
 // clang::IdentifierInfo *getGlobalIdentifierInfo(clang::ASTContext &Ctx,
 //                                                llvm::StringRef Name);

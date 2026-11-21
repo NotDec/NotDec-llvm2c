@@ -37,6 +37,9 @@ llvm::StringRef overflowIntrinsicHelperPrefix(llvm::Intrinsic::ID ID);
 // 从伪造 helper 名反推类型后缀（`llvm_sadd_is_overflow_i32` -> `i32`）。
 std::optional<std::string> overflowHelperTypeSuffix(llvm::StringRef FName);
 
+// 共享变量名：`llvm.dbg` 之类的元数据值没有有意义的 IR 名，用用户可见名兜底。
+std::string sharedValueName(llvm::Value &Val);
+
 } // namespace notdec::llvm2c
 
 #endif

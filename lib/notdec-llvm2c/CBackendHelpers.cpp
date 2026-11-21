@@ -1,5 +1,7 @@
 #include "notdec-llvm2c/CBackendHelpers.h"
 
+#include <llvm/ADT/SmallString.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
 
@@ -95,6 +97,18 @@ bool isEntryLikeBlock(llvm::BasicBlock &bb) {
     entry = entry->getUniqueSuccessor();
   } while (entry != nullptr && entry->getUniquePredecessor() != nullptr);
   return false;
+}
+
+std::string sharedValueName(llvm::Value &Val) {
+  if (Val.hasName()) {
+    return Val.getName().str();
+  }
+  if (auto *C = llvm::dyn_cast<llvm::ConstantInt>(&Val)) {
+    llvm::SmallString<32> Text;
+    C->getValue().toString(Text, 10, /*isSigned=*/false);
+    return Text.str().str();
+  }
+  return "incoming";
 }
 
 } // namespace notdec::llvm2c

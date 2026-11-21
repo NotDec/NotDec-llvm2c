@@ -2,7 +2,9 @@ include(AddLLVM)
 add_library(notdec-backend-c SHARED STATIC
     ASTManager.cpp
     StmtCFGPass.cpp
-    StructuralAnalysis.cpp
+    IdentifierNamer.cpp
+    SAContext.cpp
+    SAFuncContext.cpp
     CBackend.cpp
     CBackendHelpers.cpp
     CFG.cpp
