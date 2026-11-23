@@ -1272,6 +1272,16 @@ private:
     clang::Stmt *Else = Node.Else == st::InvalidNodeId
                             ? nullptr
                             : renderCompound(Tree, Node.Else, Context);
+    // `else { if (...) ... }` 里的 else 体只有一个 if 时，直接挂这个 IfStmt，
+    // 打印出来就是 `else if (...)`。长 if/else 链（例如编译器展开的
+    // strcmp 循环）可读性差别很大。这里只处理 else 分支，then 分支保留块
+    // 作用域。
+    if (auto *ElseBlock = llvm::dyn_cast_or_null<clang::CompoundStmt>(Else);
+        ElseBlock != nullptr && ElseBlock->size() == 1) {
+      if (llvm::isa<clang::IfStmt>(ElseBlock->body_front())) {
+        Else = ElseBlock->body_front();
+      }
+    }
     auto *If = clang::IfStmt::Create(
         Ctx, clang::SourceLocation(), clang::IfStatementKind::Ordinary, nullptr,
         nullptr, Cond, clang::SourceLocation(), clang::SourceLocation(), Then,

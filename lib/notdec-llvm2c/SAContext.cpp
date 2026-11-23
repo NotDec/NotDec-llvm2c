@@ -502,7 +502,16 @@ void SAContext::createDecls() {
     if (!GV.getName().starts_with("table_") && CT != nullptr &&
         CT->hasType(&GV)) {
       QualType RecoveredTy = TB.getType(&GV);
-      if (TB.isTypeCompatible(RecoveredTy, PTy)) {
+      // 数组对象必须保留 IR 的存储形状。恢复类型描述的是"从这个对象读出来
+      // 的值"——`@.str = [4 x i8] c"dat"` 常被恢复成 char*（或 top:64），
+      // 若拿它声明对象会得到 `char *const _str = "dat"`，而使用处是
+      // `(void *)&_str`（IR 里 @.str 是数组地址），于是变成"指向指针变量的
+      // 指针"，strcmp/printf 拿到的是指针自己的地址，语义错误。
+      const bool KeepArrayStorage =
+          StorageTy->isArrayType() && !RecoveredTy->isArrayType();
+      if (KeepArrayStorage) {
+        // 保持 PTy（即 IR 存储类型），不走恢复类型覆盖。
+      } else if (TB.isTypeCompatible(RecoveredTy, PTy)) {
         PTy = RecoveredTy;
       } else {
         QualType RecoveredPointeeTy = RecoveredTy->getPointeeType();
