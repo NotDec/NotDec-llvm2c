@@ -106,10 +106,88 @@ private:
       if (Ent.second) {
         VisitRecordDecl(RD);
       }
+    } else if (auto *ET = QT->getAs<EnumType>()) {
+      // enum 定义本身不引用 struct/union/typedef 名字（枚举值是整数常量），
+      // 只需记录名字以便过滤时保留其定义；匿名 enum 无名可记，安全忽略。
+      if (auto *ED = ET->getDecl()) {
+        auto Name = ED->getNameAsString();
+        if (!Name.empty())
+          Referenced.insert(Name);
+      }
+    } else if (auto *VT = QT->getAs<VectorType>()) {
+      // 覆盖 VectorType 与其子类 ExtVectorType，只需递归元素类型。
+      processType(VT->getElementType());
+    } else if (auto *CT = QT->getAs<ComplexType>()) {
+      processType(CT->getElementType());
+    } else if (auto *AtomicT = QT->getAs<AtomicType>()) {
+      processType(AtomicT->getValueType());
+    } else if (QT->getAs<BitIntType>() || QT->getAs<DependentBitIntType>()) {
+      // _BitInt(N) 是叶子类型（无内部命名类型），与内置整型同样安全忽略。
+      // TypeBuilder/ExprBuilder 会为窄整型片段生成 _BitInt(56) 等类型，
+      // 真实 bin2llvm IR（fortune）上此前正是在此类上触发 Unhandled Type。
+    } else if (auto *MPT = QT->getAs<MemberPointerType>()) {
+      processType(MPT->getPointeeType());
+    } else if (auto *BPT = QT->getAs<BlockPointerType>()) {
+      processType(BPT->getPointeeType());
+    } else if (auto *MT = QT->getAs<MatrixType>()) {
+      processType(MT->getElementType());
+    } else if (auto *PipeT = QT->getAs<PipeType>()) {
+      processType(PipeT->getElementType());
+    } else if (auto *DVT = QT->getAs<DependentVectorType>()) {
+      processType(DVT->getElementType());
+    } else if (auto *DSVT = QT->getAs<DependentSizedExtVectorType>()) {
+      processType(DSVT->getElementType());
+    } else if (auto *ParenT = dyn_cast<ParenType>(QT.getTypePtr())) {
+      // Clang 22 已无独立的 ElaboratedType 节点：elaborated specifier
+      // （struct/union/enum/class 前缀）直接记录在 RecordType/EnumType/
+      // TypedefType 等 TypeWithKeyword 的 keyword 中，由上面的分支覆盖。
+      processType(ParenT->getInnerType());
+    } else if (auto *AdjT = dyn_cast<AdjustedType>(QT.getTypePtr())) {
+      // AdjustedType 涵盖其子类 DecayedType（数组/函数衰变为指针）。
+      // adjusted 是实际使用的指针/函数类型，original 保留衰变/调整前的
+      // 写法（如数组元素、typedef 名），两者都可能引用命名类型，需都处理；
+      // 相等时只处理一次，避免无谓重复与自递归。
+      processType(AdjT->getAdjustedType());
+      if (AdjT->getOriginalType() != AdjT->getAdjustedType())
+        processType(AdjT->getOriginalType());
+    } else if (auto *AttrT = QT->getAs<AttributedType>()) {
+      // modified 是书写时的类型（可能含 typedef 名），equivalent 是等价的
+      // 脱糖类型（如 vector_size 对应的 VectorType），两者都可能引用命名
+      // 类型；相等时只处理一次。
+      processType(AttrT->getModifiedType());
+      if (AttrT->getEquivalentType() != AttrT->getModifiedType())
+        processType(AttrT->getEquivalentType());
+    } else if (auto *BoundsT = QT->getAs<BoundsAttributedType>()) {
+      // 涵盖 CountAttributedType 等带界属性的糖衣类型，脱糖到被包裹类型。
+      processType(BoundsT->desugar());
+    } else if (auto *BTFT = QT->getAs<BTFTagAttributedType>()) {
+      processType(BTFT->getWrappedType());
+    } else if (auto *MQT = QT->getAs<MacroQualifiedType>()) {
+      processType(MQT->getUnderlyingType());
+    } else if (auto *UsingT = QT->getAs<UsingType>()) {
+      processType(UsingT->desugar());
     } else if (QT->isBuiltinType() || QT->isVoidType()) {
       // do nothing
     } else {
-      assert(false && "Unhandled Type!");
+      // 通用兜底：其余糖衣类型（如 typeof/decltype/auto/subst 展开结果等）
+      // 在 Clang 22 中没有基类统一的 desugar() 入口，其规范类型即脱糖后的
+      // 结构类型，递归处理规范类型；规范类型与自身相同则不是糖衣。
+      bool HandledAsSugar = false;
+      QualType Canonical = QT.getCanonicalType();
+      if (Canonical != QT) {
+        processType(Canonical);
+        HandledAsSugar = true;
+      }
+      if (!HandledAsSugar) {
+        // 非糖衣且无上文分支覆盖的类型才是真正未处理的合法类型，保留
+        // 日志（打印类名与类型串便于定位）与断言，避免静默丢引用。
+        llvm::errs() << "TypeRefCollector::processType Unhandled QualType, class="
+                     << QT->getTypeClassName() << " canonicalClass="
+                     << QT.getCanonicalType()->getTypeClassName() << " type=";
+        QT.dump();
+        llvm::errs() << "\n";
+        assert(false && "Unhandled Type!");
+      }
     }
   }
 };
