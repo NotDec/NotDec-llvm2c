@@ -329,6 +329,22 @@ public:
         ParenExpr(E->getLParen(), E->getRParen(), Sub.get());
   }
 
+  ExprResult TransformVAArgExpr(clang::VAArgExpr *E) {
+    // 没有这个入口时，LoadCloneRewriter/SimpleRewriter 遍历到 va_arg 的
+    // 使用点（store/icmp 等）会走 StmtTransformBase 的未实现断言。
+    // 重建时保留 WrittenTypeInfo，RecursiveASTVisitor 遍历它不会解空。
+    ExprResult Sub = this->getDerived().TransformExpr(E->getSubExpr());
+    if (Sub.isInvalid())
+      return ExprError();
+
+    if (!this->getDerived().AlwaysRebuild() && Sub.get() == E->getSubExpr())
+      return E;
+
+    return new (this->Context) clang::VAArgExpr(
+        E->getBuiltinLoc(), Sub.get(), E->getWrittenTypeInfo(),
+        E->getRParenLoc(), E->getType(), E->isMicrosoftABI());
+  }
+
   ExprResult TransformCompoundLiteralExpr(clang::CompoundLiteralExpr *E) {
     ExprResult Init = this->getDerived().TransformExpr(E->getInitializer());
     if (Init.isInvalid())
@@ -634,6 +650,7 @@ public:
   ExprResult TransformFloatingLiteral(clang::FloatingLiteral *E) {
     return ExprError();
   }
+  ExprResult TransformVAArgExpr(clang::VAArgExpr *E) { return ExprError(); }
 };
 
 } // namespace notdec::llvm2c

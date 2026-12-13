@@ -1,5 +1,6 @@
 #include "notdec-llvm2c/ASTManager.h"
 #include "ASTPrinter/DeclPrinter.h"
+#include <clang/AST/Expr.h>
 #include "clang/AST/RecursiveASTVisitor.h"
 #include <llvm/Support/Casting.h>
 #include <string>
@@ -27,6 +28,17 @@ public:
 
   bool VisitCastExpr(CastExpr *CE) {
     processType(CE->getType());
+    return true;
+  }
+
+  bool VisitVAArgExpr(VAArgExpr *E) {
+    // VAArgExpr 的类型只写在 WrittenTypeInfo 里，TypeLoc 遍历不会走
+    // processType；不收集的话 --filter-unused-definitions 会把 va_arg
+    // 用到的 struct 类型定义过滤掉。返回 true 继续遍历子表达式。
+    processType(E->getType());
+    if (auto *TSI = E->getWrittenTypeInfo()) {
+      processType(TSI->getType());
+    }
     return true;
   }
 

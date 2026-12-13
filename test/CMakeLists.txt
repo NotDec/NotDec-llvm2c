@@ -39,5 +39,16 @@ add_test(NAME binary-pointer-arith
   COMMAND binary-pointer-arith-test
 )
 
+add_executable(va-arg-test
+  va_arg_test.cpp
+)
+target_link_libraries(va-arg-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME va_arg
+  COMMAND va-arg-test
+)
+
 add_subdirectory(sysy)
 add_subdirectory(structuring)

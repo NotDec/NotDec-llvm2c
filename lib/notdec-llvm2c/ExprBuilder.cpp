@@ -95,6 +95,46 @@ clang::Expr *ExprBuilder::visitInsertValueInst(llvm::InsertValueInst &I) {
       StructQTy, clang::VK_LValue, Init, false);
 }
 
+clang::Expr *ExprBuilder::visitVAArgInst(llvm::VAArgInst &I) {
+  // va_arg 没有对应的 CallInst，InstVisitor 的缺省实现返回 nullptr，
+  // visitValue 随后解引用空指针（fmt/join 在这里段错误）。生成
+  // clang::VAArgExpr（打印为 __builtin_va_arg(ap, T)）；类型取恢复类型，
+  // 没有恢复类型时 TypeBuilder 回退到 IR 类型（i64 -> long）。
+  clang::QualType Ty = TB.getType(&I);
+  if (Ty.isNull() || Ty->isVoidType()) {
+    Ty = TB.visitType(*I.getType());
+  }
+  clang::Expr *ArgList = visitValue(I.getPointerOperand(), &I, 0);
+  if (ArgList == nullptr) {
+    // 操作数建不出来时不能造 VAArgExpr（子表达式不可为空），退回零值兜底；
+    // 聚合类型兜底不到标量时用 ImplicitValueInitExpr，保证非空返回。
+    if (clang::Expr *Fallback = makeFallbackExpr(I, Ty, "va_arg operand")) {
+      return Fallback;
+    }
+    if (!Ty.isNull() && !Ty->isVoidType()) {
+      return new (Ctx) clang::ImplicitValueInitExpr(Ty.getNonReferenceType());
+    }
+    return nullptr;
+  }
+  if (Ty.isNull() || Ty->isVoidType()) {
+    Ty = TB.visitType(*I.getType());
+  }
+  if (Ty.isNull() || Ty->isVoidType()) {
+    return makeFallbackExpr(I, Ty, "va_arg");
+  }
+  // 数组恢复类型（如窄整型片段降级的 char[N]）不能作 va_arg 的类型实参，
+  // 衰变到指针，与 checkCast 对数组目标的处理一致。
+  if (Ty->isArrayType()) {
+    Ty = Ctx.getDecayedType(Ty);
+  }
+  // TypeSourceInfo 必须非空：RecursiveASTVisitor::TraverseVAArgExpr 会直接
+  // 解引用 getWrittenTypeInfo()，--filter-unused-definitions 的遍历也一样。
+  auto *TSI = Ctx.getTrivialTypeSourceInfo(Ty);
+  return new (Ctx) clang::VAArgExpr(clang::SourceLocation(), ArgList, TSI,
+                                    clang::SourceLocation(), Ty,
+                                    /*IsMS*/ false);
+}
+
 clang::Expr *ExprBuilder::visitValue(llvm::Value *Val, llvm::User *User,
                                      long OpInd, clang::QualType Ty) {
   // if (Ty.isNull()) {
@@ -134,6 +174,15 @@ clang::Expr *ExprBuilder::visitValue(llvm::Value *Val, llvm::User *User,
   }
 
   // Add cast if needed
+  if (Ret == nullptr) {
+    // 未处理指令的缺省实现返回 nullptr；不兜底时下一行解引用即崩溃
+    // （ExprBuilder: unhandled instruction 之后的 va_arg 段错误点）。
+    // 先给零值兜底，仍兜不住时把 nullptr 交给调用方。
+    Ret = makeFallbackExpr(*Val, Ty, "unhandled instruction");
+    if (Ret == nullptr) {
+      return nullptr;
+    }
+  }
   if (!Ty.isNull() && !Ret->getType().isNull()) {
     Ret = TB.checkCast(Ret, Ty);
   }

@@ -350,6 +350,7 @@ public:
     return nullptr;
   }
   clang::Expr *visitInsertValueInst(llvm::InsertValueInst &I);
+  clang::Expr *visitVAArgInst(llvm::VAArgInst &I);
   // The main interface to convert a llvm::Value to Expr.
   clang::Expr *visitValue(llvm::Value *Val, llvm::User *User, long OpInd,
                           clang::QualType Ty = clang::QualType());
@@ -755,6 +756,7 @@ public:
     // Pure aggregate SSA construction is materialized by ExprBuilder at use.
   }
   void visitFreezeInst(llvm::FreezeInst &I);
+  void visitVAArgInst(llvm::VAArgInst &I);
 
   CFGBuilder(SAFuncContext &FCtx, std::vector<clang::Stmt *> &VarDecls)
       : Ctx(FCtx.getASTContext()), FCtx(FCtx), EB(FCtx), VarDecls(VarDecls) {}

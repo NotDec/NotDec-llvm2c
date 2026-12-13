@@ -740,6 +740,21 @@ void CFGBuilder::visitFreezeInst(llvm::FreezeInst &I) {
   return;
 }
 
+void CFGBuilder::visitVAArgInst(llvm::VAArgInst &I) {
+  // 之前缺这个入口，InstVisitor 缺省实现只打印 "CFGBuilder: Cannot handle"
+  // 后把值留在 ExprMap 之外，随后使用方走 ExprBuilder 拿到 nullptr 而崩溃。
+  // 表达式本体由 ExprBuilder 生成（clang::VAArgExpr），这里同其它值指令一样
+  // 注册到语句 CFG 上（带副作用/多次使用时由 addExprOrStmt 落地为临时变量）。
+  clang::Expr *E = EB.visitVAArgInst(I);
+  if (E == nullptr) {
+    FCtx.getSAContext().getDiagnostics().warning(
+        FCtx.getFunction().getName(), llvmObjToString(&I),
+        "va_arg without an expression skipped");
+    return;
+  }
+  addExprOrStmt(I, *E);
+}
+
 void CFGBuilder::visitUnaryOperator(llvm::UnaryOperator &I) {
   clang::UnaryOperatorKind op;
   switch (I.getOpcode()) {
