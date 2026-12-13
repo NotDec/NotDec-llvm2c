@@ -28,5 +28,16 @@ add_test(NAME type-manager-set-lowering
   COMMAND type-manager-set-lowering-test
 )
 
+add_executable(binary-pointer-arith-test
+  binary_pointer_arith_test.cpp
+)
+target_link_libraries(binary-pointer-arith-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME binary-pointer-arith
+  COMMAND binary-pointer-arith-test
+)
+
 add_subdirectory(sysy)
 add_subdirectory(structuring)

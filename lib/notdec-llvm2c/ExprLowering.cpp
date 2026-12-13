@@ -400,8 +400,31 @@ clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
     ExpectedTy = TB.getType(&Result);
   }
   auto ArithTy = ExpectedTy;
-  if (ArithTy->isPointerType()) {
+  bool IsFloatOp = OpCode == llvm::Instruction::FAdd ||
+                   OpCode == llvm::Instruction::FSub ||
+                   OpCode == llvm::Instruction::FMul ||
+                   OpCode == llvm::Instruction::FDiv ||
+                   OpCode == llvm::Instruction::FRem;
+  if (IsFloatOp) {
+    if (!ArithTy->isFloatingType()) {
+      // 恢复类型不是浮点（指针/数组等）时按 IR 结果类型做浮点运算，
+      // 否则操作数会被强转成指针再做浮点运算，生成非法 C。
+      auto ResTy = TB.visitType(*Result.getType());
+      ArithTy = ResTy->isFloatingType() ? ResTy : Ctx.DoubleTy;
+    }
+  } else if (!ArithTy->isIntegralOrEnumerationType() &&
+             !ArithTy->isBooleanType()) {
+    // 指针、数组（checkCast 会把它衰变到指针）等非整型结果不能直接做
+    // 位运算/移位/乘除模，也不能做双指针加减：C 里全是非法表达式。
+    // 例如 i24/i56 的恢复类型经 lowerIntegerFallback 降级为 char[3]/
+    // char[7] 时，原先只判 isPointerType() 会漏掉数组，于是操作数被
+    // 强转成 char* 后再 &/|/>>，生成 `(char *)x >> (char *)8`。
+    // 改成在同指针宽度的无符号整型上运算，下面 checkCast 再把结果
+    // 转回 ExpectedTy。合法的 ptr+int / int+ptr 已在上面提前走 ptrAdd。
     ArithTy = Ctx.getIntTypeForBitwidth(TB.getPointerSizeInBits(), 0);
+    if (ArithTy.isNull()) {
+      ArithTy = Ctx.getIntTypeForBitwidth(64, 0);
+    }
   }
   lhs = TB.checkCast(lhs, ArithTy);
   rhs = TB.checkCast(rhs, ArithTy);
