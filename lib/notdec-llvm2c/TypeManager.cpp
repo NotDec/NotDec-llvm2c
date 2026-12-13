@@ -306,7 +306,8 @@ getFallbackBitSize(const std::vector<const ast::TypeVariableType *> &Vars) {
 }
 
 std::optional<uint64_t> estimateTypeWidthBitsImpl(
-    const HType *Ty, std::set<const HType *> &Visited) {
+    const HType *Ty, std::set<const HType *> &Visited,
+    uint64_t PointerSizeBits) {
   if (Ty == nullptr) {
     return std::nullopt;
   }
@@ -314,6 +315,13 @@ std::optional<uint64_t> estimateTypeWidthBitsImpl(
     return std::nullopt;
   }
 
+  // binarysub 的 PointerType 构造把 (PointerSize, IsConst) 传给了
+  // SimpleType(K, Canon, IsConst, BitSize)：存下来的 BitSize 实际是 0/1
+  // （isConst），不是指针宽度。若按 SimpleType 处理，结构体指针的估宽会
+  // 是 0，同宽整数（如 u64）便能靠“更宽”把它压下去。用目标指针宽度为准。
+  if (llvm::isa<ast::PointerType>(Ty)) {
+    return PointerSizeBits;
+  }
   if (auto *ST = llvm::dyn_cast<ast::SimpleType>(Ty)) {
     return ST->getBitSize();
   }
@@ -333,10 +341,12 @@ std::optional<uint64_t> estimateTypeWidthBitsImpl(
     return RT->getBinder()->getSizeBits();
   }
   if (auto *TT = llvm::dyn_cast<ast::TypedefType>(Ty)) {
-    return estimateTypeWidthBitsImpl(TT->getDecl()->getType(), Visited);
+    return estimateTypeWidthBitsImpl(TT->getDecl()->getType(), Visited,
+                                     PointerSizeBits);
   }
   if (auto *AT = llvm::dyn_cast<ast::ArrayType>(Ty)) {
-    auto ElemBits = estimateTypeWidthBitsImpl(AT->getElementType(), Visited);
+    auto ElemBits = estimateTypeWidthBitsImpl(AT->getElementType(), Visited,
+                                              PointerSizeBits);
     if (!ElemBits || !AT->getNumElements().has_value()) {
       return std::nullopt;
     }
@@ -345,7 +355,8 @@ std::optional<uint64_t> estimateTypeWidthBitsImpl(
   if (auto *Set = llvm::dyn_cast<ast::SetUnionType>(Ty)) {
     std::optional<uint64_t> MaxBits;
     for (auto *Term : Set->getTypes()) {
-      auto Bits = estimateTypeWidthBitsImpl(Term, Visited);
+      auto Bits =
+          estimateTypeWidthBitsImpl(Term, Visited, PointerSizeBits);
       if (!Bits) {
         continue;
       }
@@ -356,7 +367,8 @@ std::optional<uint64_t> estimateTypeWidthBitsImpl(
   if (auto *Set = llvm::dyn_cast<ast::SetInterType>(Ty)) {
     std::optional<uint64_t> MaxBits;
     for (auto *Term : Set->getTypes()) {
-      auto Bits = estimateTypeWidthBitsImpl(Term, Visited);
+      auto Bits =
+          estimateTypeWidthBitsImpl(Term, Visited, PointerSizeBits);
       if (!Bits) {
         continue;
       }
@@ -367,9 +379,116 @@ std::optional<uint64_t> estimateTypeWidthBitsImpl(
   return std::nullopt;
 }
 
-std::optional<uint64_t> estimateTypeWidthBits(const HType *Ty) {
+std::optional<uint64_t> estimateTypeWidthBits(const HType *Ty,
+                                              uint64_t PointerSizeBits) {
   std::set<const HType *> Visited;
-  return estimateTypeWidthBitsImpl(Ty, Visited);
+  return estimateTypeWidthBitsImpl(Ty, Visited, PointerSizeBits);
+}
+
+// 是否指向（或本身就是）record/union 类型的展开结果。typedef 与 const 的
+// canonical 类型已经折叠到被指类型上，这里再显式解开 typedef / 递归绑定，
+// 避免别名层挡住“结构体指针”这一最高语义档的判定。
+bool isRecordOrUnionTypeImpl(const HType *Ty,
+                             std::set<const HType *> &Visited) {
+  if (Ty == nullptr) {
+    return false;
+  }
+  Ty = Ty->getCanonicalType();
+  if (!Visited.insert(Ty).second) {
+    return false;
+  }
+  if (llvm::isa<ast::RecordType>(Ty) || llvm::isa<ast::UnionType>(Ty)) {
+    return true;
+  }
+  if (auto *TT = llvm::dyn_cast<ast::TypedefType>(Ty)) {
+    return isRecordOrUnionTypeImpl(TT->getDecl()->getType(), Visited);
+  }
+  ast::TypedDecl *Anchor = nullptr;
+  if (auto *RB = llvm::dyn_cast<ast::RecursiveBindingType>(Ty)) {
+    Anchor = RB->getBinder()->getAnchorDecl();
+  } else if (auto *RR = llvm::dyn_cast<ast::RecursiveRefType>(Ty)) {
+    Anchor = RR->getBinder()->getAnchorDecl();
+  }
+  return Anchor != nullptr &&
+         (llvm::isa<ast::RecordDecl>(Anchor) ||
+          llvm::isa<ast::UnionDecl>(Anchor));
+}
+
+bool isRecordOrUnionType(const HType *Ty) {
+  std::set<const HType *> Visited;
+  return isRecordOrUnionTypeImpl(Ty, Visited);
+}
+
+// 同位宽集合类型降级时的语义信息量（数值越大越优先）。位宽仍是第一判据，
+// 只有位宽相等（或都未知）才用它打破平局：这样 `u64 & struct Foo*` 不会再
+// 因为 u64 排在前面而把结构体指针丢掉，退化成 `unsigned long`。
+//   100 指向 Record/Union 的指针（含 DualPointer 的 load/store 指向 struct/union）
+//    80 Record/Union/Array/Function、递归聚合体，或其他非 void* 指针
+//    60 void* 指针（DualPointer 两侧都为空也按 void* 算）
+//    40 FloatingType
+//    10 IntegerType / TopType / BottomType
+//     0 未知 / 其他（TypeVariable 等）
+int getSetLoweringRankImpl(const HType *Ty, std::set<const HType *> &Visited) {
+  if (Ty == nullptr) {
+    return 0;
+  }
+  const HType *Canon = Ty->getCanonicalType();
+  if (!Visited.insert(Canon).second) {
+    return 0;
+  }
+  if (auto *PT = llvm::dyn_cast<ast::PointerType>(Canon)) {
+    HType *Pointee = PT->getPointeeType();
+    if (Pointee == nullptr) {
+      return 60; // void*
+    }
+    return isRecordOrUnionType(Pointee) ? 100 : 80;
+  }
+  if (auto *DPT = llvm::dyn_cast<ast::DualPointerType>(Canon)) {
+    if (isRecordOrUnionType(DPT->getLoadType()) ||
+        isRecordOrUnionType(DPT->getStoreType())) {
+      return 100;
+    }
+    return (DPT->getLoadType() != nullptr ||
+            DPT->getStoreType() != nullptr)
+               ? 80
+               : 60; // void* 形状的双指针
+  }
+  if (llvm::isa<ast::RecordType>(Canon) || llvm::isa<ast::UnionType>(Canon) ||
+      llvm::isa<ast::ArrayType>(Canon) ||
+      llvm::isa<ast::FunctionType>(Canon)) {
+    return 80;
+  }
+  if (llvm::isa<ast::RecursiveBindingType>(Canon) ||
+      llvm::isa<ast::RecursiveRefType>(Canon)) {
+    return isRecordOrUnionType(Canon) ? 80 : 0;
+  }
+  if (auto *Set = llvm::dyn_cast<ast::SetUnionType>(Canon)) {
+    int Best = 0;
+    for (auto *Term : Set->getTypes()) {
+      Best = std::max(Best, getSetLoweringRankImpl(Term, Visited));
+    }
+    return Best;
+  }
+  if (auto *Set = llvm::dyn_cast<ast::SetInterType>(Canon)) {
+    int Best = 0;
+    for (auto *Term : Set->getTypes()) {
+      Best = std::max(Best, getSetLoweringRankImpl(Term, Visited));
+    }
+    return Best;
+  }
+  if (llvm::isa<ast::FloatingType>(Canon)) {
+    return 40;
+  }
+  if (llvm::isa<ast::IntegerType>(Canon) || llvm::isa<ast::TopType>(Canon) ||
+      llvm::isa<ast::BottomType>(Canon)) {
+    return 10;
+  }
+  return 0;
+}
+
+int getSetLoweringRank(const HType *Ty) {
+  std::set<const HType *> Visited;
+  return getSetLoweringRankImpl(Ty, Visited);
 }
 
 } // namespace
@@ -684,13 +803,31 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
       }
 
       HType *Chosen = UniqueConcreteTypes.front();
-      auto ChosenWidthBits = estimateTypeWidthBits(Chosen);
+      const uint64_t PointerWidthBits = Ctx.getTypeSize(Ctx.VoidPtrTy);
+      auto ChosenWidthBits =
+          estimateTypeWidthBits(Chosen, PointerWidthBits);
+      int ChosenRank = getSetLoweringRank(Chosen);
       for (auto *Candidate : llvm::drop_begin(UniqueConcreteTypes)) {
-        auto CandidateWidthBits = estimateTypeWidthBits(Candidate);
-        if (CandidateWidthBits &&
-            (!ChosenWidthBits || *CandidateWidthBits > *ChosenWidthBits)) {
+        auto CandidateWidthBits =
+            estimateTypeWidthBits(Candidate, PointerWidthBits);
+        int CandidateRank = getSetLoweringRank(Candidate);
+        bool CandidateIsBetter = false;
+        if (CandidateWidthBits && !ChosenWidthBits) {
+          // 已知位宽优先于未知位宽（保留原有主规则）。
+          CandidateIsBetter = true;
+        } else if (CandidateWidthBits && ChosenWidthBits) {
+          // 更宽优先；同宽时语义信息量大者优先，与出现顺序无关。
+          CandidateIsBetter =
+              *CandidateWidthBits > *ChosenWidthBits ||
+              (*CandidateWidthBits == *ChosenWidthBits &&
+               CandidateRank > ChosenRank);
+        } else if (!CandidateWidthBits && !ChosenWidthBits) {
+          CandidateIsBetter = CandidateRank > ChosenRank;
+        }
+        if (CandidateIsBetter) {
           Chosen = Candidate;
           ChosenWidthBits = CandidateWidthBits;
+          ChosenRank = CandidateRank;
         }
       }
 

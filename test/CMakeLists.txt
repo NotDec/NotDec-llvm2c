@@ -17,5 +17,16 @@ add_test(NAME phi-demote-htypes
           --notdec $<TARGET_FILE:notdec>
 )
 
+add_executable(type-manager-set-lowering-test
+  type_manager_set_lowering_test.cpp
+)
+target_link_libraries(type-manager-set-lowering-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME type-manager-set-lowering
+  COMMAND type-manager-set-lowering-test
+)
+
 add_subdirectory(sysy)
 add_subdirectory(structuring)
