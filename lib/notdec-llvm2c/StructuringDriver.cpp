@@ -165,6 +165,9 @@ class StructuringDriverAdapter {
   // statements. Keep this intentionally narrow: direct zero-argument calls only.
   std::map<clang::FunctionDecl *, st::PayloadRef> SimpleCallPayloads;
   std::set<st::BlockId> TargetedLabels;
+  // Full-tree goto target counts; used to avoid removing a label that is
+  // still referenced from another rendered region.
+  std::map<st::BlockId, unsigned> TargetedLabelCounts;
   // A targeted break can be rendered as an early return.  Remember the original
   // terminal block so the later sequence walk does not print that return again.
   std::set<st::BlockId> InlinedTerminalTargets;
@@ -566,16 +569,19 @@ private:
         !canInlineTerminalTarget(Node->Target) &&
         Node->Target != st::InvalidBlockId) {
       TargetedLabels.insert(Node->Target);
+      ++TargetedLabelCounts[Node->Target];
     }
     if (Node->Kind == st::StructuredNodeKind::Break &&
         !canRenderBreak(Context, Node->Target) &&
         !canInlineTerminalTarget(Node->Target) &&
         Node->Target != st::InvalidBlockId) {
       TargetedLabels.insert(Node->Target);
+      ++TargetedLabelCounts[Node->Target];
     }
     if (Node->Kind == st::StructuredNodeKind::Continue &&
         !Context.Continuable && Node->Target != st::InvalidBlockId) {
       TargetedLabels.insert(Node->Target);
+      ++TargetedLabelCounts[Node->Target];
     }
 
     RenderContext ChildContext = Context;
@@ -1142,9 +1148,23 @@ private:
           for (clang::Stmt *Stmt : Stmts) {
             TargetGotoCount += countGotoTargets(Stmt, TargetLabel);
           }
+          bool TargetLabelOnlyReferencedHere = false;
+          if (const clang::IdentifierInfo *TargetIdent =
+                  TargetLabel->getIdentifier()) {
+            llvm::StringRef TargetName = TargetIdent->getName();
+            if (TargetName.consume_front("structured_block_")) {
+              unsigned TargetId = 0;
+              if (!TargetName.getAsInteger(10, TargetId)) {
+                auto CountIt = TargetedLabelCounts.find(TargetId);
+                TargetLabelOnlyReferencedHere =
+                    CountIt != TargetedLabelCounts.end() &&
+                    CountIt->second <= 1;
+              }
+            }
+          }
           auto *Label = llvm::dyn_cast_or_null<clang::LabelStmt>(Tail[1]);
           if (Label != nullptr && Label->getDecl() == TargetLabel &&
-              TargetGotoCount == 1) {
+              TargetGotoCount == 1 && TargetLabelOnlyReferencedHere) {
             std::vector<clang::Stmt *> LabelTail(Tail.begin() + 2,
                                                  Tail.end());
             bool LabelTailHasNestedLabel = false;

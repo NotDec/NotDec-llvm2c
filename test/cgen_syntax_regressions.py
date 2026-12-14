@@ -250,6 +250,70 @@ join:
         expect("a();" in out and "b();" in out,
                "goto_diamond_shared_then", "both diamond arms present", failures)
 
+    # --- Case 3c: loop-header switch continue arm targeted by another block
+    out = run_and_check(exe, clang, work,
+                        "loop_switch_continue_arm_external_goto", r"""
+declare void @a()
+declare void @b()
+declare void @c()
+declare void @d()
+declare void @e()
+declare void @f()
+declare void @g()
+
+define i32 @foo(i32 %x, i32 %y) {
+entry:
+  br label %loop
+
+loop:
+  switch i32 %x, label %default [
+    i32 0, label %case0
+    i32 37, label %check
+  ]
+
+case0:
+  call void @a()
+  %c0 = icmp eq i32 %x, 1
+  br i1 %c0, label %done0, label %done1
+
+default:
+  call void @b()
+  br label %loop
+
+check:
+  call void @c()
+  %cond = icmp eq i32 %y, 37
+  br i1 %cond, label %default, label %exit1
+
+exit1:
+  call void @e()
+  %c1 = icmp eq i32 %y, 2
+  br i1 %c1, label %done0, label %done1
+
+done0:
+  call void @f()
+  ret i32 0
+
+done1:
+  call void @g()
+  ret i32 1
+}
+""", failures)
+    if out:
+        expect("default:" in out and "continue;" in out,
+               "loop_switch_continue_arm_external_goto",
+               "default continue arm folded into switch", failures)
+        default_label = re.search(
+            r"default:\s*\{\s*(structured_block_\d+):", out)
+        expect(default_label is not None,
+               "loop_switch_continue_arm_external_goto",
+               "default arm emits structured_block label", failures)
+        if default_label:
+            label = default_label.group(1)
+            expect(f"goto {label};" in out,
+                   "loop_switch_continue_arm_external_goto",
+                   f"case 37 block gotos {label}", failures)
+
     # --- Case 4a (B3b): single direct local use inlines ----------------
     anon_ir = r"""
 %struct.1 = type { i32, i32 }

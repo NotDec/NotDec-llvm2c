@@ -3473,6 +3473,7 @@ NodeId buildLoopSwitchContinueArmBody(const StructuredCFG &Cfg,
     Body.Children.push_back(Arm.StructuredRoot);
   } else {
     for (BlockId Block : Arm.Blocks) {
+      appendBlockLabel(Block, Body, Tree);
       appendBlockBody(Cfg, Block, Body, Tree);
     }
   }
@@ -3510,6 +3511,7 @@ NodeId buildLoopSwitchSharedLatchArmBody(const StructuredCFG &Cfg,
     Body.Children.push_back(Arm.StructuredRoot);
   } else {
     for (BlockId Block : Arm.Blocks) {
+      appendBlockLabel(Block, Body, Tree);
       appendBlockBody(Cfg, Block, Body, Tree);
     }
   }
