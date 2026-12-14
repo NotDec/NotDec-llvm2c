@@ -1080,6 +1080,47 @@ void StmtPrinter::VisitIntegerLiteral(IntegerLiteral *Node) {
   if (Policy.ConstantsAsWritten && printExprAsWritten(OS, Node, Context))
     return;
   bool isSigned = Node->getType()->isSignedIntegerType();
+  const llvm::APInt &Val = Node->getValue();
+  // A decimal literal wider than 64 bits has no fitting C integer
+  // type ("integer literal is too large to be represented in any
+  // integer type"). Reassemble it from 64-bit chunks instead:
+  //   unsigned __int128: (((unsigned __int128)0x<hi>ULL << 64) | 0x<lo>ULL)
+  //   signed __int128:   (__int128)(((unsigned __int128)0x<hi>ULL << 64) | 0x<lo>ULL)
+  // The signed form casts the exact 128-bit pattern back, so every
+  // bit pattern (including INT128_MIN) round-trips losslessly.
+  // Values that fit in 64 bits keep the historical decimal+ suffix
+  // printing below byte-for-byte.
+  bool TooLargeFor64 = Val.getBitWidth() > 64 &&
+                       (isSigned ? Val.getSignificantBits() > 64
+                                 : Val.getActiveBits() > 64);
+  if (TooLargeFor64) {
+    unsigned NumChunks = (Val.getBitWidth() + 63) / 64;
+    // Sign-extend signed values to the chunk width so two's-complement
+    // patterns (negatives) are preserved; zero-extend unsigned ones.
+    llvm::APInt Bits = isSigned ? Val.sextOrTrunc(NumChunks * 64)
+                                : Val.zextOrTrunc(NumChunks * 64);
+    auto ChunkHex = [&](uint64_t Chunk) {
+      return "0x" + llvm::toString(llvm::APInt(64, Chunk), 16, false) +
+             "ULL";
+    };
+    std::string Expr = ChunkHex(Bits.trunc(64).getZExtValue());
+    for (unsigned i = 1; i < NumChunks; ++i) {
+      uint64_t Chunk = Bits.lshr(i * 64).trunc(64).getZExtValue();
+      // For widths beyond 128 there is no wider standard C integer
+      // type; folding through unsigned __int128 keeps the low 128
+      // bits exact (the same fallback scope as before, which printed
+      // an unrepresentable literal anyway).
+      // Prepend the higher chunk: ((chunk_i << 64) | lower_chunks),
+      // so two chunks render as (((unsigned __int128)0x<hi>ULL << 64)
+      // | 0x<lo>ULL).
+      Expr = "(((unsigned __int128)" + ChunkHex(Chunk) + " << 64) | " +
+             Expr + ")";
+    }
+    if (isSigned)
+      Expr = "(__int128)(" + Expr + ")";
+    OS << Expr;
+    return;
+  }
   OS << llvm::toString(Node->getValue(), 10, isSigned);
 
   // Decompiler-generated wide integer literals may use _BitInt(N), which has no

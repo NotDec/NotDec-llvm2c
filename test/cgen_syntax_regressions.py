@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Regression tests for three pure-C codegen syntax bug classes.
+
+1. Zero-fixed-parameter variadic declarations (`declare i64 @__uflow(...)`)
+   must print as `extern ... __uflow();`, not `__uflow(...)`
+   ("ISO C requires a named parameter before '...'"). Variadic
+   prototypes with a named parameter (printf) must be unaffected.
+2. Integer literals wider than 64 bits must print as an exact
+   high/low 64-bit split through unsigned __int128, not as a bare
+   decimal that no C integer type can represent. Values fitting in
+   64 bits keep plain decimal printing.
+3. Switch cases sharing one target must render the shared body once
+   (labels chained), and every `goto structured_block_N;` in the
+   output must have a matching `structured_block_N:` definition in
+   the same function (no label redefinition / undeclared label).
+
+Each generated .c file is additionally checked with
+`clang -fsyntax-only` when a clang binary is available (env
+NOTDEC_TEST_CLANG, else the repo-local LLVM 22 build).
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def find_clang() -> Path | None:
+    env = os.environ.get("NOTDEC_TEST_CLANG")
+    candidates = []
+    if env:
+        candidates.append(Path(env))
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidates.append(parent / "llvm-22.1.0.obj" / "bin" / "clang")
+    candidates.append(
+        Path("/sn640/NotDec/llvm-22.1.0.obj/bin/clang"))
+    found = shutil.which("clang")
+    if found:
+        candidates.append(Path(found))
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def check_labels_defined(output: str, case: str, failures: list[str]) -> None:
+    """Every goto target label must be defined in the same function."""
+    # Split output into function bodies crudely by top-level definitions:
+    # collect (goto targets, definitions) per function chunk delimited by
+    # lines ending with "{ " at column 0 -- simpler: check globally that
+    # every goto label is defined somewhere in the same *function* by
+    # scanning function segments.
+    segments = re.split(r"(?m)^(?=(?:static |extern |unsigned |signed |void |int |long |char |float |double ))", output)
+    for seg in segments:
+        gotos = set(re.findall(r"goto (structured_block_\d+)\s*;", seg))
+        defs = set(re.findall(r"(?m)^\s*(structured_block_\d+):", seg))
+        for name in gotos - defs:
+            failures.append(f"{case}: goto to undeclared label {name}")
+
+
+def run_and_check(exe: Path, clang: Path | None, work: Path, name: str,
+                  ir: str, failures: list[str]) -> str:
+    ll_path = work / f"{name}.ll"
+    c_path = work / f"{name}.c"
+    ll_path.write_text(ir.strip() + "\n")
+    proc = subprocess.run(
+        [str(exe), str(ll_path), "-o", str(c_path),
+         "--algo=structured-phoenix"],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if proc.returncode != 0:
+        failures.append(f"{name}: notdec-llvm2c failed\n{proc.stdout}")
+        return ""
+    if not c_path.exists():
+        failures.append(f"{name}: missing output .c\n{proc.stdout}")
+        return ""
+    output = c_path.read_text()
+    check_labels_defined(output, name, failures)
+    # No label may be defined twice within one function segment.
+    segments = re.split(r"(?m)^(?=(?:static |extern |unsigned |signed |void |int |long |char |float |double ))", output)
+    for seg in segments:
+        defs = re.findall(r"(?m)^\s*(structured_block_\d+):", seg)
+        for label in set(defs):
+            if defs.count(label) > 1:
+                failures.append(f"{name}: label {label} defined {defs.count(label)}x in one function")
+    if clang is not None:
+        proc = subprocess.run(
+            [str(clang), "-fsyntax-only", str(c_path)],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if proc.returncode != 0:
+            failures.append(f"{name}: clang -fsyntax-only failed\n{proc.stdout}")
+    else:
+        print(f"{name}: clang not found, skipping -fsyntax-only check")
+    return output
+
+
+def expect(cond: bool, case: str, what: str, failures: list[str]) -> None:
+    if not cond:
+        failures.append(f"{case}: expected {what}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--notdec-llvm2c", required=True, type=Path)
+    parser.add_argument("--work-dir", type=Path, default=None)
+    args = parser.parse_args()
+
+    exe = args.notdec_llvm2c
+    if not exe.exists():
+        print(f"missing executable: {exe}", file=sys.stderr)
+        return 2
+    clang = find_clang()
+    work = args.work_dir
+    cleanup = False
+    if work is None:
+        import tempfile
+        work = Path(tempfile.mkdtemp(prefix="cgen-syntax-regressions-"))
+        cleanup = True
+    work.mkdir(parents=True, exist_ok=True)
+
+    failures: list[str] = []
+
+    # --- Case 1: zero-fixed-parameter variadic declaration -----------
+    out = run_and_check(exe, clang, work, "zero_arg_variadic", r"""
+declare i64 @__uflow(...)
+declare i32 @printf(ptr, ...)
+
+define i64 @main() {
+entry:
+  %v = call i64 (...) @__uflow()
+  %p = call i32 (ptr, ...) @printf(ptr null, i64 %v)
+  ret i64 %v
+}
+""", failures)
+    if out:
+        expect(re.search(r"__uflow\s*\(\s*\)\s*;", out) is not None,
+               "zero_arg_variadic", "`__uflow();` declaration", failures)
+        expect("__uflow(...)" not in out,
+               "zero_arg_variadic", "no `__uflow(...)` spelling", failures)
+        expect(re.search(r"printf\([^;\n]*,\s*\.\.\.\s*\)", out) is not None,
+               "zero_arg_variadic", "`printf(..., ...)` keeps named-param variadic", failures)
+
+    # --- Case 2: >64-bit integer literals ----------------------------
+    # 533682752796491037831425 == 0x7103_7101 (hi=0x7103, lo=0x7101)
+    # INT128_MIN pattern: hi=0x8000000000000000, lo=0x0
+    out = run_and_check(exe, clang, work, "wide_int_literal", r"""
+declare void @sink128(i128)
+
+define i32 @main() {
+entry:
+  call void @sink128(i128 533682752796491037831425)
+  call void @sink128(i128 -170141183460469231731687303715884105728)
+  call void @sink128(i128 42)
+  call void @sink128(i128 -1)
+  ret i32 0
+}
+""", failures)
+    if out:
+        expect("533682752796491037831425" not in re.sub(r"0x[0-9a-fA-F]+ULL", "", out),
+               "wide_int_literal", "no bare >64-bit decimal literal", failures)
+        expect("0x7103ULL" in out and "0x7101ULL" in out,
+               "wide_int_literal", "hi/lo chunks 0x7103/0x7101 present", failures)
+        expect(re.search(r"\(\s*\(\s*unsigned __int128\s*\)\s*0x7103ULL\s*<<\s*64\s*\)\s*\|\s*0x7101ULL\s*\)", out) is not None,
+               "wide_int_literal", "`((unsigned __int128)0x7103ULL << 64) | 0x7101ULL`", failures)
+        expect("0x8000000000000000ULL" in out,
+               "wide_int_literal", "INT128_MIN hi chunk present", failures)
+        expect(re.search(r"(?m)^.*\b42\b.*$", out) is not None,
+               "wide_int_literal", "small literal 42 stays plain decimal", failures)
+
+    # --- Case 3a: switch cases sharing one target --------------------
+    out = run_and_check(exe, clang, work, "switch_shared_target", r"""
+declare void @a()
+declare void @b()
+
+define i32 @main(i32 %x) {
+entry:
+  switch i32 %x, label %default [
+    i32 1, label %shared
+    i32 2, label %shared
+    i32 3, label %other
+  ]
+
+shared:
+  call void @a()
+  br label %exit
+
+other:
+  call void @b()
+  br label %exit
+
+default:
+  br label %exit
+
+exit:
+  ret i32 0
+}
+""", failures)
+    if out:
+        expect(len(re.findall(r"(?m)^\s*a\(\);", out)) == 1,
+               "switch_shared_target", "shared case body rendered exactly once", failures)
+        expect("case 1:" in out and "case 2:" in out,
+               "switch_shared_target", "both case labels present", failures)
+        expect(len(re.findall(r"(?m)^\s*b\(\);", out)) == 1,
+               "switch_shared_target", "other case body rendered once", failures)
+
+    # --- Case 3b: diamond whose then-block is also entered from elsewhere
+    out = run_and_check(exe, clang, work, "goto_diamond_shared_then", r"""
+declare void @a()
+declare void @b()
+
+define i32 @main(i32 %x, i32 %y) {
+entry:
+  %cx = icmp eq i32 %x, 0
+  br i1 %cx, label %check_y, label %then
+
+check_y:
+  %cy = icmp eq i32 %y, 0
+  br i1 %cy, label %then, label %else
+
+then:
+  call void @a()
+  br label %join
+
+else:
+  call void @b()
+  br label %join
+
+join:
+  ret i32 0
+}
+""", failures)
+    if out:
+        expect("a();" in out and "b();" in out,
+               "goto_diamond_shared_then", "both diamond arms present", failures)
+
+    if cleanup:
+        shutil.rmtree(work, ignore_errors=True)
+    if failures:
+        print("FAILURES:")
+        for f in failures:
+            print(f"  - {f}")
+        return 1
+    print("cgen-syntax-regressions: all cases passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

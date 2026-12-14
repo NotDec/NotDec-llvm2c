@@ -727,15 +727,26 @@ bool reduceSwitchOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
 
     GraphNodeId DefaultId = Targets.front();
     SwitchNode.DefaultTarget = Tail->Successors.front();
-    SwitchNode.Default = buildSwitchCaseBody(
-        Cfg, DefaultId == FollowId ? nullptr : Graph.getNode(DefaultId), Tree);
+    // Cases sharing one target must reuse a single body NodeId;
+    // building the body per case wraps the same StructuredRoot in
+    // fresh Sequence nodes and renders its `structured_block_*`
+    // labels once per case (redefinition errors in the printed C).
+    std::map<BlockId, NodeId> CaseBodyByTarget;
+    auto GetCaseBody = [&](GraphNodeId CaseId, BlockId Target) {
+      auto It = CaseBodyByTarget.find(Target);
+      if (It != CaseBodyByTarget.end()) {
+        return It->second;
+      }
+      NodeId Body = buildSwitchCaseBody(
+          Cfg, CaseId == FollowId ? nullptr : Graph.getNode(CaseId), Tree);
+      CaseBodyByTarget.emplace(Target, Body);
+      return Body;
+    };
+    SwitchNode.Default = GetCaseBody(DefaultId, Tail->Successors.front());
     for (const SwitchCase &Case : Tail->Cases) {
       GraphNodeId CaseId = Graph.getNodeForBlock(Case.Target);
       SwitchNode.StructuredCases.push_back(
-          {Case.Value, Case.Target,
-           buildSwitchCaseBody(
-               Cfg, CaseId == FollowId ? nullptr : Graph.getNode(CaseId),
-               Tree)});
+          {Case.Value, Case.Target, GetCaseBody(CaseId, Case.Target)});
     }
     Sequence.Children.push_back(Tree.addNode(std::move(SwitchNode)));
 
@@ -2511,13 +2522,18 @@ void collectLabelBlocks(const StructuredTree &Tree, NodeId Id,
   collectLabelBlocks(Tree, Node->Default, Labels);
 }
 
-void dropUnreachableAfterRenderedTransfer(StructuredNode &Node,
-                                          StructuredTree &Tree) {
+void dropUnreachableAfterRenderedTransfer(
+    StructuredNode &Node, StructuredTree &Tree,
+    const std::set<BlockId> &GlobalTargetedLabels) {
   if (Node.Kind != StructuredNodeKind::Sequence || Node.Children.size() < 2) {
     return;
   }
 
-  std::set<BlockId> TargetedLabels;
+  // Labels targeted by a goto anywhere in the whole tree must survive,
+  // even when that goto lives outside this Sequence (collecting only
+  // from Node.Children dropped such labels and produced undeclared
+  // `structured_block_*` gotos in the rendered C).
+  std::set<BlockId> TargetedLabels = GlobalTargetedLabels;
   for (NodeId Child : Node.Children) {
     collectGotoTargets(Tree, Child, TargetedLabels);
   }
@@ -3027,6 +3043,28 @@ bool foldGotoDiamond(const StructuredCFG &Cfg, StructuredTree &Tree,
     if (ThenBegin >= ThenEnd || ElseBegin >= ElseEnd) {
       continue;
     }
+    // Folding deletes the Then/Else label nodes, so it is only sound
+    // when the diamond's own gotos are the sole transfers to those
+    // blocks in the whole tree. Another goto to the same block can
+    // survive outside this Sequence subtree (e.g. in a loop-body
+    // copy rewritten into do-while form); deleting the label would
+    // leave that goto undeclared in the printed C.
+    auto CountTransfersInTree = [&](BlockId Target) {
+      unsigned Count = 0;
+      for (const StructuredNode &N : Tree.nodes()) {
+        if ((N.Kind == StructuredNodeKind::Goto ||
+             N.Kind == StructuredNodeKind::Break ||
+             N.Kind == StructuredNodeKind::Continue) &&
+            N.Target == Target) {
+          ++Count;
+        }
+      }
+      return Count;
+    };
+    if (CountTransfersInTree(ThenTarget) != 1 ||
+        CountTransfersInTree(ElseTarget) != 1) {
+      continue;
+    }
     FoldedIf.Then =
         buildSequenceFromRange(Tree, OldChildren, ThenBegin, ThenEnd);
     FoldedIf.Else =
@@ -3046,34 +3084,77 @@ bool foldGotoDiamond(const StructuredCFG &Cfg, StructuredTree &Tree,
   return false;
 }
 
-void cleanupStructuredGotos(const StructuredCFG &Cfg, StructuredTree &Tree,
-                            NodeId Id) {
+void cleanupStructuredGotosImpl(const StructuredCFG &Cfg, StructuredTree &Tree,
+                                NodeId Id,
+                                const std::set<BlockId> &GlobalTargetedLabels) {
   if (Id == InvalidNodeId || Id >= Tree.nodes().size()) {
     return;
   }
   StructuredNode NodeCopy = Tree.nodes()[Id];
   for (NodeId Child : NodeCopy.Children) {
-    cleanupStructuredGotos(Cfg, Tree, Child);
+    cleanupStructuredGotosImpl(Cfg, Tree, Child, GlobalTargetedLabels);
   }
   for (const StructuredSwitchCase &Case : NodeCopy.StructuredCases) {
-    cleanupStructuredGotos(Cfg, Tree, Case.Body);
+    cleanupStructuredGotosImpl(Cfg, Tree, Case.Body, GlobalTargetedLabels);
   }
-  cleanupStructuredGotos(Cfg, Tree, NodeCopy.Then);
-  cleanupStructuredGotos(Cfg, Tree, NodeCopy.Else);
-  cleanupStructuredGotos(Cfg, Tree, NodeCopy.Body);
-  cleanupStructuredGotos(Cfg, Tree, NodeCopy.Default);
+  cleanupStructuredGotosImpl(Cfg, Tree, NodeCopy.Then, GlobalTargetedLabels);
+  cleanupStructuredGotosImpl(Cfg, Tree, NodeCopy.Else, GlobalTargetedLabels);
+  cleanupStructuredGotosImpl(Cfg, Tree, NodeCopy.Body, GlobalTargetedLabels);
+  cleanupStructuredGotosImpl(Cfg, Tree, NodeCopy.Default,
+                             GlobalTargetedLabels);
   rewriteInfiniteLoopEntryGotos(NodeCopy, Tree);
   dropGotoIntoFollowingNode(NodeCopy, Tree);
-  dropUnreachableAfterRenderedTransfer(NodeCopy, Tree);
+  dropUnreachableAfterRenderedTransfer(NodeCopy, Tree, GlobalTargetedLabels);
   Tree.nodes()[Id] = std::move(NodeCopy);
   while (foldGuardedTerminalIntoSequence(Tree, Id) ||
          foldGuardedLoopSkipIntoSequence(Tree, Id) ||
          foldGotoDiamond(Cfg, Tree, Id)) {
     StructuredNode Updated = Tree.nodes()[Id];
     dropGotoIntoFollowingNode(Updated, Tree);
-    dropUnreachableAfterRenderedTransfer(Updated, Tree);
+    dropUnreachableAfterRenderedTransfer(Updated, Tree,
+                                         GlobalTargetedLabels);
     Tree.nodes()[Id] = std::move(Updated);
   }
+}
+
+void cleanupStructuredGotos(const StructuredCFG &Cfg, StructuredTree &Tree,
+                            NodeId Id) {
+  if (Id == InvalidNodeId || Id >= Tree.nodes().size()) {
+    return;
+  }
+  // Collect goto targets once over the whole tree, so a Label nested
+  // after a rendered transfer inside some Sequence is not dropped
+  // merely because its only goto sits in a different subtree.
+  // Regions are structured bottom-up: when a child region is cleaned
+  // up, a parent region may not have emitted its goto to a label
+  // inside this subtree yet, and Tree.root() is unset until the very
+  // end. The CFG is complete from the start, so also treat every
+  // Branch/Switch successor as targeted: a rendered goto to such a
+  // block may still appear later, and dropping its label here would
+  // produce an undeclared `structured_block_*` in the printed C.
+  // (Retaining a label whose goto later gets structured away only
+  // leaves unreachable -- but syntactically valid -- labelled code.)
+  std::set<BlockId> GlobalTargetedLabels;
+  collectGotoTargets(Tree, Id, GlobalTargetedLabels);
+  for (const StructuredNode &Node : Tree.nodes()) {
+    if ((Node.Kind == StructuredNodeKind::Goto ||
+         Node.Kind == StructuredNodeKind::Break ||
+         Node.Kind == StructuredNodeKind::Continue) &&
+        Node.Target != InvalidBlockId) {
+      GlobalTargetedLabels.insert(Node.Target);
+    }
+  }
+  for (const CFGBlock &Block : Cfg.blocks()) {
+    if (Block.Terminator == TerminatorKind::Branch ||
+        Block.Terminator == TerminatorKind::Switch) {
+      for (BlockId Succ : Block.Successors) {
+        if (Succ != InvalidBlockId) {
+          GlobalTargetedLabels.insert(Succ);
+        }
+      }
+    }
+  }
+  cleanupStructuredGotosImpl(Cfg, Tree, Id, GlobalTargetedLabels);
 }
 
 bool nodeIntersectsRegion(const MutableRegionNode &Node, const Region &R) {
@@ -3537,14 +3618,28 @@ bool reduceLoopHeaderSwitchSharedLatchArms(
   SwitchNode.Block = Tail->Id;
   SwitchNode.Condition = Tail->Condition;
   SwitchNode.DefaultTarget = Tail->Successors.front();
-  SwitchNode.Default = buildLoopSwitchSharedLatchCaseBody(
-      Cfg, Graph, LatchId, CollapsedArms, Tail->Successors.front(), Tree);
+  // Reuse one body NodeId per shared target (see reduceSwitchOnce):
+  // rendering the same arm body under several case labels would
+  // duplicate its `structured_block_*` labels.
+  std::map<BlockId, NodeId> CaseBodyByTarget;
+  auto GetCaseBody = [&](BlockId Target) {
+    auto It = CaseBodyByTarget.find(Target);
+    if (It != CaseBodyByTarget.end()) {
+      return It->second;
+    }
+    NodeId Body = buildLoopSwitchSharedLatchCaseBody(
+        Cfg, Graph, LatchId, CollapsedArms, Target, Tree);
+    if (Body != InvalidNodeId) {
+      CaseBodyByTarget.emplace(Target, Body);
+    }
+    return Body;
+  };
+  SwitchNode.Default = GetCaseBody(Tail->Successors.front());
   if (SwitchNode.Default == InvalidNodeId) {
     return false;
   }
   for (const SwitchCase &Case : Tail->Cases) {
-    NodeId CaseBody = buildLoopSwitchSharedLatchCaseBody(
-        Cfg, Graph, LatchId, CollapsedArms, Case.Target, Tree);
+    NodeId CaseBody = GetCaseBody(Case.Target);
     if (CaseBody == InvalidNodeId) {
       return false;
     }
@@ -3614,14 +3709,24 @@ bool reduceLoopHeaderSwitchContinueArms(
   SwitchNode.Block = Tail->Id;
   SwitchNode.Condition = Tail->Condition;
   SwitchNode.DefaultTarget = Tail->Successors.front();
-  SwitchNode.Default =
-      buildLoopSwitchCaseBody(Cfg, Graph, LoopRegion, CollapsedArms,
-                              Tail->Successors.front(), Tree);
+  // Reuse one body NodeId per shared target (see reduceSwitchOnce):
+  // rendering the same arm body under several case labels would
+  // duplicate its `structured_block_*` labels.
+  std::map<BlockId, NodeId> CaseBodyByTarget;
+  auto GetCaseBody = [&](BlockId Target) {
+    auto It = CaseBodyByTarget.find(Target);
+    if (It != CaseBodyByTarget.end()) {
+      return It->second;
+    }
+    NodeId Body = buildLoopSwitchCaseBody(Cfg, Graph, LoopRegion,
+                                          CollapsedArms, Target, Tree);
+    CaseBodyByTarget.emplace(Target, Body);
+    return Body;
+  };
+  SwitchNode.Default = GetCaseBody(Tail->Successors.front());
   for (const SwitchCase &Case : Tail->Cases) {
     SwitchNode.StructuredCases.push_back(
-        {Case.Value, Case.Target,
-         buildLoopSwitchCaseBody(Cfg, Graph, LoopRegion, CollapsedArms,
-                                 Case.Target, Tree)});
+        {Case.Value, Case.Target, GetCaseBody(Case.Target)});
   }
   Sequence.Children.push_back(Tree.addNode(std::move(SwitchNode)));
 

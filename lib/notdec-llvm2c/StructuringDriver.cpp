@@ -200,6 +200,12 @@ public:
     renderNode(Tree, Tree.root(), Stmts, {});
     while (foldGuardedGotoOverReturn(Stmts)) {
     }
+    // The root sequence is rendered straight into Stmts (no enclosing
+    // renderCompound), so apply the same precise unreachable-tail
+    // drop here: Phoenix cleanup conservatively retains labelled
+    // chunks whose goto may still be created by a parent region, and
+    // dead tails after a top-level return must not leak into output.
+    dropUnreachableRenderedStmts(Stmts);
     prependUsedCopiedDephicationDecls(Stmts);
     replaceCFG(std::move(Stmts));
   }
@@ -1192,12 +1198,42 @@ private:
     return false;
   }
 
-  static void dropUnreachableRenderedStmts(std::vector<clang::Stmt *> &Stmts) {
+  bool stmtContainsTargetedLabel(const clang::Stmt *Stmt) {
+    if (Stmt == nullptr) {
+      return false;
+    }
+    if (const auto *Label = llvm::dyn_cast<clang::LabelStmt>(Stmt)) {
+      // Keep the statement when it carries a label that some rendered
+      // goto actually targets -- not merely any nested LabelStmt
+      // (dead labelled chunks after a return must still be dropped).
+      // Non-structured labels are conservatively treated as targeted.
+      llvm::StringRef Name = Label->getDecl()->getIdentifier()->getName();
+      if (Name.consume_front("structured_block_")) {
+        unsigned Id = 0;
+        if (!Name.getAsInteger(10, Id)) {
+          return TargetedLabels.count(Id) != 0;
+        }
+      }
+      return true;
+    }
+    for (const clang::Stmt *Child : Stmt->children()) {
+      if (stmtContainsTargetedLabel(Child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void dropUnreachableRenderedStmts(std::vector<clang::Stmt *> &Stmts) {
     std::vector<clang::Stmt *> Filtered;
     Filtered.reserve(Stmts.size());
     bool AfterTransfer = false;
     for (clang::Stmt *Stmt : Stmts) {
-      if (AfterTransfer && !llvm::isa_and_nonnull<clang::LabelStmt>(Stmt)) {
+      // Keep any statement containing a targeted label anywhere
+      // inside it, not just a top-level LabelStmt: dropping a
+      // compound/control statement with a nested targeted LabelStmt
+      // orphaned external gotos targeting that label.
+      if (AfterTransfer && !stmtContainsTargetedLabel(Stmt)) {
         continue;
       }
       Filtered.push_back(Stmt);
@@ -1328,6 +1364,12 @@ private:
         return SwitchBodyKey{st::StructuredNodeKind::Goto, Target,
                              st::InvalidNodeId};
       }
+      // NOTE: non-default cases must NOT be merged by Target alone:
+      // copied regions (e.g. SAILR dephication copies) can share a
+      // target block while carrying different bodies. Sharing is
+      // expressed upstream by reusing one Body NodeId for equivalent
+      // bodies (Phoenix switch builders), which the Body key below
+      // already dedups into a single `case A: case B:` chain.
       return SwitchBodyKey{st::StructuredNodeKind::Sequence,
                            st::InvalidBlockId, Body};
     };

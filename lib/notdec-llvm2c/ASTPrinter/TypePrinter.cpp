@@ -765,11 +765,14 @@ void TypePrinter::printFunctionProtoAfter(const FunctionProtoType *T,
     }
   }
 
-  if (T->isVariadic()) {
-    if (T->getNumParams())
-      OS << ", ";
-    OS << "...";
-  } else if (T->getNumParams() == 0 && Policy.UseVoidForZeroParams) {
+  // A variadic prototype with no named parameter is ill-formed
+  // ISO C (`(...)` alone); print an unprototyped `()` instead (and
+  // do not fall through to `(void)`, which would reject calls
+  // carrying arguments).
+  if (T->isVariadic() && T->getNumParams()) {
+    OS << ", ...";
+  } else if (T->getNumParams() == 0 && !T->isVariadic() &&
+             Policy.UseVoidForZeroParams) {
     // Do not emit int() if we have a proto, emit 'int(void)'.
     OS << "void";
   }

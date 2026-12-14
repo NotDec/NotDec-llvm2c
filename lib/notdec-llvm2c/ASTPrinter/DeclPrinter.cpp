@@ -419,10 +419,10 @@ void DeclPrinter::VisitFunctionDecl(FunctionDecl *D) {
         ParamPrinter.VisitParmVarDecl(D->getParamDecl(i));
       }
 
-      if (FT->isVariadic()) {
-        if (D->getNumParams())
-          POut << ", ";
-        POut << "...";
+      // A variadic prototype with no named parameter is ill-formed
+      // ISO C (`(...)` alone); print an unprototyped `()` instead.
+      if (FT->isVariadic() && D->getNumParams()) {
+        POut << ", ...";
       }
     } else if (D->doesThisDeclarationHaveABody() && !D->hasPrototype()) {
       for (unsigned i = 0, e = D->getNumParams(); i != e; ++i) {

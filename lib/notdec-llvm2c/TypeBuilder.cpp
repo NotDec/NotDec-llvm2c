@@ -101,6 +101,11 @@ clang::QualType TypeBuilder::visitFunctionType(
     // }
     RetTy = visitType(*Ty.getReturnType());
   }
+  // NOTE: a variadic-with-no-fixed-parameters type (`declare i64
+  // @__uflow(...)`) must stay a FunctionProtoType here -- CFGBuilder
+  // cast<FunctionProtoType>s function types unconditionally. The
+  // ill-formed `extern T f(...);` spelling is avoided at print time
+  // instead (DeclPrinter/TypePrinter emit `()` for this shape).
   return Ctx.getFunctionType(RetTy, Args, EPI);
 }
 

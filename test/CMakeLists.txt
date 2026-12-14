@@ -50,5 +50,10 @@ add_test(NAME va_arg
   COMMAND va-arg-test
 )
 
+add_test(NAME cgen-syntax-regressions
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/cgen_syntax_regressions.py
+          --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
+)
+
 add_subdirectory(sysy)
 add_subdirectory(structuring)
