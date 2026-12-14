@@ -39,6 +39,17 @@ add_test(NAME binary-pointer-arith
   COMMAND binary-pointer-arith-test
 )
 
+add_executable(cast-array-type-test
+  cast_array_type_test.cpp
+)
+target_link_libraries(cast-array-type-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME cast-array-type
+  COMMAND cast-array-type-test
+)
+
 add_executable(va-arg-test
   va_arg_test.cpp
 )

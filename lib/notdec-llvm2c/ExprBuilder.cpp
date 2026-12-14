@@ -230,6 +230,9 @@ clang::Expr *ExprBuilder::getUndef(clang::QualType Ty) {
 }
 
 clang::Expr *ExprBuilder::getNull(clang::QualType Ty) {
+  if (!Ty.isNull() && Ty->canDecayToPointerType()) {
+    Ty = Ctx.getDecayedType(Ty);
+  }
   bool isCpp = false;
   if (isCpp) {
     return new (Ctx) clang::CXXNullPtrLiteralExpr(Ty, clang::SourceLocation());
@@ -388,16 +391,31 @@ clang::Expr *ExprBuilder::visitConstant(llvm::Constant &C, llvm::User *User,
       Ty = getType(CI, User, OpInd);
     }
 
+    // 非标准位宽整数常量（i24/i56/i128 等）的恢复类型可能经
+    // lowerIntegerFallback 退化成 char[N]。此时位宽与指针宽度不同，
+    // 说明它本质是整数常量而非指针，回退到 _BitInt(N) 走整型字面量路径。
+    if (Ty->isArrayType() &&
+        Val.getBitWidth() != TB.getPointerSizeInBits()) {
+      Ty = TB.visitType(*CI->getType());
+    }
+
     // if constant is zero, and type is pointer type, the use nullptr
     if (Ty->isPointerType() || Ty->isArrayType()) {
       if (Val.isZero()) {
+        if (Ty->canDecayToPointerType()) {
+          Ty = Ctx.getDecayedType(Ty);
+        }
         return getNull(Ty);
       }
       // try to get global variable
       clang::Expr *Ret = nullptr;
-      if (TB.CT && (Ret = TB.CT->getGlobal(Val.getZExtValue()))) {
+      if (Val.getActiveBits() <= 64 && TB.CT &&
+          (Ret = TB.CT->getGlobal(Val.getZExtValue()))) {
         return Ret;
       } else {
+        if (Ty->canDecayToPointerType()) {
+          Ty = Ctx.getDecayedType(Ty);
+        }
         return createCStyleCastExpr(Ctx, Ty, clang::VK_PRValue,
                                     clang::CK_BitCast,
                                     clang::IntegerLiteral::Create(

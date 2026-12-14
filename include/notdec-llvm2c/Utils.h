@@ -246,6 +246,9 @@ inline clang::CStyleCastExpr *createCStyleCastExpr(clang::ASTContext &Ctx,
                                                    clang::CastKind CK,
                                                    clang::Expr *E) {
   assert(!QT.isNull());
+  if (QT->canDecayToPointerType()) {
+    QT = Ctx.getDecayedType(QT);
+  }
   if (auto CE = llvm::dyn_cast<clang::CStyleCastExpr>(E)) {
     E = CE->getSubExpr();
   }
