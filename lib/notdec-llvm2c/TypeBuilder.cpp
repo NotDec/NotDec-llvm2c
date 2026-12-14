@@ -3,6 +3,7 @@
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclTemplate.h>
 #include <clang/AST/Type.h>
+#include <clang/Basic/TargetInfo.h>
 #include <llvm/IR/DerivedTypes.h>
 
 #include "notdec-llvm2c/TypeManager.h"
@@ -230,10 +231,30 @@ clang::QualType TypeBuilder::getType(ExtValuePtr Val) {
     return visitStructType(*StructTy);
   }
   // simple primitive types
-  if (Ty.isFloatTy()) {
+  if (Ty.isHalfTy()) {
+    if (!Ctx.Float16Ty.isNull()) {
+      return Ctx.Float16Ty;
+    }
+    if (!Ctx.HalfTy.isNull()) {
+      return Ctx.HalfTy;
+    }
+    return Ctx.FloatTy;
+  } else if (Ty.isBFloatTy()) {
+    if (!Ctx.BFloat16Ty.isNull()) {
+      return Ctx.BFloat16Ty;
+    }
+    return Ctx.Float16Ty;
+  } else if (Ty.isFloatTy()) {
     return Ctx.FloatTy;
   } else if (Ty.isDoubleTy()) {
     return Ctx.DoubleTy;
+  } else if (Ty.isX86_FP80Ty()) {
+    return Ctx.LongDoubleTy;
+  } else if (Ty.isFP128Ty() || Ty.isPPC_FP128Ty()) {
+    if (Ctx.getTargetInfo().hasFloat128Type() && !Ctx.Float128Ty.isNull()) {
+      return Ctx.Float128Ty;
+    }
+    return Ctx.LongDoubleTy;
   } else if (Ty.isVoidTy()) {
     return Ctx.VoidTy;
   } else if (Ty.isIntegerTy(1)) {

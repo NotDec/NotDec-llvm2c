@@ -14,6 +14,7 @@
 #include <clang/AST/Expr.h>
 #include <clang/AST/OperationKinds.h>
 #include <clang/AST/Type.h>
+#include <clang/Basic/TargetInfo.h>
 #include <clang/Basic/Specifiers.h>
 #include <cmath>
 #include <cstddef>
@@ -843,12 +844,33 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
     } else if (auto *IT = llvm::dyn_cast<ast::IntegerType>(T)) {
       return lowerIntegerFallback(Ctx, IT->getBitSize(), IT->isSigned());
     } else if (auto *FT = llvm::dyn_cast<ast::FloatingType>(T)) {
-      if (FT->getBitSize() == 32) {
+      const unsigned BitSize = FT->getBitSize();
+      if (BitSize == 16) {
+        if (!Ctx.Float16Ty.isNull()) {
+          return Ctx.Float16Ty;
+        }
+        if (!Ctx.HalfTy.isNull()) {
+          return Ctx.HalfTy;
+        }
         return Ctx.FloatTy;
-      } else if (FT->getBitSize() == 64) {
+      } else if (BitSize == 32) {
+        return Ctx.FloatTy;
+      } else if (BitSize == 64) {
         return Ctx.DoubleTy;
+      } else if (BitSize == 80) {
+        return Ctx.LongDoubleTy;
+      } else if (BitSize == 128) {
+        if (Ctx.getTargetInfo().hasFloat128Type() &&
+            !Ctx.Float128Ty.isNull()) {
+          return Ctx.Float128Ty;
+        }
+        return Ctx.LongDoubleTy;
       } else {
-        assert(false && "Handle other float types");
+        llvm::errs() << "Warning: unsupported floating point bit width "
+                     << BitSize << " in ClangTypeResult::convertType; "
+                     << "falling back to "
+                     << (BitSize > 64 ? "long double" : "double") << "\n";
+        return BitSize > 64 ? Ctx.LongDoubleTy : Ctx.DoubleTy;
       }
     } else if (auto *PT = llvm::dyn_cast<ast::PointerType>(T)) {
       if (PT->getPointeeType() == nullptr) {
@@ -1252,65 +1274,30 @@ void ClangTypeResult::increaseArraySize(ValueDecl *Decl, int64_t Size) {
   Decl->setType(NewAT);
 }
 
-static llvm::APFloat apFloatFromBytes(const std::string &data,
-                                      size_t floatSize) {
-  // 检查数据大小是否足够
-  if (data.size() < floatSize) {
-    assert(false && "Insufficient data");
+static llvm::APFloat apFloatFromBytes(clang::ASTContext &Ctx,
+                                      clang::QualType Ty,
+                                      const std::string &data) {
+  const llvm::fltSemantics &Sem = Ctx.getFloatTypeSemantics(Ty);
+  const unsigned SemBits = llvm::APFloat::getSizeInBits(Sem);
+  const unsigned SemBytes = (SemBits + 7) / 8;
+  if (data.size() < SemBytes) {
+    llvm::errs() << "Warning: insufficient bytes for floating initializer ("
+                 << data.size() << " < " << SemBytes << "); using zero\n";
+    return llvm::APFloat::getZero(Sem);
   }
 
-  // 根据浮点数大小选择合适的语义
-  const llvm::fltSemantics *semantics = nullptr;
-
-  switch (floatSize) {
-  case 2: // 半精度 (16位)
-    semantics = &llvm::APFloat::IEEEhalf();
-    break;
-  case 4: // 单精度 (32位)
-    semantics = &llvm::APFloat::IEEEsingle();
-    break;
-  case 8: // 双精度 (64位)
-    semantics = &llvm::APFloat::IEEEdouble();
-    break;
-  case 16: // 四精度 (128位)
-    semantics = &llvm::APFloat::IEEEquad();
-    break;
-  default:
-    assert(false);
+  // 按小端字节构造 APInt；x87 80-bit (10 字节) 在 16 字节存储中只取低 10 字节。
+  llvm::APInt Bits(SemBits, 0);
+  for (unsigned I = 0; I < SemBytes; ++I) {
+    const unsigned BitOffset = I * 8;
+    const unsigned Remaining = SemBits - BitOffset;
+    uint64_t Byte = static_cast<uint8_t>(data[I]);
+    if (Remaining < 8) {
+      Byte &= (uint64_t(1) << Remaining) - 1;
+    }
+    Bits |= llvm::APInt(SemBits, Byte) << BitOffset;
   }
-
-  // 使用llvm::support::endian读取小端序数据
-  uint64_t rawBits = 0;
-
-  switch (floatSize) {
-  case 2: {
-    // 读取16位半精度浮点数
-    rawBits = llvm::support::endian::read<uint16_t,
-                                          llvm::endianness::little>(
-        data.data());
-    break;
-  }
-  case 4: {
-    // 读取32位单精度浮点数
-    rawBits = llvm::support::endian::read<uint32_t,
-                                          llvm::endianness::little>(
-        data.data());
-    break;
-  }
-  case 8: {
-    // 读取64位双精度浮点数
-    rawBits = llvm::support::endian::read<uint64_t,
-                                          llvm::endianness::little>(
-        data.data());
-    break;
-  }
-  default:
-    assert(false);
-  }
-
-  // 创建APInt并转换为APFloat
-  llvm::APInt apInt(floatSize * 8, rawBits);
-  return llvm::APFloat(*semantics, apInt);
+  return llvm::APFloat(Sem, Bits);
 }
 
 clang::Expr *
@@ -1461,11 +1448,12 @@ ClangTypeResult::decodeInitializer(std::variant<QualType, ValueDecl *> DeclOrTy,
     auto Val = Bytes.getRange(SimpleRange{.Start = 0, .Size = Size});
     if (!Val) {
       return FloatingLiteral::Create(
-          Ctx, llvm::APFloat::getZero(llvm::APFloat::IEEEsingle()), true, Ty,
+          Ctx, llvm::APFloat::getZero(Ctx.getFloatTypeSemantics(Ty)), true, Ty,
           clang::SourceLocation());
     } else {
-      return FloatingLiteral::Create(Ctx, apFloatFromBytes(*Val, Size), true,
-                                     Ty, clang::SourceLocation());
+      return FloatingLiteral::Create(
+          Ctx, apFloatFromBytes(Ctx, Ty, *Val), true, Ty,
+          clang::SourceLocation());
     }
   } else {
     assert(false && "Unsupported type for initializer");

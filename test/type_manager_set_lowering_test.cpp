@@ -9,6 +9,7 @@
 
 #include "notdec-llvm2c/TypeManager.h"
 #include "notdec-llvm2c/Utils.h"
+#include "notdec-llvm2c/StructuralAnalysis.h"
 
 #include <cassert>
 #include <cstdint>
@@ -17,9 +18,12 @@
 
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Type.h>
+#include <clang/Basic/TargetInfo.h>
+#include <llvm/ADT/StringSet.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Type.h>
 #include <llvm/Support/raw_ostream.h>
 
 namespace {
@@ -43,7 +47,10 @@ struct Fixture {
   llvm::LLVMContext LLVMCtx;
   std::unique_ptr<llvm::Module> Module;
   llvm::Argument *Arg = nullptr;
-  std::unique_ptr<notdec::llvm2c::ClangTypeResult> CTR;
+  std::shared_ptr<notdec::llvm2c::ClangTypeResult> CTR;
+  llvm::StringSet<> Names;
+  notdec::llvm2c::IdentifierNamer VN;
+  std::unique_ptr<notdec::llvm2c::TypeBuilder> TB;
 
   HType *RecordTy = nullptr; // struct Foo
   HType *RecordPtrTy = nullptr; // struct Foo*
@@ -75,8 +82,10 @@ struct Fixture {
                                         "dummy", *Module);
     Arg = &*Func->arg_begin();
 
-    CTR = std::make_unique<notdec::llvm2c::ClangTypeResult>(Result, AM);
+    CTR = std::make_shared<notdec::llvm2c::ClangTypeResult>(Result, AM);
     CTR->defineDecls();
+    TB = std::make_unique<notdec::llvm2c::TypeBuilder>(
+        clangCtx(), VN, Names, AM, CTR, Module->getDataLayout());
   }
 
   clang::QualType lower(HType *SetLikeTy) {
@@ -111,6 +120,23 @@ struct Fixture {
   }
   bool isF64(clang::QualType QT) {
     return QT == clangCtx().DoubleTy;
+  }
+  clang::QualType expectedF16() {
+    auto &Ctx = clangCtx();
+    if (!Ctx.Float16Ty.isNull()) {
+      return Ctx.Float16Ty;
+    }
+    if (!Ctx.HalfTy.isNull()) {
+      return Ctx.HalfTy;
+    }
+    return Ctx.FloatTy;
+  }
+  clang::QualType expectedF128() {
+    auto &Ctx = clangCtx();
+    if (Ctx.getTargetInfo().hasFloat128Type() && !Ctx.Float128Ty.isNull()) {
+      return Ctx.Float128Ty;
+    }
+    return Ctx.LongDoubleTy;
   }
 };
 
@@ -164,6 +190,41 @@ int main() {
         F.isF64(F.lower(F.inter(F.U64Ty, F.F64Ty))));
   Check("{f64, u64} -> double",
         F.isF64(F.lower(F.inter(F.F64Ty, F.U64Ty))));
+
+  // ast::FloatingType 位宽降级。
+  auto *F16Ty = F.HTCtx->getFloatType(false, 16);
+  auto *F32Ty = F.HTCtx->getFloatType(false, 32);
+  auto *F80Ty = F.HTCtx->getFloatType(false, 80);
+  auto *F128Ty = F.HTCtx->getFloatType(false, 128);
+  auto *F24Ty = F.HTCtx->getFloatType(false, 24);
+  auto &Ctx = F.clangCtx();
+  Check("f16 -> Float16Ty/HalfTy/FloatTy",
+        F.lower(F16Ty) == F.expectedF16());
+  Check("f32 -> FloatTy", F.lower(F32Ty) == Ctx.FloatTy);
+  Check("f64 -> DoubleTy", F.lower(F.F64Ty) == Ctx.DoubleTy);
+  Check("f80 -> LongDoubleTy", F.lower(F80Ty) == Ctx.LongDoubleTy);
+  Check("f128 -> Float128Ty/LongDoubleTy",
+        F.lower(F128Ty) == F.expectedF128());
+  Check("unknown f24 -> DoubleTy (no abort)",
+        F.lower(F24Ty) == Ctx.DoubleTy);
+
+  // LLVM IR 浮点类型降级。
+  Check("IR half -> Float16Ty/HalfTy/FloatTy",
+        F.TB->visitType(*llvm::Type::getHalfTy(F.LLVMCtx)) ==
+            F.expectedF16());
+  Check("IR bfloat -> BFloat16Ty/Float16Ty",
+        F.TB->visitType(*llvm::Type::getBFloatTy(F.LLVMCtx)) ==
+            (Ctx.BFloat16Ty.isNull() ? Ctx.Float16Ty : Ctx.BFloat16Ty));
+  Check("IR float -> FloatTy",
+        F.TB->visitType(*llvm::Type::getFloatTy(F.LLVMCtx)) == Ctx.FloatTy);
+  Check("IR double -> DoubleTy",
+        F.TB->visitType(*llvm::Type::getDoubleTy(F.LLVMCtx)) == Ctx.DoubleTy);
+  Check("IR x86_fp80 -> LongDoubleTy",
+        F.TB->visitType(*llvm::Type::getX86_FP80Ty(F.LLVMCtx)) ==
+            Ctx.LongDoubleTy);
+  Check("IR fp128 -> Float128Ty/LongDoubleTy",
+        F.TB->visitType(*llvm::Type::getFP128Ty(F.LLVMCtx)) ==
+            F.expectedF128());
 
   llvm::errs() << "type-manager-set-lowering-test: " << Passed
                << " checks passed\n";

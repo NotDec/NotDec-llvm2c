@@ -9,6 +9,7 @@
 #include <clang/AST/Stmt.h>
 #include <clang/AST/Type.h>
 #include <clang/Analysis/CFG.h>
+#include <clang/Basic/TargetInfo.h>
 #include <clang/Basic/TokenKinds.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -115,11 +116,35 @@ static QualType getFallbackQualType(clang::ASTContext &Ctx, llvm::Type *Ty) {
       return IntTy;
     }
   }
+  if (Ty->isHalfTy()) {
+    if (!Ctx.Float16Ty.isNull()) {
+      return Ctx.Float16Ty;
+    }
+    if (!Ctx.HalfTy.isNull()) {
+      return Ctx.HalfTy;
+    }
+    return Ctx.FloatTy;
+  }
+  if (Ty->isBFloatTy()) {
+    if (!Ctx.BFloat16Ty.isNull()) {
+      return Ctx.BFloat16Ty;
+    }
+    return Ctx.Float16Ty;
+  }
   if (Ty->isFloatTy()) {
     return Ctx.FloatTy;
   }
   if (Ty->isDoubleTy()) {
     return Ctx.DoubleTy;
+  }
+  if (Ty->isX86_FP80Ty()) {
+    return Ctx.LongDoubleTy;
+  }
+  if (Ty->isFP128Ty() || Ty->isPPC_FP128Ty()) {
+    if (Ctx.getTargetInfo().hasFloat128Type() && !Ctx.Float128Ty.isNull()) {
+      return Ctx.Float128Ty;
+    }
+    return Ctx.LongDoubleTy;
   }
   return Ctx.IntTy;
 }
