@@ -83,6 +83,17 @@ add_test(NAME overflow-intrinsic-aggregate
   COMMAND overflow-intrinsic-aggregate-test
 )
 
+add_executable(aggregate-return-struct-test
+  aggregate_return_struct_test.cpp
+)
+target_link_libraries(aggregate-return-struct-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME aggregate-return-struct
+  COMMAND aggregate-return-struct-test
+)
+
 add_executable(ptr-float-cast-test
   ptr_float_cast_test.cpp
 )

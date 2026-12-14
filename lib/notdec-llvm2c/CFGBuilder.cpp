@@ -694,9 +694,14 @@ void CFGBuilder::visitCallInst(llvm::CallInst &I) {
       clang::FPOptionsOverride());
 
   // Check for High type
-  auto Ty2 = getTypeBuilder().getHighType(&I);
-  if (!Ty2.isNull()) {
-    Call = getTypeBuilder().checkCast(Call, Ty2);
+  // Aggregate-returning calls must keep the recovered struct return type;
+  // casting the whole call result to a scalar HType breaks field accesses at
+  // extractvalue/call sites.
+  if (!I.getType()->isAggregateType()) {
+    auto Ty2 = getTypeBuilder().getHighType(&I);
+    if (!Ty2.isNull()) {
+      Call = getTypeBuilder().checkCast(Call, Ty2);
+    }
   }
 
   addExprOrStmt(I, *Call);

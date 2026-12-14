@@ -88,7 +88,12 @@ clang::QualType TypeBuilder::visitFunctionType(
   }
   clang::QualType RetTy;
   bool InHighType = false;
-  if (ActualFunc != nullptr && !ActualFunc->getReturnType()->isVoidTy()) {
+  if (ActualFunc != nullptr && !ActualFunc->getReturnType()->isVoidTy() &&
+      !ActualFunc->getReturnType()->isAggregateType()) {
+    // A single-slot ReturnValue{.Func, Index=0} describes only field 0 of an
+    // aggregate return. Applying it here would collapse the function signature
+    // to a scalar while insertvalue / materializeAggregateCallField still
+    // expect the aggregate struct type.
     auto RetV = ReturnValue{.Func = ActualFunc};
     if (CT != nullptr && CT->hasType(RetV)) {
       InHighType = true;
@@ -125,16 +130,11 @@ clang::QualType TypeBuilder::visitFunctionType(
 clang::RecordDecl *TypeBuilder::createRecordDecl(llvm::StructType &Ty,
                                                  bool isDefinition,
                                                  bool isNotLiteral) {
-  clang::IdentifierInfo *II = nullptr;
-  if (Ty.hasName()) {
-    II = getIdentifierInfo(VN->getStructName(Ty));
-  } else if (Ty.isLiteral() && Ty.getNumElements() == 2 &&
-             Ty.getElementType(1)->isIntegerTy(1)) {
-    // Overflow intrinsics return literal `{ T, i1 }` structs. Without a tag,
-    // references print as invalid C `struct (unnamed)`; give the synthesized
-    // record a generated name so aggregate stores/literals stay valid C.
-    II = getIdentifierInfo(VN->getStructName(Ty));
-  }
+  // Every IR struct (including arbitrary literal structs such as
+  // `{ i64, i64 }`, not just overflow `{ T, i1 }`) needs a tag name. Without
+  // one, global definitions print an empty anonymous `struct { ... };` and
+  // later references print invalid C `struct (unnamed)`.
+  clang::IdentifierInfo *II = getIdentifierInfo(VN->getStructName(Ty));
 
   auto TUD = AM->getGlobalDefinitions();
   clang::RecordDecl *prev = nullptr;
@@ -163,6 +163,15 @@ clang::RecordDecl *TypeBuilder::createRecordDecl(llvm::StructType &Ty,
     }
     decl->completeDefinition();
   }
+  // Forward-declare the named record in TypeDeclarations so function
+  // declarations (printed before GlobalDefinitions) can refer to the tag at
+  // file scope.
+  auto *TypeDeclsTUD = AM->getTypeDeclarations();
+  clang::RecordDecl *ForwardDecl = clang::RecordDecl::Create(
+      Ctx, clang::TagTypeKind::Struct, TypeDeclsTUD, clang::SourceLocation(),
+      clang::SourceLocation(), II, nullptr);
+  ForwardDecl->setFreeStanding(true);
+  TypeDeclsTUD->addDecl(ForwardDecl);
   TUD->addDecl(decl);
   return decl;
 }
@@ -175,23 +184,13 @@ clang::QualType TypeBuilder::visitStructType(llvm::StructType &Ty) {
     return Ctx.getTagType(clang::ElaboratedTypeKeyword::Struct, std::nullopt,
                           decl, false);
   }
-  // if type not visited yet, create it.
-  if (Ty.isLiteral()) {
-    // Handle unnamed struct definition: (`struct {int x;} a,b`)
-    // See also
-    // https://lists.llvm.org/pipermail/cfe-dev/2021-February/067631.html
-    // create a non-freestanding RecordDecl in place.
-    auto decl = createRecordDecl(Ty, true, false);
-    // This also requires that the var decl uses a ElaboratedType whose owned
-    // tag decl is the previous RecordDecl
-    auto ElabTy = Ctx.getTagType(clang::ElaboratedTypeKeyword::Struct,
-                                 std::nullopt, decl, true);
-    return ElabTy;
-  } else {
-    // insertion is done in createRecordDecl
-    return Ctx.getTagType(clang::ElaboratedTypeKeyword::Struct, std::nullopt,
-                          createRecordDecl(Ty, true, true), false);
-  }
+  // Define every struct (including literal ones) as a named free-standing
+  // definition in GlobalDefinitions. OwnsTag=false keeps references as
+  // `struct struct_N` instead of emitting inline anonymous bodies or a
+  // duplicate inline definition of an already-defined tag.
+  auto decl = createRecordDecl(Ty, true, true);
+  return Ctx.getTagType(clang::ElaboratedTypeKeyword::Struct, std::nullopt,
+                        decl, false);
 }
 
 clang::QualType TypeBuilder::getType(ExtValuePtr Val) {
