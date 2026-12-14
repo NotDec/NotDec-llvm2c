@@ -393,6 +393,27 @@ entry:
         expect(re.search(r"struct\s*\{", out) is None,
                "anon_inline_disabled", "no anonymous inline body when disabled", failures)
 
+    # --- Case 4e (B3b): function parameter use keeps named definition --
+    out = run_and_check(exe, clang, work, "anon_inline_param_retained", r"""
+%struct.5 = type { i32, i32 }
+declare void @ext_take(%struct.5 %x)
+define i32 @main() {
+entry:
+  %s = alloca %struct.5, align 8
+  ret i32 0
+}
+""", failures)
+    if out:
+        expect("struct struct_5 {" in out,
+               "anon_inline_param_retained",
+               "top-level `struct struct_5 {` retained", failures)
+        expect("struct struct_5 s;" in out,
+               "anon_inline_param_retained",
+               "named local declaration retained", failures)
+        expect(re.search(r"struct\s*\{", out) is None,
+               "anon_inline_param_retained",
+               "no anonymous inline body", failures)
+
     # --- Case 5a: functions returning array/vector decay to char * -----
     out = run_and_check(exe, clang, work, "array_vec_return_decl", r"""
 declare [32 x i8] @ext_ret_array(i8 %x)

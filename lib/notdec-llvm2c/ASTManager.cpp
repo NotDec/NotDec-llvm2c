@@ -213,8 +213,8 @@ private:
 // B3b strict single-use analysis for anonymous-record inlining.
 //
 // Counts every *printed* occurrence of a RecordType in the whole TU:
-// VarDecl/ParmVarDecl/FieldDecl types, FunctionDecl return types (params
-// are counted via their ParmVarDecls), TypedefDecl underlying types, and
+// VarDecl/ParmVarDecl/FieldDecl types, FunctionDecl types including both
+// the return type and parameter types, TypedefDecl underlying types, and
 // the written/result types of casts and other exprs whose type is actually
 // printed (explicit casts, compound literals, sizeof/alignof with a type
 // argument, va_arg, offsetof, _Generic associations). ImplicitCastExpr
@@ -222,6 +222,11 @@ private:
 // subexpression result types (DeclRefExpr, `&x`, member accesses) are not
 // printed either, so they are deliberately not counted: e.g. the many
 // `(char *)&notdec_stack_native` occurrences do not mention the tag.
+// FunctionDecl parameter types must be counted explicitly (both through
+// D->getType() and D->parameters()) because the synthesized AST passes
+// TypeSourceInfo = nullptr to FunctionDecl::Create, so Clang 22's
+// RecursiveASTVisitor skips D->parameters() when shouldVisitImplicitCode()
+// is false. VisitValueDecl also deliberately skips FunctionDecl.
 // Any record occurring inside a counted type (pointee, array element,
 // function arg, ...) increments its count. A record is eligible only
 // when its total count is exactly 1 and that occurrence is the direct
@@ -293,7 +298,14 @@ public:
   }
 
   bool VisitFunctionDecl(FunctionDecl *D) {
-    countType(D->getReturnType(), RecordHostKind::Other, nullptr, false);
+    // Count the full function type (return type + FunctionProtoType
+    // param_types) as well as each ParmVarDecl type explicitly, since
+    // synthesized FunctionDecls have null TypeSourceInfo and the default
+    // RecursiveASTVisitor traversal does not visit their parameters.
+    countType(D->getType(), RecordHostKind::Other, nullptr, false);
+    for (const ParmVarDecl *PV : D->parameters())
+      if (PV)
+        countType(PV->getType(), RecordHostKind::Other, nullptr, false);
     // Exception specifier types are also printed by VisitFunctionDecl.
     if (auto *FPT = dyn_cast<FunctionProtoType>(D->getType()))
       for (unsigned i = 0, e = FPT->getNumExceptions(); i < e; ++i)
@@ -327,6 +339,8 @@ public:
 
   bool VisitVAArgExpr(VAArgExpr *E) {
     countType(E->getType(), RecordHostKind::Other, nullptr, false);
+    if (auto *TSI = E->getWrittenTypeInfo())
+      countType(TSI->getType(), RecordHostKind::Other, nullptr, false);
     return true;
   }
 

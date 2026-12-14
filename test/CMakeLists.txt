@@ -61,6 +61,17 @@ add_test(NAME va_arg
   COMMAND va-arg-test
 )
 
+add_executable(anon-struct-param-ref-test
+  anon_struct_param_ref_test.cpp
+)
+target_link_libraries(anon-struct-param-ref-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME anon-struct-param-ref
+  COMMAND anon-struct-param-ref-test
+)
+
 add_executable(ptr-float-cast-test
   ptr_float_cast_test.cpp
 )
