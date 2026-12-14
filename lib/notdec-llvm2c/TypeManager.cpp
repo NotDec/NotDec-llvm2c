@@ -755,6 +755,10 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
       for (auto *Param : FT->getParamTypes()) {
         ParamTypes.push_back(convertType(Param));
       }
+      if (!RetTy.isNull() &&
+          (RetTy->isArrayType() || RetTy->isFunctionType())) {
+        RetTy = Ctx.getDecayedType(RetTy);
+      }
       return Ctx.getFunctionType(RetTy, ParamTypes,
                                  clang::FunctionProtoType::ExtProtoInfo());
     };

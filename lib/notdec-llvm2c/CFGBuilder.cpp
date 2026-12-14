@@ -517,6 +517,9 @@ void CFGBuilder::visitCallInst(llvm::CallInst &I) {
     for (auto Arg : Args) {
       ArgTypes.push_back(Arg != nullptr ? Arg->getType() : Ctx.IntTy);
     }
+    if (!RetTy.isNull() && (RetTy->isArrayType() || RetTy->isFunctionType())) {
+      RetTy = Ctx.getDecayedType(RetTy);
+    }
     FunctionType =
         Ctx.getFunctionType(RetTy, ArgTypes, FunctionProtoType::ExtProtoInfo());
 

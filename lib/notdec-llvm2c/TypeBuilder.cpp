@@ -102,6 +102,15 @@ clang::QualType TypeBuilder::visitFunctionType(
     // }
     RetTy = visitType(*Ty.getReturnType());
   }
+  if (!RetTy.isNull() && (RetTy->isArrayType() || RetTy->isFunctionType())) {
+    if (Diag != nullptr) {
+      Diag->warning(
+          ActualFunc != nullptr ? ActualFunc->getName() : "",
+          clangObjToString(RetTy),
+          "function return type cannot be expressed in C; decaying to pointer");
+    }
+    RetTy = Ctx.getDecayedType(RetTy);
+  }
   // NOTE: a variadic-with-no-fixed-parameters type (`declare i64
   // @__uflow(...)`) must stay a FunctionProtoType here -- CFGBuilder
   // cast<FunctionProtoType>s function types unconditionally. The

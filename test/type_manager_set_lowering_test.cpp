@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Type.h>
@@ -147,6 +148,16 @@ void expect(const char *What, bool Cond) {
   assert(Cond && What);
 }
 
+clang::QualType lowerFunctionReturn(Fixture &F, HType *FuncTy) {
+  clang::QualType FuncClangTy = F.lower(FuncTy);
+  auto *FPT = FuncClangTy->getAs<clang::FunctionProtoType>();
+  expect("function type lowered to FunctionProtoType", FPT != nullptr);
+  if (FPT == nullptr) {
+    return clang::QualType();
+  }
+  return FPT->getReturnType();
+}
+
 } // namespace
 
 int main() {
@@ -225,6 +236,25 @@ int main() {
   Check("IR fp128 -> Float128Ty/LongDoubleTy",
         F.TB->visitType(*llvm::Type::getFP128Ty(F.LLVMCtx)) ==
             F.expectedF128());
+
+  // 函数返回数组类型（包括 top:256 降级得到的 char[32]）必须在返回位置
+  // 衰变为 char*，否则 C 会报 function cannot return array type。
+  HType *Top256Ty = F.HTCtx->getTopType(false, 256);
+  HType *FnTop256Ty =
+      F.HTCtx->getFunctionType(false, std::vector<HType *>{Top256Ty}, {});
+  clang::QualType TopRet = lowerFunctionReturn(F, FnTop256Ty);
+  Check("function returning top:256 has decayed char* return type",
+        !TopRet.isNull() && !TopRet->isArrayType() && TopRet->isPointerType() &&
+            TopRet->getPointeeType() == F.clangCtx().CharTy);
+
+  HType *Array32Ty = F.HTCtx->getArrayType(false, F.HTCtx->getChar(), 32);
+  HType *FnArray32Ty =
+      F.HTCtx->getFunctionType(false, std::vector<HType *>{Array32Ty}, {});
+  clang::QualType ArrayRet = lowerFunctionReturn(F, FnArray32Ty);
+  Check("function returning ast::ArrayType has decayed char* return type",
+        !ArrayRet.isNull() && !ArrayRet->isArrayType() &&
+            ArrayRet->isPointerType() &&
+            ArrayRet->getPointeeType() == F.clangCtx().CharTy);
 
   llvm::errs() << "type-manager-set-lowering-test: " << Passed
                << " checks passed\n";

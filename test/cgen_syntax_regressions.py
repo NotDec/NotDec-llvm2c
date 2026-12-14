@@ -328,6 +328,54 @@ entry:
         expect(re.search(r"struct\s*\{", out) is None,
                "anon_inline_disabled", "no anonymous inline body when disabled", failures)
 
+    # --- Case 5a: functions returning array/vector decay to char * -----
+    out = run_and_check(exe, clang, work, "array_vec_return_decl", r"""
+declare [32 x i8] @ext_ret_array(i8 %x)
+declare <32 x i8> @ext_ret_vec(i8 %x)
+
+define i32 @main() {
+entry:
+  %a = call [32 x i8] @ext_ret_array(i8 1)
+  %v = call <32 x i8> @ext_ret_vec(i8 2)
+  ret i32 0
+}
+""", failures)
+    if out:
+        expect(re.search(r"\bchar\s*\*\s*ext_ret_array\s*\(", out) is not None,
+               "array_vec_return_decl", "`char *ext_ret_array(...)` declaration", failures)
+        expect(re.search(r"\bchar\s*\*\s*ext_ret_vec\s*\(", out) is not None,
+               "array_vec_return_decl", "`char *ext_ret_vec(...)` declaration", failures)
+        expect(re.search(r"\bext_ret_(?:array|vec)\b[^;]*\)\s*\[", out) is None,
+               "array_vec_return_decl", "no array-returning function declaration", failures)
+
+    # --- Case 5b: defined array-return function and indirect call ------
+    out = run_and_check(exe, clang, work, "array_return_def_indirect", r"""
+define [32 x i8] @ret_array_def(i8 %x) {
+entry:
+  %buf = alloca [32 x i8], align 1
+  %p = getelementptr inbounds [32 x i8], ptr %buf, i64 0, i64 0
+  store i8 %x, ptr %p
+  %r = load [32 x i8], ptr %buf
+  ret [32 x i8] %r
+}
+
+define i32 @call_indirect(ptr %fp) {
+entry:
+  %r = call [32 x i8] %fp()
+  ret i32 0
+}
+""", failures)
+    if out:
+        expect(re.search(r"\bchar\s*\*\s*ret_array_def\s*\(", out) is not None,
+               "array_return_def_indirect",
+               "`char *ret_array_def(...)` definition", failures)
+        expect(re.search(r"\bret_array_def\b[^;]*\)\s*\[", out) is None,
+               "array_return_def_indirect",
+               "no array-returning ret_array_def signature", failures)
+        expect(re.search(r"\bchar\s*\*\s*\(\s*\*\s*\)", out) is not None,
+               "array_return_def_indirect",
+               "indirect call cast returns decayed `char *`", failures)
+
     if cleanup:
         shutil.rmtree(work, ignore_errors=True)
     if failures:
