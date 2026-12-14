@@ -50,6 +50,17 @@ add_test(NAME va_arg
   COMMAND va-arg-test
 )
 
+add_executable(ptr-float-cast-test
+  ptr_float_cast_test.cpp
+)
+target_link_libraries(ptr-float-cast-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME ptr-float-cast
+  COMMAND ptr-float-cast-test
+)
+
 add_test(NAME cgen-syntax-regressions
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/cgen_syntax_regressions.py
           --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>

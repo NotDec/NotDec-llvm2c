@@ -1609,9 +1609,21 @@ void StmtPrinter::VisitCStyleCastExpr(CStyleCastExpr *Node) {
   OS << '(';
   Node->getTypeAsWritten().print(OS, Policy);
   OS << ')';
-  if (Node->getType()->isPointerType() && Node->getSubExpr()->getType()->isFloatingType()) {
+  const clang::Type *DstTy = Node->getType().getTypePtrOrNull();
+  const clang::Type *SrcTy =
+      Node->getSubExpr()->getType().getTypePtrOrNull();
+  const bool FloatToPtr = DstTy && DstTy->isPointerType() && SrcTy &&
+                          SrcTy->isFloatingType();
+  const bool PtrOrDecayToFloat =
+      DstTy && DstTy->isFloatingType() && SrcTy &&
+      (SrcTy->isPointerType() || SrcTy->canDecayToPointerType());
+  if (FloatToPtr || PtrOrDecayToFloat) {
     OS << '(';
-    Context->getIntPtrType().print(OS, Policy);
+    if (Context != nullptr) {
+      Context->getIntPtrType().print(OS, Policy);
+    } else {
+      OS << "long";
+    }
     OS << ')';
   }
   PrintExpr(Node->getSubExpr());
