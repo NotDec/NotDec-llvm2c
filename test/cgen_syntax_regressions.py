@@ -71,7 +71,8 @@ def check_labels_defined(output: str, case: str, failures: list[str]) -> None:
 
 def run_and_check(exe: Path, clang: Path | None, work: Path, name: str,
                   ir: str, failures: list[str],
-                  env_extra: dict | None = None) -> str:
+                  env_extra: dict | None = None,
+                  algo: str = "structured-phoenix") -> str:
     ll_path = work / f"{name}.ll"
     c_path = work / f"{name}.c"
     ll_path.write_text(ir.strip() + "\n")
@@ -81,7 +82,7 @@ def run_and_check(exe: Path, clang: Path | None, work: Path, name: str,
         env.update(env_extra)
     proc = subprocess.run(
         [str(exe), str(ll_path), "-o", str(c_path),
-         "--algo=structured-phoenix"],
+         f"--algo={algo}"],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         env=env)
     if proc.returncode != 0:
@@ -375,6 +376,105 @@ entry:
         expect(re.search(r"\bchar\s*\*\s*\(\s*\*\s*\)", out) is not None,
                "array_return_def_indirect",
                "indirect call cast returns decayed `char *`", failures)
+
+    # --- Case 6: nested loops + inner switch + multiple exits must not
+    # absorb an ExternalPlaceholder into the inner natural loop. ---------
+    # After one inner-loop exit edge is virtualized, the placeholder for the
+    # other exit has no active predecessors. If it is selected as the region
+    # entry/dominator, the inner loop absorbs it and the enclosing overlay
+    # renders the same block again (old SAILR/Phoenix shared reducer emitted
+    # `structured_block_7:` twice). SAILR uses the shared Phoenix reducers.
+    out = run_and_check(exe, clang, work, "nested_loop_switch_placeholder", r"""
+declare void @a()
+declare i32 @ext(i32)
+
+define i32 @nest_switch(i32 %x, i32 %n) {
+entry:
+  %i = alloca i32
+  %j = alloca i32
+  %k = alloca i32
+  store i32 0, ptr %i
+  br label %outer.hdr
+
+outer.hdr:
+  store i32 0, ptr %j
+  br label %mid.hdr
+
+mid.hdr:
+  store i32 0, ptr %k
+  br label %inner.hdr
+
+inner.hdr:
+  %k0 = load i32, ptr %k
+  %c1 = icmp eq i32 %k0, %x
+  br i1 %c1, label %sw, label %inner.latch
+
+inner.latch:
+  %k1 = load i32, ptr %k
+  %c2 = icmp eq i32 %k1, %n
+  br i1 %c2, label %inner.hdr, label %mid.exit
+
+sw:
+  switch i32 %x, label %mid.exit [
+    i32 44, label %sw.case
+    i32 0, label %sw.case
+  ]
+
+sw.case:
+  %u = call i32 @ext(i32 %x)
+  %c3 = icmp eq i32 %u, 0
+  br i1 %c3, label %mid.exit, label %outer.exit
+
+mid.exit:
+  %k2 = load i32, ptr %k
+  %c4 = icmp eq i32 %k2, 0
+  br i1 %c4, label %mid.return, label %mid.latch
+
+mid.latch:
+  %k3 = load i32, ptr %k
+  %k4 = add i32 %k3, 1
+  store i32 %k4, ptr %k
+  call void @a()
+  br label %mid.hdr
+
+outer.exit:
+  %j0 = load i32, ptr %j
+  %c5 = icmp eq i32 %j0, 0
+  br i1 %c5, label %done, label %outer.latch
+
+outer.latch:
+  %j1 = load i32, ptr %j
+  %j2 = add i32 %j1, 1
+  store i32 %j2, ptr %j
+  call void @a()
+  br label %outer.hdr
+
+done:
+  ret i32 1
+
+mid.return:
+  %i0 = load i32, ptr %i
+  %c6 = icmp eq i32 %i0, 0
+  br i1 %c6, label %tail.call, label %tail.a
+
+tail.a:
+  call void @a()
+  br label %tail.end
+
+tail.call:
+  %r = call i32 @ext(i32 %n)
+  br label %tail.end
+
+tail.end:
+  unreachable
+}
+""", failures, algo="structured-sailr")
+    if out:
+        expect("switch (x)" in out,
+               "nested_loop_switch_placeholder", "switch is rendered", failures)
+        expect("structured_block_" in out,
+               "nested_loop_switch_placeholder",
+               "structured labels are rendered", failures)
 
     if cleanup:
         shutil.rmtree(work, ignore_errors=True)

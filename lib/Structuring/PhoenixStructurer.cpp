@@ -691,7 +691,11 @@ bool reduceSwitchOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
           TargetTail != nullptr &&
           (TargetTail->Terminator == TerminatorKind::Return ||
            TargetTail->Terminator == TerminatorKind::Unreachable);
-      if (Target == nullptr || Target->Preds.size() != 1 ||
+      if (Target == nullptr || Target->ExternalPlaceholder) {
+        Valid = false;
+        break;
+      }
+      if (Target->Preds.size() != 1 ||
           Target->Preds[0] != HeaderId ||
           (HasTerminalCasesOnly
                ? !Target->Succs.empty()
@@ -824,7 +828,15 @@ bool isLoopBreakExit(const StructuredCFG &Cfg, const MutableRegionGraph &Graph,
       Candidate->Preds[0] != FromId) {
     return false;
   }
-  return isTerminalGraphNode(Cfg, Graph, CandidateId) &&
+  const bool CandidateIsTerminal =
+      isTerminalGraphNode(Cfg, Graph, CandidateId);
+  if (Candidate->ExternalPlaceholder && !CandidateIsTerminal) {
+    return false;
+  }
+  // Terminal placeholders still stand for real return exits (e.g. duplicated
+  // return blocks) and keep break rendering; non-terminal placeholders are
+  // model-only exit edges and are rejected above.
+  return CandidateIsTerminal &&
          isTerminalGraphNode(Cfg, Graph, FollowId);
 }
 
@@ -3225,7 +3237,8 @@ bool collectNaturalLoopMembers(const MutableRegionGraph &Graph,
     }
 
     const MutableRegionNode *Current = Graph.getNode(CurrentId);
-    if (Current == nullptr || !Analysis.dominates(HeadId, CurrentId)) {
+    if (Current == nullptr || Current->ExternalPlaceholder ||
+        !Analysis.dominates(HeadId, CurrentId)) {
       return false;
     }
     for (GraphNodeId PredId : Current->Preds) {
@@ -3981,7 +3994,7 @@ bool reduceGraphNaturalLoopOnce(const StructuredCFG &Cfg, const Region &R,
   bool HasSwitchTerminator = regionContainsSwitchTerminator(Cfg, R);
   for (GraphNodeId HeadId : Graph.activeNodes()) {
     const MutableRegionNode *Head = Graph.getNode(HeadId);
-    if (Head == nullptr || Head->Blocks.empty()) {
+    if (Head == nullptr || Head->ExternalPlaceholder || Head->Blocks.empty()) {
       continue;
     }
     if (R.Kind == RegionKind::NaturalLoop && Head->Blocks.front() != R.Head &&

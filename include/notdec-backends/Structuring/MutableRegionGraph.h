@@ -110,6 +110,12 @@ public:
   }
 
 private:
+  struct CheckpointState {
+    std::vector<MutableRegionNode> Nodes;
+    std::vector<VirtualEdge> VirtualizedEdges;
+    GraphNodeId EntryHint = InvalidGraphNodeId;
+  };
+
   GraphNodeId addNode(BlockId Block, NodeId StructuredRoot = InvalidNodeId,
                       bool ExternalPlaceholder = false);
   bool isActive(GraphNodeId Id) const;
@@ -117,9 +123,7 @@ private:
   GraphNodeId EntryHint = InvalidGraphNodeId;
   std::vector<MutableRegionNode> Nodes;
   std::vector<VirtualEdge> VirtualizedEdges;
-  std::vector<std::pair<std::vector<MutableRegionNode>,
-                        std::vector<VirtualEdge>>>
-      Checkpoints;
+  std::vector<CheckpointState> Checkpoints;
 };
 
 } // namespace notdec::backend::structuring

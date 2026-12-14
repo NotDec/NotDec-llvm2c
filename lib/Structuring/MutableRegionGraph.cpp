@@ -162,6 +162,9 @@ static GraphNodeId firstWithoutActivePred(const MutableRegionGraph &Graph,
                                           const std::vector<GraphNodeId> &Ids) {
   for (GraphNodeId Id : Ids) {
     const MutableRegionNode *Node = Graph.getNode(Id);
+    if (Node == nullptr || Node->ExternalPlaceholder) {
+      continue;
+    }
     bool HasActivePred = false;
     for (GraphNodeId Pred : Node->Preds) {
       if (contains(Ids, Pred)) {
@@ -272,18 +275,27 @@ buildDomOverlay(const MutableRegionGraph &Graph,
     }
   }
 
-  bool HasRoot = false;
   for (GraphNodeId Id : Ids) {
     detail::DomOverlayNode *Node = Overlay.ById[Id];
-    if (Node != nullptr && Node->Preds.empty()) {
+    const MutableRegionNode *GraphNode = Graph.getNode(Id);
+    if (Node != nullptr && GraphNode != nullptr &&
+        !GraphNode->ExternalPlaceholder && Node->Preds.empty()) {
       appendUniqueNode(Overlay.SyntheticRoot->Succs, Node);
       appendUniqueNode(Node->Preds, Overlay.SyntheticRoot);
-      HasRoot = true;
     }
   }
-  if (!HasRoot && Overlay.Entry != Overlay.SyntheticRoot) {
-    appendUniqueNode(Overlay.SyntheticRoot->Succs, Overlay.Entry);
-    appendUniqueNode(Overlay.Entry->Preds, Overlay.SyntheticRoot);
+  if (Overlay.Entry != nullptr && Overlay.Entry != Overlay.SyntheticRoot) {
+    bool EntryLinkedToRoot = false;
+    for (detail::DomOverlayNode *Pred : Overlay.Entry->Preds) {
+      if (Pred == Overlay.SyntheticRoot) {
+        EntryLinkedToRoot = true;
+        break;
+      }
+    }
+    if (!EntryLinkedToRoot) {
+      appendUniqueNode(Overlay.SyntheticRoot->Succs, Overlay.Entry);
+      appendUniqueNode(Overlay.Entry->Preds, Overlay.SyntheticRoot);
+    }
   }
   Overlay.Entry = Overlay.SyntheticRoot;
   return Overlay;
@@ -332,15 +344,24 @@ static void fillDomAnalysis(MutableRegionGraphAnalysis &Result,
     if (Node->isSyntheticRoot()) {
       continue;
     }
-    for (detail::DomOverlayNode *Candidate : Overlay.NodePtrs) {
-      if (Candidate->isSyntheticRoot()) {
-        continue;
+    if (DomTree.isReachableFromEntry(Node)) {
+      for (detail::DomOverlayNode *Candidate : Overlay.NodePtrs) {
+        if (Candidate->isSyntheticRoot()) {
+          continue;
+        }
+        if (DomTree.dominates(Candidate, Node)) {
+          Result.Dominators[Node->Id].insert(Candidate->Id);
+        }
       }
-      if (DomTree.dominates(Candidate, Node)) {
-        Result.Dominators[Node->Id].insert(Candidate->Id);
-      }
-      if (PostDomTree.dominates(Candidate, Node)) {
-        Result.PostDominators[Node->Id].insert(Candidate->Id);
+    }
+    if (PostDomTree.isReachableFromEntry(PostDomTree.getNode(Node))) {
+      for (detail::DomOverlayNode *Candidate : Overlay.NodePtrs) {
+        if (Candidate->isSyntheticRoot()) {
+          continue;
+        }
+        if (PostDomTree.dominates(Candidate, Node)) {
+          Result.PostDominators[Node->Id].insert(Candidate->Id);
+        }
       }
     }
   }
@@ -658,7 +679,7 @@ bool MutableRegionGraph::hasEdge(GraphNodeId From, GraphNodeId To) const {
 }
 
 std::size_t MutableRegionGraph::checkpoint() {
-  Checkpoints.push_back({Nodes, VirtualizedEdges});
+  Checkpoints.push_back({Nodes, VirtualizedEdges, EntryHint});
   return Checkpoints.size() - 1;
 }
 
@@ -666,8 +687,10 @@ void MutableRegionGraph::rollback(std::size_t Checkpoint) {
   if (Checkpoint >= Checkpoints.size()) {
     return;
   }
-  Nodes = Checkpoints[Checkpoint].first;
-  VirtualizedEdges = Checkpoints[Checkpoint].second;
+  const CheckpointState &State = Checkpoints[Checkpoint];
+  Nodes = State.Nodes;
+  VirtualizedEdges = State.VirtualizedEdges;
+  EntryHint = State.EntryHint;
 }
 
 void MutableRegionGraph::commit(std::size_t Checkpoint) {
@@ -850,6 +873,9 @@ MutableRegionGraph::collapseNodes(const std::vector<GraphNodeId> &Members,
   }
 
   GraphNodeId Collapsed = addNode(RepresentativeBlock, StructuredRoot);
+  if (MemberSet.count(EntryHint) != 0) {
+    EntryHint = Collapsed;
+  }
   MutableRegionNode *CollapsedNode = getNode(Collapsed);
   CollapsedNode->Blocks = std::move(Blocks);
   CollapsedNode->SourceNodes = std::move(SourceNodes);
@@ -897,7 +923,18 @@ MutableRegionGraphAnalysis MutableRegionGraph::analyze() const {
     // A natural loop has no node free of predecessors (the latch enters the
     // head), so the id-order fallback is arbitrary; use the region entry the
     // graph was built with.
-    Result.Entry = isActive(EntryHint) ? EntryHint : Ids.front();
+    GraphNodeId FirstNonPlaceholder = InvalidGraphNodeId;
+    for (GraphNodeId Id : Ids) {
+      const MutableRegionNode *Node = getNode(Id);
+      if (Node != nullptr && !Node->ExternalPlaceholder) {
+        FirstNonPlaceholder = Id;
+        break;
+      }
+    }
+    if (FirstNonPlaceholder == InvalidGraphNodeId) {
+      FirstNonPlaceholder = Ids.front();
+    }
+    Result.Entry = isActive(EntryHint) ? EntryHint : FirstNonPlaceholder;
   }
   Result.Exit = firstWithoutActiveSucc(*this, Ids);
   detail::DomOverlayGraph DomOverlay =
