@@ -6,12 +6,131 @@
 
 #include <clang/AST/Attr.h>
 #include <clang/AST/PrettyPrinter.h>
+#include <clang/AST/RecursiveASTVisitor.h>
+#include <clang/AST/Stmt.h>
 #include <clang/AST/Type.h>
 #include <llvm/Support/Casting.h>
 
 namespace notdec::llvm2c {
 
 using namespace clang;
+
+namespace {
+
+// Print cv-qualifiers of a (direct-record) type before an inline anonymous
+// struct/union specifier: `const struct { ... } x;` is valid C11.
+void printInlineTypeQualifiers(QualType T, raw_ostream &Out) {
+  Qualifiers Q = T.getQualifiers();
+  if (Q.hasConst())
+    Out << "const ";
+  if (Q.hasVolatile())
+    Out << "volatile ";
+  if (Q.hasRestrict())
+    Out << "restrict ";
+}
+
+// B3b: local VarDecls inside function bodies are normally printed by
+// StmtPrinter through clang's Decl::printGroup, which knows nothing about
+// inline-anon records. This PrinterHelper intercepts DeclStmts that
+// contain an inline-anon VarDecl and prints them through DeclPrinter
+// instead. IndentMap records the StmtPrinter indent level (in 2-space
+// units) of each DeclStmt, computed from compound nesting, so the
+// closing brace of an inlined struct aligns with the variable.
+class InlineDeclStmtHelper : public PrinterHelper {
+  DeclPrinter *DP;
+  std::map<const DeclStmt *, unsigned> IndentMap;
+  unsigned FallbackIndent;
+
+public:
+  InlineDeclStmtHelper(DeclPrinter *DP_, unsigned Fallback)
+      : DP(DP_), FallbackIndent(Fallback) {}
+  void setIndentMap(const std::map<const DeclStmt *, unsigned> &Map) {
+    IndentMap = Map;
+  }
+  bool handledStmt(Stmt *S, raw_ostream &OS) override {
+    auto *DS = dyn_cast<DeclStmt>(S);
+    if (DS == nullptr || DP == nullptr ||
+        DP->getInlineAnonRecords().empty())
+      return false;
+    bool AnyInline = false;
+    for (Decl *D : DS->decls())
+      if (auto *VD = dyn_cast<VarDecl>(D))
+        if (DP->isInlineAnonVarDecl(VD)) {
+          AnyInline = true;
+          break;
+        }
+    if (!AnyInline)
+      return false;
+    unsigned Ind = FallbackIndent;
+    auto It = IndentMap.find(DS);
+    if (It != IndentMap.end())
+      Ind = It->second;
+    // Print each declarator as its own declaration statement. This keeps
+    // grouped DeclStmts valid even when only some declarators inline.
+    for (Decl *D : DS->decls()) {
+      for (unsigned i = 0; i < Ind; ++i)
+        OS << "  ";
+      DeclPrinter Sub(OS, DP->getPrintingPolicy(), DP->getASTContextRef(),
+                      Ind, DP->getMyPrintingPolicy(),
+                      DP->getClangTypeResult());
+      Sub.setInlineAnonRecords(DP->getInlineAnonRecords());
+      Sub.Visit(D);
+      OS << ";\n";
+    }
+    return true;
+  }
+};
+
+class DeclStmtIndentCollector
+    : public RecursiveASTVisitor<DeclStmtIndentCollector> {
+  unsigned Depth = 0;
+  unsigned Base;
+  unsigned Step;
+
+public:
+  std::map<const DeclStmt *, unsigned> Map;
+  DeclStmtIndentCollector(unsigned Base_, unsigned Step_)
+      : Base(Base_), Step(Step_) {}
+  bool TraverseCompoundStmt(CompoundStmt *S) {
+    ++Depth;
+    bool R = RecursiveASTVisitor::TraverseCompoundStmt(S);
+    --Depth;
+    return R;
+  }
+  bool VisitDeclStmt(DeclStmt *S) {
+    Map[S] = Base + Step * (Depth != 0 ? Depth : 1);
+    return true;
+  }
+  void collect(Stmt *S) { TraverseStmt(S); }
+};
+
+} // namespace
+
+std::optional<std::string>
+DeclPrinter::getForcedFieldTypeString(FieldDecl *D) const {
+  if (!CT)
+    return std::nullopt;
+  return CT->getForcedFieldTypeString(D);
+}
+
+void DeclPrinter::printAnonymousRecordDecl(RecordDecl *Def) {
+  std::string Name = Def->getNameAsString();
+  if (InlineAnonInProgress.count(Name) != 0) {
+    // Defensive only: eligibility analysis rejects cyclic records, so an
+    // in-progress revisit would be a bug. Fall back to the named tag
+    // rather than recursing forever.
+    Out << Def->getKindName() << ' ' << Name;
+    return;
+  }
+  InlineAnonInProgress.insert(Name);
+  Out << Def->getKindName();
+  prettyPrintAttributes(Def);
+  printDeclComments(Def);
+  Out << " {\n";
+  VisitDeclContext(Def);
+  Indent() << "}";
+  InlineAnonInProgress.erase(Name);
+}
 
 static QualType GetBaseType(QualType T) {
   // FIXME: This should be on the Type class!
@@ -130,6 +249,14 @@ void DeclPrinter::VisitDeclContext(DeclContext *DC, bool Indent, std::function<b
   for (DeclContext::decl_iterator D = DC->decls_begin(), DEnd = DC->decls_end();
        D != DEnd; ++D) {
 
+    // B3b: records selected for anonymous inlining are printed at their
+    // sole host (var/field) instead of as top-level declarations. Skip
+    // them here -- before the grouping logic below -- in every context.
+    if (auto *RD = dyn_cast<RecordDecl>(*D)) {
+      if (hasInlineAnonRecord(RD->getNameAsString()))
+        continue;
+    }
+
     // Skip over implicit declarations in pretty-printing mode.
     if (D->isImplicit())
       continue;
@@ -241,6 +368,7 @@ void DeclPrinter::ProcessDeclGroup(SmallVectorImpl<Decl *> &Decls) {
     }
 
     DeclPrinter SubPrinter(Out, SubPolicy, Context, Indentation, MyPolicy, CT);
+    SubPrinter.setInlineAnonRecords(InlineAnonRecords);
     SubPrinter.Visit(const_cast<Decl *>(*Begin));
   }
   Out << ";\n";
@@ -319,6 +447,13 @@ void DeclPrinter::VisitEnumDecl(EnumDecl *D) {
 }
 
 void DeclPrinter::VisitRecordDecl(RecordDecl *D) {
+  // Defensive: top-level visits of inline-anon records are skipped in
+  // VisitDeclContext, but if one reaches here (e.g. via a group), print
+  // the anonymous body rather than the named tag.
+  if (RecordDecl *Def = getInlineAnonRecordDef(D->getNameAsString())) {
+    printAnonymousRecordDecl(Def);
+    return;
+  }
   Out << D->getKindName();
 
   prettyPrintAttributes(D);
@@ -413,6 +548,7 @@ void DeclPrinter::VisitFunctionDecl(FunctionDecl *D) {
       llvm::raw_string_ostream POut(Proto);
       DeclPrinter ParamPrinter(POut, SubPolicy, Context, Indentation, MyPolicy,
                                CT);
+      ParamPrinter.setInlineAnonRecords(InlineAnonRecords);
       for (unsigned i = 0, e = D->getNumParams(); i != e; ++i) {
         if (i)
           POut << ", ";
@@ -510,6 +646,7 @@ void DeclPrinter::VisitFunctionDecl(FunctionDecl *D) {
         // parameters.
         Out << '\n';
         DeclPrinter ParamPrinter(Out, SubPolicy, Context, Indentation);
+        ParamPrinter.setInlineAnonRecords(InlineAnonRecords);
         Indentation += Policy.Indentation;
         for (unsigned i = 0, e = D->getNumParams(); i != e; ++i) {
           Indent();
@@ -520,7 +657,13 @@ void DeclPrinter::VisitFunctionDecl(FunctionDecl *D) {
       }
 
       if (D->getBody()) {
-        StmtPrinter P(Out, nullptr, Policy, Indentation, "\n", &Context,
+        InlineDeclStmtHelper Helper(this, Indentation + Policy.Indentation);
+        {
+          DeclStmtIndentCollector Collector(Indentation, Policy.Indentation);
+          Collector.collect(const_cast<Stmt *>(D->getBody()));
+          Helper.setIndentMap(Collector.Map);
+        }
+        StmtPrinter P(Out, &Helper, Policy, Indentation, "\n", &Context,
                       MyPolicy);
         P.PrintControlledStmt(const_cast<Stmt *>(D->getBody()));
       }
@@ -547,9 +690,18 @@ void DeclPrinter::VisitFieldDecl(FieldDecl *D) {
     }
   }
 
-  Out << D->getASTContext()
-             .getUnqualifiedObjCPointerType(D->getType())
-             .stream(Policy, D->getName(), Indentation);
+  // B3b: a field whose direct type is an inline-anon record prints the
+  // nested anonymous definition, e.g. `union { ... } field_k;`.
+  if (RecordDecl *Def =
+          getInlineAnonRecordDefForType(D->getType())) {
+    printInlineTypeQualifiers(D->getType(), Out);
+    printAnonymousRecordDecl(Def);
+    Out << " " << D->getName();
+  } else {
+    Out << D->getASTContext()
+               .getUnqualifiedObjCPointerType(D->getType())
+               .stream(Policy, D->getName(), Indentation);
+  }
 
   if (D->isBitField()) {
     Out << " : ";
@@ -607,10 +759,24 @@ void DeclPrinter::VisitVarDecl(VarDecl *D) {
     }
   }
 
-  printDeclType(T, (isa<ParmVarDecl>(D) && Policy.CleanUglifiedParameters &&
-                    D->getIdentifier())
-                       ? D->getIdentifier()->deuglifiedName()
-                       : D->getName());
+  // B3b: a non-parameter var whose direct type is an inline-anon record
+  // prints the anonymous definition at the declaration, e.g.
+  // `struct { ... } notdec_stack_native;` (storage class above is kept).
+  bool PrintedInlineAnon = false;
+  if (!isa<ParmVarDecl>(D)) {
+    if (RecordDecl *Def = getInlineAnonRecordDefForType(T)) {
+      printInlineTypeQualifiers(T, Out);
+      printAnonymousRecordDecl(Def);
+      Out << " " << D->getName();
+      PrintedInlineAnon = true;
+    }
+  }
+  if (!PrintedInlineAnon) {
+    printDeclType(T, (isa<ParmVarDecl>(D) && Policy.CleanUglifiedParameters &&
+                      D->getIdentifier())
+                         ? D->getIdentifier()->deuglifiedName()
+                         : D->getName());
+  }
   Expr *Init = D->getInit();
   if (!Policy.SuppressInitializers && Init) {
     bool ImplicitInit = false;
@@ -624,7 +790,8 @@ void DeclPrinter::VisitVarDecl(VarDecl *D) {
       SubPolicy.SuppressSpecifiers = false;
       SubPolicy.IncludeTagDefinition = false;
       // Init->printPretty(Out, nullptr, SubPolicy, Indentation, "\n", &Context);
-      StmtPrinter P(Out, nullptr, SubPolicy, Indentation, "\n", &Context);
+      InlineDeclStmtHelper Helper(this, Indentation + Policy.Indentation);
+      StmtPrinter P(Out, &Helper, SubPolicy, Indentation, "\n", &Context);
       P.Visit(Init);
       if ((D->getInitStyle() == VarDecl::CallInit) && !isa<ParenListExpr>(Init))
         Out << ")";

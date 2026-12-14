@@ -2,8 +2,14 @@
 #include "ASTPrinter/DeclPrinter.h"
 #include <clang/AST/Expr.h>
 #include "clang/AST/RecursiveASTVisitor.h"
+#include <clang/AST/Stmt.h>
 #include <llvm/Support/Casting.h>
+#include <algorithm>
+#include <cstdlib>
+#include <map>
+#include <set>
 #include <string>
+#include <vector>
 
 namespace notdec::llvm2c {
 
@@ -204,6 +210,392 @@ private:
   }
 };
 
+// B3b strict single-use analysis for anonymous-record inlining.
+//
+// Counts every *printed* occurrence of a RecordType in the whole TU:
+// VarDecl/ParmVarDecl/FieldDecl types, FunctionDecl return types (params
+// are counted via their ParmVarDecls), TypedefDecl underlying types, and
+// the written/result types of casts and other exprs whose type is actually
+// printed (explicit casts, compound literals, sizeof/alignof with a type
+// argument, va_arg, offsetof, _Generic associations). ImplicitCastExpr
+// types are not printed (StmtPrinter forwards to the subexpression), and
+// subexpression result types (DeclRefExpr, `&x`, member accesses) are not
+// printed either, so they are deliberately not counted: e.g. the many
+// `(char *)&notdec_stack_native` occurrences do not mention the tag.
+// Any record occurring inside a counted type (pointee, array element,
+// function arg, ...) increments its count. A record is eligible only
+// when its total count is exactly 1 and that occurrence is the direct
+// value type of a non-parameter VarDecl (or, recursively, of a FieldDecl
+// in an already-inlined parent), it has a complete definition, no
+// TypedefDecl points at it, its auto-generated name matches
+// struct_<n>/union_<n>/Us_<n>, and its field-type graph cannot reach
+// itself. Anything unhandled disables inlining entirely (soundness).
+enum class RecordHostKind { Other, Var, Field };
+
+struct RecordUseInfo {
+  unsigned Count = 0;
+  RecordHostKind Host = RecordHostKind::Other;
+  std::string ParentRecordName;
+};
+
+class RecordUseCounter : public RecursiveASTVisitor<RecordUseCounter> {
+public:
+  std::map<std::string, RecordUseInfo> Uses;
+  std::set<std::string> TypedefTargets;
+  bool UnhandledType = false;
+
+  void collect(TranslationUnitDecl *TU) { TraverseDecl(TU); }
+
+  // -- stmt stack, to classify local VarDecl hosts --
+  struct StmtGuard {
+    RecordUseCounter &Self;
+    StmtGuard(RecordUseCounter &S, const Stmt *St) : Self(S) {
+      Self.StmtStack.push_back(St);
+    }
+    ~StmtGuard() { Self.StmtStack.pop_back(); }
+  };
+#define B3B_TRAVERSE_STMT(Name, Type)                                          \
+  bool Traverse##Name(Type *S) {                                               \
+    StmtGuard Guard(*this, S);                                                 \
+    return RecursiveASTVisitor::Traverse##Name(S);                             \
+  }
+  B3B_TRAVERSE_STMT(CompoundStmt, CompoundStmt)
+  B3B_TRAVERSE_STMT(DeclStmt, DeclStmt)
+  B3B_TRAVERSE_STMT(IfStmt, IfStmt)
+  B3B_TRAVERSE_STMT(ForStmt, ForStmt)
+  B3B_TRAVERSE_STMT(WhileStmt, WhileStmt)
+  B3B_TRAVERSE_STMT(DoStmt, DoStmt)
+  B3B_TRAVERSE_STMT(SwitchStmt, SwitchStmt)
+  B3B_TRAVERSE_STMT(CaseStmt, CaseStmt)
+  B3B_TRAVERSE_STMT(DefaultStmt, DefaultStmt)
+  B3B_TRAVERSE_STMT(LabelStmt, LabelStmt)
+  B3B_TRAVERSE_STMT(CXXForRangeStmt, CXXForRangeStmt)
+  B3B_TRAVERSE_STMT(CXXCatchStmt, CXXCatchStmt)
+  B3B_TRAVERSE_STMT(StmtExpr, StmtExpr)
+#undef B3B_TRAVERSE_STMT
+
+  // -- counted (printed) type positions --
+  bool VisitValueDecl(ValueDecl *VD) {
+    if (isa<FunctionDecl>(VD))
+      return true; // handled by VisitFunctionDecl (return type only)
+    if (auto *PV = dyn_cast<ParmVarDecl>(VD)) {
+      countType(PV->getType(), RecordHostKind::Other, nullptr, false);
+    } else if (auto *FD = dyn_cast<FieldDecl>(VD)) {
+      countType(FD->getType(), RecordHostKind::Field, FD, true);
+    } else if (auto *V = dyn_cast<VarDecl>(VD)) {
+      RecordHostKind HK = isVarHostEligible(V) ? RecordHostKind::Var
+                                               : RecordHostKind::Other;
+      countType(V->getType(), HK, V, HK == RecordHostKind::Var);
+    } else {
+      countType(VD->getType(), RecordHostKind::Other, nullptr, false);
+    }
+    return true;
+  }
+
+  bool VisitFunctionDecl(FunctionDecl *D) {
+    countType(D->getReturnType(), RecordHostKind::Other, nullptr, false);
+    // Exception specifier types are also printed by VisitFunctionDecl.
+    if (auto *FPT = dyn_cast<FunctionProtoType>(D->getType()))
+      for (unsigned i = 0, e = FPT->getNumExceptions(); i < e; ++i)
+        countType(FPT->getExceptionType(i), RecordHostKind::Other, nullptr,
+                  false);
+    return true;
+  }
+
+  bool VisitTypedefNameDecl(TypedefNameDecl *TD) {
+    countType(TD->getUnderlyingType(), RecordHostKind::Other, nullptr,
+              false);
+    collectRecordNames(TD->getUnderlyingType(), TypedefTargets);
+    return true;
+  }
+
+  bool VisitExplicitCastExpr(ExplicitCastExpr *E) {
+    countType(E->getTypeAsWritten(), RecordHostKind::Other, nullptr, false);
+    return true;
+  }
+
+  bool VisitCompoundLiteralExpr(CompoundLiteralExpr *E) {
+    countType(E->getType(), RecordHostKind::Other, nullptr, false);
+    return true;
+  }
+
+  bool VisitUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr *E) {
+    if (E->isArgumentType())
+      countType(E->getArgumentType(), RecordHostKind::Other, nullptr, false);
+    return true;
+  }
+
+  bool VisitVAArgExpr(VAArgExpr *E) {
+    countType(E->getType(), RecordHostKind::Other, nullptr, false);
+    return true;
+  }
+
+  bool VisitOffsetOfExpr(OffsetOfExpr *E) {
+    if (auto *TSI = E->getTypeSourceInfo())
+      countType(TSI->getType(), RecordHostKind::Other, nullptr, false);
+    return true;
+  }
+
+  bool VisitGenericSelectionExpr(GenericSelectionExpr *E) {
+    for (const auto &Assoc : E->associations())
+      if (!Assoc.getType().isNull())
+        countType(Assoc.getType(), RecordHostKind::Other, nullptr, false);
+    return true;
+  }
+
+  bool VisitCXXTemporaryObjectExpr(CXXTemporaryObjectExpr *E) {
+    countType(E->getType(), RecordHostKind::Other, nullptr, false);
+    return true;
+  }
+
+  bool VisitCXXScalarValueInitExpr(CXXScalarValueInitExpr *E) {
+    if (auto *TSI = E->getTypeSourceInfo())
+      countType(TSI->getType(), RecordHostKind::Other, nullptr, false);
+    else
+      countType(E->getType(), RecordHostKind::Other, nullptr, false);
+    return true;
+  }
+
+  // -- type decomposition helpers (counting + name collection share the
+  //    same branch structure as TypeRefCollector::processType) --
+  void collectRecordNames(QualType QT, std::set<std::string> &Out,
+                          unsigned Depth = 0) {
+    if (QT.isNull())
+      return;
+    if (Depth > 128) {
+      UnhandledType = true;
+      return;
+    }
+    const Type *T = QT.getTypePtr();
+    auto Rec = [&](QualType Inner) {
+      collectRecordNames(Inner, Out, Depth + 1);
+    };
+    if (auto *RT = dyn_cast<RecordType>(T)) {
+      std::string Name = RT->getDecl()->getNameAsString();
+      if (!Name.empty())
+        Out.insert(Name);
+    } else if (auto *TT = dyn_cast<TypedefType>(T)) {
+      Rec(TT->getDecl()->getUnderlyingType());
+    } else if (auto *TST = dyn_cast<TemplateSpecializationType>(T)) {
+      for (const auto &Arg : TST->template_arguments())
+        if (Arg.getKind() == TemplateArgument::Type)
+          Rec(Arg.getAsType());
+    } else if (auto *FT = dyn_cast<FunctionType>(T)) {
+      Rec(FT->getReturnType());
+      if (auto *FPT = dyn_cast<FunctionProtoType>(T))
+        for (auto ParamTy : FPT->param_types())
+          Rec(ParamTy);
+    } else if (auto *PT = dyn_cast<PointerType>(T)) {
+      Rec(PT->getPointeeType());
+    } else if (auto *RT2 = dyn_cast<ReferenceType>(T)) {
+      Rec(RT2->getPointeeType());
+    } else if (auto *AT = dyn_cast<ArrayType>(T)) {
+      Rec(AT->getElementType());
+    } else if (auto *VT = dyn_cast<VectorType>(T)) {
+      Rec(VT->getElementType());
+    } else if (auto *CT = dyn_cast<ComplexType>(T)) {
+      Rec(CT->getElementType());
+    } else if (auto *AtT = dyn_cast<AtomicType>(T)) {
+      Rec(AtT->getValueType());
+    } else if (auto *MPT = dyn_cast<MemberPointerType>(T)) {
+      Rec(MPT->getPointeeType());
+    } else if (auto *BPT = dyn_cast<BlockPointerType>(T)) {
+      Rec(BPT->getPointeeType());
+    } else if (auto *MT = dyn_cast<MatrixType>(T)) {
+      Rec(MT->getElementType());
+    } else if (auto *PiT = dyn_cast<PipeType>(T)) {
+      Rec(PiT->getElementType());
+    } else if (auto *DVT = dyn_cast<DependentVectorType>(T)) {
+      Rec(DVT->getElementType());
+    } else if (auto *DSVT = dyn_cast<DependentSizedExtVectorType>(T)) {
+      Rec(DSVT->getElementType());
+    } else if (auto *PaT = dyn_cast<ParenType>(T)) {
+      Rec(PaT->getInnerType());
+    } else if (auto *AdT = dyn_cast<AdjustedType>(T)) {
+      Rec(AdT->getAdjustedType());
+      if (AdT->getOriginalType() != AdT->getAdjustedType())
+        Rec(AdT->getOriginalType());
+    } else if (auto *At2 = dyn_cast<AttributedType>(T)) {
+      Rec(At2->getModifiedType());
+      if (At2->getEquivalentType() != At2->getModifiedType())
+        Rec(At2->getEquivalentType());
+    } else if (auto *BoT = dyn_cast<BoundsAttributedType>(T)) {
+      Rec(BoT->desugar());
+    } else if (auto *BTFT = dyn_cast<BTFTagAttributedType>(T)) {
+      Rec(BTFT->getWrappedType());
+    } else if (auto *MQT = dyn_cast<MacroQualifiedType>(T)) {
+      Rec(MQT->getUnderlyingType());
+    } else if (auto *UsT = dyn_cast<UsingType>(T)) {
+      Rec(UsT->desugar());
+    } else if (QT->isBuiltinType() || QT->isVoidType() ||
+               dyn_cast<EnumType>(T) || dyn_cast<BitIntType>(T) ||
+               dyn_cast<DependentBitIntType>(T)) {
+      return;
+    } else {
+      QualType Canon = QT.getCanonicalType();
+      if (Canon != QT)
+        Rec(Canon);
+      else
+        UnhandledType = true;
+    }
+  }
+
+private:
+  SmallVector<const Stmt *, 16> StmtStack;
+
+  // A local VarDecl is an eligible inline host only when its DeclStmt is
+  // printed through StmtPrinter::VisitDeclStmt (which DeclPrinter can
+  // intercept): a plain DeclStmt child (compound/then/case/label/...),
+  // never a for/if/while/switch init or condition DeclStmt (those bypass
+  // VisitDeclStmt). TU-level vars are printed by DeclPrinter directly.
+  bool isVarHostEligible(VarDecl *VD) {
+    if (isa<ParmVarDecl>(VD))
+      return false;
+    DeclContext *DC = VD->getDeclContext();
+    if (DC != nullptr && isa<TranslationUnitDecl>(DC))
+      return true;
+    int Idx = -1;
+    for (int i = static_cast<int>(StmtStack.size()) - 1; i >= 0; --i)
+      if (isa<DeclStmt>(StmtStack[i])) {
+        Idx = i;
+        break;
+      }
+    if (Idx <= 0)
+      return false;
+    const Stmt *DS = StmtStack[Idx];
+    const Stmt *Parent = StmtStack[Idx - 1];
+    if (isa<CompoundStmt>(Parent))
+      return true;
+    if (auto *If = dyn_cast<IfStmt>(Parent))
+      return If->getInit() != DS && If->getConditionVariableDeclStmt() != DS;
+    if (auto *For = dyn_cast<ForStmt>(Parent))
+      return For->getInit() != DS;
+    if (auto *While = dyn_cast<WhileStmt>(Parent))
+      return While->getConditionVariableDeclStmt() != DS;
+    if (auto *Sw = dyn_cast<SwitchStmt>(Parent))
+      return Sw->getInit() != DS && Sw->getConditionVariableDeclStmt() != DS;
+    if (isa<CXXForRangeStmt>(Parent) || isa<CXXCatchStmt>(Parent))
+      return false;
+    return true;
+  }
+
+  void recordUse(RecordDecl *RD, RecordHostKind Host, const Decl *HostDecl,
+                 bool DirectHope) {
+    std::string Name = RD->getNameAsString();
+    if (Name.empty())
+      return;
+    RecordUseInfo &Info = Uses[Name];
+    bool First = Info.Count == 0;
+    ++Info.Count;
+    if (First && DirectHope && Host != RecordHostKind::Other) {
+      Info.Host = Host;
+      if (Host == RecordHostKind::Field) {
+        if (auto *FD = dyn_cast<FieldDecl>(HostDecl))
+          if (auto *Parent = dyn_cast<RecordDecl>(FD->getDeclContext()))
+            Info.ParentRecordName = Parent->getNameAsString();
+      }
+    }
+  }
+
+  void countType(QualType QT, RecordHostKind Host, const Decl *HostDecl,
+                 bool DirectHope, unsigned Depth = 0) {
+    if (QT.isNull())
+      return;
+    if (Depth > 128) {
+      UnhandledType = true;
+      return;
+    }
+    const Type *T = QT.getTypePtr();
+    auto RecOther = [&](QualType Inner) {
+      countType(Inner, RecordHostKind::Other, nullptr, false, Depth + 1);
+    };
+    auto RecKeep = [&](QualType Inner) {
+      countType(Inner, Host, HostDecl, DirectHope, Depth + 1);
+    };
+    if (auto *RT = dyn_cast<RecordType>(T)) {
+      recordUse(RT->getDecl(), Host, HostDecl, DirectHope);
+    } else if (auto *TT = dyn_cast<TypedefType>(T)) {
+      RecOther(TT->getDecl()->getUnderlyingType());
+    } else if (auto *TST = dyn_cast<TemplateSpecializationType>(T)) {
+      for (const auto &Arg : TST->template_arguments())
+        if (Arg.getKind() == TemplateArgument::Type)
+          RecOther(Arg.getAsType());
+    } else if (auto *FT = dyn_cast<FunctionType>(T)) {
+      RecOther(FT->getReturnType());
+      if (auto *FPT = dyn_cast<FunctionProtoType>(T))
+        for (auto ParamTy : FPT->param_types())
+          RecOther(ParamTy);
+    } else if (auto *PT = dyn_cast<PointerType>(T)) {
+      RecOther(PT->getPointeeType());
+    } else if (auto *RT2 = dyn_cast<ReferenceType>(T)) {
+      RecOther(RT2->getPointeeType());
+    } else if (auto *AT = dyn_cast<ArrayType>(T)) {
+      RecOther(AT->getElementType());
+    } else if (auto *VT = dyn_cast<VectorType>(T)) {
+      RecOther(VT->getElementType());
+    } else if (auto *CT = dyn_cast<ComplexType>(T)) {
+      RecOther(CT->getElementType());
+    } else if (auto *AtT = dyn_cast<AtomicType>(T)) {
+      RecOther(AtT->getValueType());
+    } else if (auto *MPT = dyn_cast<MemberPointerType>(T)) {
+      RecOther(MPT->getPointeeType());
+    } else if (auto *BPT = dyn_cast<BlockPointerType>(T)) {
+      RecOther(BPT->getPointeeType());
+    } else if (auto *MT = dyn_cast<MatrixType>(T)) {
+      RecOther(MT->getElementType());
+    } else if (auto *PiT = dyn_cast<PipeType>(T)) {
+      RecOther(PiT->getElementType());
+    } else if (auto *DVT = dyn_cast<DependentVectorType>(T)) {
+      RecOther(DVT->getElementType());
+    } else if (auto *DSVT = dyn_cast<DependentSizedExtVectorType>(T)) {
+      RecOther(DSVT->getElementType());
+    } else if (auto *PaT = dyn_cast<ParenType>(T)) {
+      RecKeep(PaT->getInnerType());
+    } else if (auto *AdT = dyn_cast<AdjustedType>(T)) {
+      RecKeep(AdT->getAdjustedType());
+      if (AdT->getOriginalType() != AdT->getAdjustedType())
+        RecOther(AdT->getOriginalType());
+    } else if (auto *At2 = dyn_cast<AttributedType>(T)) {
+      RecKeep(At2->getModifiedType());
+      if (At2->getEquivalentType() != At2->getModifiedType())
+        RecOther(At2->getEquivalentType());
+    } else if (auto *BoT = dyn_cast<BoundsAttributedType>(T)) {
+      RecKeep(BoT->desugar());
+    } else if (auto *BTFT = dyn_cast<BTFTagAttributedType>(T)) {
+      RecKeep(BTFT->getWrappedType());
+    } else if (auto *MQT = dyn_cast<MacroQualifiedType>(T)) {
+      RecKeep(MQT->getUnderlyingType());
+    } else if (auto *UsT = dyn_cast<UsingType>(T)) {
+      RecOther(UsT->desugar());
+    } else if (QT->isBuiltinType() || QT->isVoidType() ||
+               dyn_cast<EnumType>(T) || dyn_cast<BitIntType>(T) ||
+               dyn_cast<DependentBitIntType>(T)) {
+      return;
+    } else {
+      QualType Canon = QT.getCanonicalType();
+      if (Canon != QT)
+        RecOther(Canon);
+      else
+        UnhandledType = true;
+    }
+  }
+};
+
+static bool isAutoAnonRecordName(const std::string &Name) {
+  auto AllDigits = [](const std::string &S) {
+    return !S.empty() &&
+           std::all_of(S.begin(), S.end(),
+                       [](unsigned char C) { return C >= '0' && C <= '9'; });
+  };
+  if (Name.rfind("struct_", 0) == 0)
+    return AllDigits(Name.substr(7));
+  if (Name.rfind("union_", 0) == 0)
+    return AllDigits(Name.substr(6));
+  if (Name.rfind("Us_", 0) == 0)
+    return AllDigits(Name.substr(3));
+  return false;
+}
+
 void ASTManager::print(DeclPrinter &Printer, bool FilterUnusedDefinitions) {
   // auto &Ctx = FunctionDefinitions->getASTContext();
   std::optional<TypeRefCollector> Collector;
@@ -213,6 +605,117 @@ void ASTManager::print(DeclPrinter &Printer, bool FilterUnusedDefinitions) {
     Collector->collect(FunctionDefinitions);
     Collector->collect(FunctionDeclarations);
   }
+
+  // B3b: compute the inline-anon record set (see RecordUseCounter).
+  // NOTDEC_DISABLE_ANON_INLINE_STRUCT=1 restores named top-level output.
+  std::map<std::string, clang::RecordDecl *> InlineAnonRecords;
+  {
+    const char *DisableEnv =
+        std::getenv("NOTDEC_DISABLE_ANON_INLINE_STRUCT");
+    bool Disabled = DisableEnv != nullptr && DisableEnv[0] != '\0' &&
+                    DisableEnv[0] != '0';
+    if (!Disabled) {
+      RecordUseCounter Counter;
+      Counter.collect(GlobalDefinitions);
+      Counter.collect(FunctionDefinitions);
+      Counter.collect(FunctionDeclarations);
+      Counter.collect(TypeDefinitions);
+      // GlobalDeclarations clones (previous decls of globals) are also
+      // printed, so a use there must veto inlining just like any other.
+      Counter.collect(GlobalDeclarations);
+      // Complete definitions by name (TypeDefinitions wins over
+      // GlobalDefinitions, which holds TypeBuilder/memory records).
+      std::map<std::string, clang::RecordDecl *> DefByName;
+      auto ScanDefs = [&](TranslationUnitDecl *TU) {
+        for (Decl *D : TU->decls())
+          if (auto *RD = llvm::dyn_cast<clang::RecordDecl>(D))
+            if (RD->isCompleteDefinition() && !RD->getName().empty())
+              DefByName.emplace(RD->getNameAsString(), RD);
+      };
+      ScanDefs(TypeDefinitions);
+      ScanDefs(GlobalDefinitions);
+      // TypedefDecls live in TypeDeclarations; collect their targets.
+      for (Decl *D : TypeDeclarations->decls())
+        if (auto *TD = llvm::dyn_cast<clang::TypedefNameDecl>(D))
+          Counter.collectRecordNames(TD->getUnderlyingType(),
+                                     Counter.TypedefTargets);
+      // Field-type graph for the non-recursion condition.
+      std::map<std::string, std::set<std::string>> Edges;
+      for (auto &Ent : DefByName) {
+        std::set<std::string> Targets;
+        for (auto *FD : Ent.second->fields()) {
+          Counter.collectRecordNames(FD->getType(), Targets);
+          if (auto Forced = Printer.getForcedFieldTypeString(FD)) {
+            auto Pos = Forced->rfind(' ');
+            if (Pos != std::string::npos)
+              Targets.insert(Forced->substr(Pos + 1));
+          }
+        }
+        Edges[Ent.first] = Targets;
+      }
+      if (Counter.UnhandledType) {
+        llvm::errs() << "[B3b] unhandled type in use counting; "
+                        "anonymous-struct inlining disabled\n";
+      } else {
+        auto ReachesSelf = [&](const std::string &Start) {
+          std::set<std::string> Visited;
+          std::vector<std::string> Work;
+          auto It = Edges.find(Start);
+          if (It != Edges.end())
+            for (auto &N : It->second)
+              Work.push_back(N);
+          while (!Work.empty()) {
+            std::string Cur = Work.back();
+            Work.pop_back();
+            if (Cur == Start)
+              return true;
+            if (!Visited.insert(Cur).second)
+              continue;
+            auto It2 = Edges.find(Cur);
+            if (It2 != Edges.end())
+              for (auto &N : It2->second)
+                Work.push_back(N);
+          }
+          return false;
+        };
+        std::map<std::string, std::string> FieldParent;
+        for (auto &Ent : DefByName) {
+          const std::string &Name = Ent.first;
+          if (!isAutoAnonRecordName(Name))
+            continue;
+          if (Counter.TypedefTargets.count(Name) != 0)
+            continue;
+          auto It = Counter.Uses.find(Name);
+          if (It == Counter.Uses.end() || It->second.Count != 1)
+            continue;
+          if (ReachesSelf(Name))
+            continue;
+          if (It->second.Host == RecordHostKind::Var)
+            InlineAnonRecords[Name] = Ent.second;
+          else if (It->second.Host == RecordHostKind::Field)
+            FieldParent[Name] = It->second.ParentRecordName;
+        }
+        bool Changed = true;
+        while (Changed) {
+          Changed = false;
+          for (auto &Ent : FieldParent) {
+            if (InlineAnonRecords.count(Ent.first) == 0 &&
+                InlineAnonRecords.count(Ent.second) != 0) {
+              InlineAnonRecords[Ent.first] = DefByName[Ent.first];
+              Changed = true;
+            }
+          }
+        }
+      }
+    }
+  }
+  Printer.setInlineAnonRecords(InlineAnonRecords);
+  const bool HasInline = !InlineAnonRecords.empty();
+  auto IsInlineAnon = [&](Decl *D) -> bool {
+    if (auto *RD = llvm::dyn_cast<clang::RecordDecl>(D))
+      return InlineAnonRecords.count(RD->getNameAsString()) != 0;
+    return false;
+  };
 
   // // 处理类型内引用其他类型的情况，递归访问类型
   // auto Size = Collector.size();
@@ -235,8 +738,12 @@ void ASTManager::print(DeclPrinter &Printer, bool FilterUnusedDefinitions) {
   OS << "#include <stdbool.h>\n\n";
 
   OS << "// ====== Type Declarations ======\n";
-  if (FilterUnusedDefinitions) {
+  if (FilterUnusedDefinitions || HasInline) {
     Printer.VisitDeclContext(TypeDeclarations, false, [&](Decl *D) -> bool {
+      if (IsInlineAnon(D))
+        return false;
+      if (!FilterUnusedDefinitions)
+        return true;
       if (auto ND = llvm::dyn_cast<NamedDecl>(D)) {
         return Collector->count(ND->getNameAsString()) != 0;
       }
@@ -252,8 +759,12 @@ void ASTManager::print(DeclPrinter &Printer, bool FilterUnusedDefinitions) {
   OS << "// ====== End of Function Declarations ======\n\n";
 
   OS << "// ====== Type Definitions ======\n";
-  if (FilterUnusedDefinitions) {
+  if (FilterUnusedDefinitions || HasInline) {
     Printer.VisitDeclContext(TypeDefinitions, false, [&](Decl *D) -> bool {
+      if (IsInlineAnon(D))
+        return false;
+      if (!FilterUnusedDefinitions)
+        return true;
       if (auto ND = llvm::dyn_cast<NamedDecl>(D)) {
         return Collector->count(ND->getNameAsString()) != 0;
       }
@@ -269,7 +780,14 @@ void ASTManager::print(DeclPrinter &Printer, bool FilterUnusedDefinitions) {
   OS << "// ====== End of Global Declarations ======\n\n";
 
   OS << "// ====== Global Definitions ======\n";
-  Printer.VisitTranslationUnitDecl(GlobalDefinitions);
+  if (HasInline) {
+    Printer.VisitDeclContext(GlobalDefinitions, false,
+                             [&](Decl *D) -> bool {
+                               return !IsInlineAnon(D);
+                             });
+  } else {
+    Printer.VisitTranslationUnitDecl(GlobalDefinitions);
+  }
   OS << "// ====== End of Global Definitions ======\n\n";
 
   OS << "// ====== Function Definitions ======\n";

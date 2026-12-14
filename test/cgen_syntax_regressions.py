@@ -10,9 +10,16 @@
    decimal that no C integer type can represent. Values fitting in
    64 bits keep plain decimal printing.
 3. Switch cases sharing one target must render the shared body once
-   (labels chained), and every `goto structured_block_N;` in the
-   output must have a matching `structured_block_N:` definition in
-   the same function (no label redefinition / undeclared label).
+    (labels chained), and every `goto structured_block_N;` in the
+    output must have a matching `structured_block_N:` definition in
+    the same function (no label redefinition / undeclared label).
+4. B3b anonymous-struct inlining: an auto-named layout struct/union
+   whose only printed use in the whole TU is the direct value type of a
+   single variable (or an exclusively-owned field of an inlined parent)
+   prints inline as `struct { ... } var;` with no top-level named
+   definition; any additional printed use (e.g. an explicit cast to
+   `struct struct_2 *`) keeps the named top-level definition. Setting
+   NOTDEC_DISABLE_ANON_INLINE_STRUCT=1 restores the named form.
 
 Each generated .c file is additionally checked with
 `clang -fsyntax-only` when a clang binary is available (env
@@ -63,14 +70,20 @@ def check_labels_defined(output: str, case: str, failures: list[str]) -> None:
 
 
 def run_and_check(exe: Path, clang: Path | None, work: Path, name: str,
-                  ir: str, failures: list[str]) -> str:
+                  ir: str, failures: list[str],
+                  env_extra: dict | None = None) -> str:
     ll_path = work / f"{name}.ll"
     c_path = work / f"{name}.c"
     ll_path.write_text(ir.strip() + "\n")
+    env = None
+    if env_extra is not None:
+        env = dict(os.environ)
+        env.update(env_extra)
     proc = subprocess.run(
         [str(exe), str(ll_path), "-o", str(c_path),
          "--algo=structured-phoenix"],
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        env=env)
     if proc.returncode != 0:
         failures.append(f"{name}: notdec-llvm2c failed\n{proc.stdout}")
         return ""
@@ -235,6 +248,85 @@ join:
     if out:
         expect("a();" in out and "b();" in out,
                "goto_diamond_shared_then", "both diamond arms present", failures)
+
+    # --- Case 4a (B3b): single direct local use inlines ----------------
+    anon_ir = r"""
+%struct.1 = type { i32, i32 }
+define i32 @main() {
+entry:
+  %s = alloca %struct.1, align 8
+  %p = getelementptr inbounds %struct.1, ptr %s, i32 0, i32 0
+  store i32 42, ptr %p, align 4
+  %q = getelementptr inbounds %struct.1, ptr %s, i32 0, i32 1
+  %v = load i32, ptr %q, align 4
+  ret i32 %v
+}
+"""
+    out = run_and_check(exe, clang, work, "anon_inline_single_use",
+                        anon_ir, failures)
+    if out:
+        expect(re.search(r"struct\s*\{\s*\n\s*int field_0;", out) is not None,
+               "anon_inline_single_use", "`struct { ... }` inline definition", failures)
+        expect(re.search(r"(?m)^\s*\}\s*s;", out) is not None,
+               "anon_inline_single_use", "`} s;` host variable after inline body", failures)
+        expect("struct struct_1 {" not in out,
+               "anon_inline_single_use", "no top-level `struct struct_1 {`", failures)
+        expect("struct struct_1 s;" not in out,
+               "anon_inline_single_use", "no named host declaration", failures)
+
+    # --- Case 4b (B3b): extra cast use keeps the named definition -----
+    out = run_and_check(exe, clang, work, "anon_inline_cast_retained", r"""
+%struct.2 = type { i32, i32 }
+define i32 @foo(ptr %p) {
+entry:
+  %s = alloca %struct.2, align 8
+  %cast = bitcast ptr %p to %struct.2*
+  %q = getelementptr inbounds %struct.2, ptr %cast, i32 0, i32 1
+  %v = load i32, ptr %q, align 4
+  %r = getelementptr inbounds %struct.2, ptr %s, i32 0, i32 0
+  store i32 %v, ptr %r, align 4
+  ret i32 %v
+}
+""", failures)
+    if out:
+        expect("struct struct_2 {" in out,
+               "anon_inline_cast_retained", "top-level `struct struct_2 {` retained", failures)
+        expect("struct struct_2 s;" in out,
+               "anon_inline_cast_retained", "named host declaration retained", failures)
+        expect("(struct struct_2 *)" in out,
+               "anon_inline_cast_retained", "explicit cast use present (ref_count >= 2)", failures)
+        expect(re.search(r"struct\s*\{", out) is None,
+               "anon_inline_cast_retained", "no anonymous inline body", failures)
+
+    # --- Case 4c (B3b): exclusively-owned nested field inlines --------
+    out = run_and_check(exe, clang, work, "anon_inline_nested", r"""
+%struct.3 = type { %struct.4, i32 }
+%struct.4 = type { i32, i32 }
+define i32 @main() {
+entry:
+  %s = alloca %struct.3, align 8
+  %q = getelementptr inbounds %struct.3, ptr %s, i32 0, i32 1
+  %v = load i32, ptr %q, align 4
+  ret i32 %v
+}
+""", failures)
+    if out:
+        expect(len(re.findall(r"struct\s*\{", out)) == 2,
+               "anon_inline_nested", "outer and inner anonymous bodies", failures)
+        expect("struct struct_3" not in out and "struct struct_4" not in out,
+               "anon_inline_nested", "no named struct_3/struct_4 anywhere", failures)
+
+    # --- Case 4d (B3b): env toggle restores the named definition ------
+    out = run_and_check(exe, clang, work, "anon_inline_disabled",
+                        anon_ir, failures,
+                        env_extra={"NOTDEC_DISABLE_ANON_INLINE_STRUCT": "1"})
+    if out:
+        expect("struct struct_1 {" in out,
+               "anon_inline_disabled", "top-level `struct struct_1 {` restored", failures)
+        expect("struct struct_1 s;" in out,
+               "anon_inline_disabled", "named host declaration restored", failures)
+        expect(re.search(r"struct\s*\{", out) is None,
+               "anon_inline_disabled", "no anonymous inline body when disabled", failures)
 
     if cleanup:
         shutil.rmtree(work, ignore_errors=True)
