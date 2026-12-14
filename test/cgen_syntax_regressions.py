@@ -561,6 +561,40 @@ tail.end:
                "nested_loop_switch_placeholder",
                "structured labels are rendered", failures)
 
+    # --- Case 7a: local struct alloca address as va_arg operand --------
+    # Mirrors coreutils/nohup: `__builtin_va_arg(&notdec_stack_native, T)`
+    # must become `__builtin_va_arg(*(__builtin_va_list *)&notdec_stack_native, T)`.
+    out = run_and_check(exe, clang, work, "va_arg_stack_alloca", r"""
+%struct.native = type { i64, i64 }
+
+define i32 @main() {
+entry:
+  %notdec_stack_native = alloca %struct.native, align 8
+  %v = va_arg ptr %notdec_stack_native, i32
+  ret i32 %v
+}
+""", failures)
+    if out:
+        expect("__builtin_va_arg(*(__builtin_va_list *)" in out,
+               "va_arg_stack_alloca",
+               "va_arg operand cast to __builtin_va_list *", failures)
+        expect("&notdec_stack_native" in out,
+               "va_arg_stack_alloca",
+               "local struct alloca address operand", failures)
+
+    # --- Case 7b: function ptr parameter as va_arg operand -------------
+    out = run_and_check(exe, clang, work, "va_arg_ptr_param", r"""
+define i64 @read_va(ptr %arg0) {
+entry:
+  %v = va_arg ptr %arg0, i64
+  ret i64 %v
+}
+""", failures)
+    if out:
+        expect("__builtin_va_arg(*(__builtin_va_list *)" in out,
+               "va_arg_ptr_param",
+               "va_arg operand cast to __builtin_va_list *", failures)
+
     if cleanup:
         shutil.rmtree(work, ignore_errors=True)
     if failures:

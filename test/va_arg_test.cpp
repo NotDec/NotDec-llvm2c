@@ -152,11 +152,18 @@ struct Fixture {
   }
 };
 
-void checkVAArgExpr(clang::Expr *E, const char *What) {
+void checkVAArgExpr(clang::Expr *E, const char *What,
+                    clang::ASTContext &Ctx) {
   check(What, E != nullptr);
   auto *VA = llvm::dyn_cast_or_null<clang::VAArgExpr>(strip(E));
   check(What, VA != nullptr);
   check(What, VA->getSubExpr() != nullptr);
+  if (VA->getSubExpr() != nullptr) {
+    clang::QualType VaListTy = Ctx.getBuiltinVaListType();
+    check(What, !VaListTy.isNull());
+    check(What, Ctx.getCanonicalType(VA->getSubExpr()->getType()) ==
+                    Ctx.getCanonicalType(VaListTy));
+  }
   check(What, VA->getWrittenTypeInfo() != nullptr);
   if (VA->getWrittenTypeInfo() != nullptr) {
     check(What, VA->getWrittenTypeInfo()->getType() == VA->getType());
@@ -183,14 +190,14 @@ int main() {
     check("i64 va_arg target type is 64-bit integer",
           !Ty64.isNull() && F.clangCtx().getTypeSize(Ty64) == 64);
     clang::Expr *E = F.EB->visitValue(V, nullptr, -1, Ty64);
-    checkVAArgExpr(E, "i64 va_arg with explicit target type");
+    checkVAArgExpr(E, "i64 va_arg with explicit target type", F.clangCtx());
     auto *VA = llvm::dyn_cast_or_null<clang::VAArgExpr>(strip(E));
     check("i64 va_arg type matches target QualType",
           VA != nullptr && VA->getType() == Ty64);
 
     // 不带显式类型时同样不能返回 nullptr。
     clang::Expr *E2 = F.EB->visitValue(V, nullptr, -1);
-    checkVAArgExpr(E2, "i64 va_arg without target type");
+    checkVAArgExpr(E2, "i64 va_arg without target type", F.clangCtx());
     auto *VA2 = llvm::dyn_cast_or_null<clang::VAArgExpr>(strip(E2));
     check("i64 va_arg default type matches TypeBuilder type",
           VA2 != nullptr && VA2->getType() == Ty64);
@@ -199,14 +206,14 @@ int main() {
     // 这正是旧代码 Ret->getType() 解空的路径。
     clang::Expr *E3 =
         F.EB->visitValue(V, nullptr, -1, F.clangCtx().UnsignedLongTy);
-    checkVAArgExpr(E3, "i64 va_arg with mismatched target type");
+    checkVAArgExpr(E3, "i64 va_arg with mismatched target type", F.clangCtx());
 
     // StmtTransform 重建路径（SimpleRewriter 总是重建）：不能再走未实现断言。
     llvm2c::SimpleRewriter SR(F.clangCtx());
     auto R = SR.TransformExpr(E2);
     check("SimpleRewriter rebuilds va_arg", !R.isInvalid() && R.get() != nullptr);
     if (!R.isInvalid() && R.get() != nullptr) {
-      checkVAArgExpr(R.get(), "SimpleRewriter result is va_arg");
+      checkVAArgExpr(R.get(), "SimpleRewriter result is va_arg", F.clangCtx());
     }
   }
 
@@ -214,7 +221,7 @@ int main() {
   {
     auto *V = F.makeVAArg(PtrTy, "va_arg_ptr");
     clang::Expr *E = F.EB->visitValue(V, nullptr, -1);
-    checkVAArgExpr(E, "ptr va_arg");
+    checkVAArgExpr(E, "ptr va_arg", F.clangCtx());
     auto *VA = llvm::dyn_cast_or_null<clang::VAArgExpr>(strip(E));
     check("ptr va_arg type is pointer",
           VA != nullptr && VA->getType()->isPointerType());
@@ -224,7 +231,7 @@ int main() {
   {
     auto *V = F.makeVAArg(F64Ty, "va_arg_double");
     clang::Expr *E = F.EB->visitValue(V, nullptr, -1);
-    checkVAArgExpr(E, "double va_arg");
+    checkVAArgExpr(E, "double va_arg", F.clangCtx());
     auto *VA = llvm::dyn_cast_or_null<clang::VAArgExpr>(strip(E));
     check("double va_arg type is double",
           VA != nullptr && VA->getType() == F.clangCtx().DoubleTy);
@@ -235,9 +242,14 @@ int main() {
   // __builtin_va_arg，任何一步都不能崩溃。
   {
     Fixture F2;
-    auto *V = F2.makeVAArg(
-        llvm::Type::getInt64Ty(F2.LLVMCtx), "va_arg_full");
     llvm::IRBuilder<> Builder(F2.Entry);
+    auto *StackTy = llvm::StructType::get(
+        F2.LLVMCtx, {llvm::Type::getInt64Ty(F2.LLVMCtx),
+                     llvm::Type::getInt64Ty(F2.LLVMCtx)});
+    auto *Stack = Builder.CreateAlloca(StackTy, nullptr,
+                                       "notdec_stack_native");
+    auto *V = Builder.CreateVAArg(
+        Stack, llvm::Type::getInt64Ty(F2.LLVMCtx), "va_arg_full");
     Builder.CreateRet(V);
 
     F2.SCtx->createDecls();
@@ -262,6 +274,12 @@ int main() {
     OutOS.flush();
     check("filtered print contains __builtin_va_arg",
           OutStr.find("__builtin_va_arg") != std::string::npos);
+    check("filtered print casts va_arg operand to __builtin_va_list *",
+          OutStr.find("__builtin_va_arg(*(__builtin_va_list *)") !=
+              std::string::npos);
+    check("filtered print takes address of local struct alloca",
+          OutStr.find("__builtin_va_arg(*(__builtin_va_list *)&notdec_stack_native") !=
+              std::string::npos);
   }
 
   llvm::errs() << "va-arg-test: " << Passed << " checks passed\n";

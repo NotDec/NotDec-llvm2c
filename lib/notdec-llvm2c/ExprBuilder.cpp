@@ -127,6 +127,39 @@ clang::Expr *ExprBuilder::visitVAArgInst(llvm::VAArgInst &I) {
   if (Ty->isArrayType()) {
     Ty = Ctx.getDecayedType(Ty);
   }
+  // LLVM 的 va_arg 操作数是指向 va_list 对象的指针，而 C 的
+  // __builtin_va_arg 要求首个实参本身是 __builtin_va_list 左值。
+  // 这里统一规范化为 *(__builtin_va_list *)expr，避免把
+  // &notdec_stack_native 或指针形参直接传给 __builtin_va_arg。
+  clang::QualType VaListTy = Ctx.getBuiltinVaListType();
+  if (!VaListTy.isNull()) {
+    clang::QualType VaListPtrTy = Ctx.getPointerType(VaListTy);
+    bool AlreadyVaListPtr = false;
+    if (ArgList->getType()->isPointerType()) {
+      clang::QualType Pointee = ArgList->getType()->getPointeeType();
+      AlreadyVaListPtr =
+          Ctx.getCanonicalType(Pointee) == Ctx.getCanonicalType(VaListTy);
+    }
+    if (!AlreadyVaListPtr) {
+      clang::QualType ArgTy = ArgList->getType();
+      if (!ArgTy->isPointerType() && !ArgTy->isArrayType() &&
+          !ArgTy->isIntegerType()) {
+        // 意外的聚合值左值：先取址再强转为 __builtin_va_list *。
+        if (ArgList->isLValue()) {
+          ArgList = addrOf(Ctx, ArgList);
+        }
+      }
+      clang::CastKind CK = ArgList->getType()->isIntegerType()
+                               ? clang::CK_IntegralToPointer
+                               : clang::CK_BitCast;
+      ArgList = createCStyleCastExpr(Ctx, VaListPtrTy, clang::VK_PRValue, CK,
+                                     ArgList);
+    }
+    // 不能走 deref(Ctx, ArgList, true)：它会抵消
+    // *(__builtin_va_list *)&x 中的 cast 和取址，退回到原始操作数。
+    ArgList = createUnaryOperator(Ctx, ArgList, clang::UO_Deref, VaListTy,
+                                  clang::VK_LValue);
+  }
   // TypeSourceInfo 必须非空：RecursiveASTVisitor::TraverseVAArgExpr 会直接
   // 解引用 getWrittenTypeInfo()，--filter-unused-definitions 的遍历也一样。
   auto *TSI = Ctx.getTrivialTypeSourceInfo(Ty);
