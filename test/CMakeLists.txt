@@ -72,6 +72,17 @@ add_test(NAME anon-struct-param-ref
   COMMAND anon-struct-param-ref-test
 )
 
+add_executable(overflow-intrinsic-aggregate-test
+  overflow_intrinsic_aggregate_test.cpp
+)
+target_link_libraries(overflow-intrinsic-aggregate-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME overflow-intrinsic-aggregate
+  COMMAND overflow-intrinsic-aggregate-test
+)
+
 add_executable(ptr-float-cast-test
   ptr_float_cast_test.cpp
 )

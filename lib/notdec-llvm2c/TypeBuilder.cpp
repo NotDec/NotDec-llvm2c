@@ -18,6 +18,9 @@ namespace notdec::llvm2c {
 // 成员声明见 StructuralAnalysis.h 里的 TypeBuilder。
 
 clang::Expr *TypeBuilder::checkCast(clang::Expr *Val, clang::QualType To) {
+  if (Val == nullptr) {
+    return nullptr;
+  }
   // Cannot cast to array
   if (To->isArrayType()) {
     To = Ctx.getDecayedType(To);
@@ -124,6 +127,12 @@ clang::RecordDecl *TypeBuilder::createRecordDecl(llvm::StructType &Ty,
                                                  bool isNotLiteral) {
   clang::IdentifierInfo *II = nullptr;
   if (Ty.hasName()) {
+    II = getIdentifierInfo(VN->getStructName(Ty));
+  } else if (Ty.isLiteral() && Ty.getNumElements() == 2 &&
+             Ty.getElementType(1)->isIntegerTy(1)) {
+    // Overflow intrinsics return literal `{ T, i1 }` structs. Without a tag,
+    // references print as invalid C `struct (unnamed)`; give the synthesized
+    // record a generated name so aggregate stores/literals stay valid C.
     II = getIdentifierInfo(VN->getStructName(Ty));
   }
 

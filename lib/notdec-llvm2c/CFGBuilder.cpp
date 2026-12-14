@@ -34,6 +34,108 @@ static clang::FieldDecl *fieldAtIndex(llvm::StructType &StructTy,
   return *Field;
 }
 
+// Lower the value half of an overflow intrinsic result `{ T, i1 }` using the
+// same arithmetic lowering as a normal binary operator.
+static clang::Expr *buildOverflowIntrinsicValue(
+    clang::ASTContext &Ctx, ExprBuilder &EB, TypeBuilder &TB,
+    llvm::Instruction::BinaryOps Op, llvm::CallInst &Call,
+    clang::QualType TargetTy) {
+  llvm::Value *Op0 = Call.getArgOperand(0);
+  llvm::Value *Op1 = Call.getArgOperand(1);
+  clang::Expr *Binop =
+      handleBinary(Ctx, EB, TB, Op, Call, Op0, Op1, nullptr, TargetTy);
+  if (Binop == nullptr) {
+    return nullptr;
+  }
+  if (!TargetTy.isNull()) {
+    Binop = TB.checkCast(Binop, TargetTy);
+  }
+  return Binop;
+}
+
+// Lower the overflow flag half of an overflow intrinsic result by calling the
+// synthetic llvm_<op>_is_overflow_i<BitWidth> helper declared in SAContext.
+static clang::Expr *buildOverflowIntrinsicFlag(
+    clang::ASTContext &Ctx, ExprBuilder &EB, TypeBuilder &TB,
+    SAFuncContext &FCtx, llvm::CallInst &Call, llvm::Function &Target) {
+  if (Target.arg_size() < 1) {
+    return nullptr;
+  }
+  auto BitWidth = Target.getArg(0)->getType()->getIntegerBitWidth();
+  std::string HelperName =
+      overflowIntrinsicHelperPrefix(Target.getIntrinsicID()).str() +
+      std::to_string(BitWidth);
+  auto FD = FCtx.getSAContext().getIntrinsic(HelperName);
+  if (FD == nullptr) {
+    return nullptr;
+  }
+  auto Ty = Ctx.getIntTypeForBitwidth(BitWidth, 1);
+  auto Op0 = Call.getArgOperand(0);
+  auto Op1 = Call.getArgOperand(1);
+  auto Arg0 = EB.visitValue(Op0, &Call, 0);
+  if (Arg0 == nullptr) {
+    return nullptr;
+  }
+  Arg0 = TB.checkCast(Arg0, Ty);
+  auto Arg1 = EB.visitValue(Op1, &Call, 1);
+  if (Arg1 == nullptr) {
+    return nullptr;
+  }
+  Arg1 = TB.checkCast(Arg1, Ty);
+  clang::Expr *CallArgsStorage[] = {Arg0, Arg1};
+  llvm::ArrayRef<clang::Expr *> CallArgs(CallArgsStorage);
+  return clang::CallExpr::Create(
+      Ctx, makeDeclRefExpr(FD), CallArgs, FD->getReturnType(),
+      clang::VK_PRValue, clang::SourceLocation(),
+      clang::FPOptionsOverride());
+}
+
+// Materialize the whole `{ T, i1 }` overflow intrinsic result as a C compound
+// literal so non-extractvalue users (store/ret/select/call, including the
+// aggregate stores introduced by demoteSSA) get a real record expression.
+static clang::Expr *buildOverflowIntrinsicAggregate(
+    clang::ASTContext &Ctx, ExprBuilder &EB, TypeBuilder &TB,
+    SAFuncContext &FCtx, llvm::CallInst &Call,
+    llvm::Instruction::BinaryOps Op) {
+  auto *Target = Call.getCalledFunction();
+  auto *StructTy = llvm::dyn_cast<llvm::StructType>(Call.getType());
+  if (Target == nullptr || StructTy == nullptr ||
+      StructTy->getNumElements() != 2) {
+    return nullptr;
+  }
+  clang::QualType StructQTy = TB.visitStructType(*StructTy);
+  clang::FieldDecl *Field0 = fieldAtIndex(*StructTy, StructQTy, 0);
+  clang::FieldDecl *Field1 = fieldAtIndex(*StructTy, StructQTy, 1);
+  if (Field0 == nullptr || Field1 == nullptr) {
+    return nullptr;
+  }
+  clang::Expr *Value = buildOverflowIntrinsicValue(
+      Ctx, EB, TB, Op, Call, Field0->getType());
+  clang::Expr *Overflow =
+      buildOverflowIntrinsicFlag(Ctx, EB, TB, FCtx, Call, *Target);
+  if (Value == nullptr || Overflow == nullptr) {
+    return nullptr;
+  }
+  Value = TB.checkCast(Value, Field0->getType());
+  Overflow = TB.checkCast(Overflow, Field1->getType());
+  clang::Expr *Inits[] = {Value, Overflow};
+  auto *Init = new (Ctx) clang::InitListExpr(
+      Ctx, clang::SourceLocation(), Inits, clang::SourceLocation());
+  return new (Ctx) clang::CompoundLiteralExpr(
+      clang::SourceLocation(), Ctx.getTrivialTypeSourceInfo(StructQTy),
+      StructQTy, clang::VK_LValue, Init, false);
+}
+
+static bool hasOnlyDirectExtractValueUsers(const llvm::CallInst &Call) {
+  for (const llvm::User *U : Call.users()) {
+    auto *Extract = llvm::dyn_cast<llvm::ExtractValueInst>(U);
+    if (Extract == nullptr || Extract->getAggregateOperand() != &Call) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // CFGBuilder / LoadExprCreater：把 IR 指令翻译成 clang 语句和表达式，并挂到
 // 语句 CFG 上。拆 TU 的依据是它只依赖 CFGBuilder/SAFuncContext 的公开接口
 // （addExprOrStmt/addMapping/cacheExpr），不碰结构恢复。
@@ -156,6 +258,12 @@ void CFGBuilder::visitStoreInst(llvm::StoreInst &I) {
   clang::Expr *Val = EB.visitValue(I.getValueOperand(), &I, 0);
   clang::Expr *Ptr = EB.visitValue(I.getPointerOperand(), &I, 1);
   Ptr = getNoCast(Ptr);
+  if (Ptr == nullptr) {
+    FCtx.getSAContext().getDiagnostics().warning(
+        FCtx.getFunction().getName(), llvmObjToString(&I),
+        "store with a null pointer expression skipped");
+    return;
+  }
   // implicit inttoptr
   if (!Ptr->getType()->isPointerType()) {
     Ptr = createCStyleCastExpr(
@@ -205,7 +313,7 @@ void CFGBuilder::visitStoreInst(llvm::StoreInst &I) {
   }
 
   if (Ty.isNull()) {
-    if (!Val1->getType()->isArrayType()) {
+    if (Val1 != nullptr && !Val1->getType()->isArrayType()) {
       auto TS =
           expectedToOptional(getTypeBuilder().getTypeSize(Val1->getType()));
       if (StoreSize && TS && *TS == *StoreSize) {
@@ -233,7 +341,16 @@ void CFGBuilder::visitStoreInst(llvm::StoreInst &I) {
     }
   }
 
+  if (Ty.isNull() || Ty->isVoidType()) {
+    FCtx.getSAContext().getDiagnostics().warning(
+        FCtx.getFunction().getName(), llvmObjToString(&I),
+        "store has no valid recovered type; skipped");
+    return;
+  }
   Ty = toLValueType(Ctx, Ty);
+  if (Val1 == nullptr) {
+    Val1 = new (Ctx) clang::ImplicitValueInitExpr(Ty.getNonReferenceType());
+  }
   Val1 = getTypeBuilder().checkCast(Val1, Ty);
   Ptr1 = getTypeBuilder().checkCast(Ptr1, Ctx.getPointerType(Ty));
   auto PtrD = deref(Ctx, Ptr1, false);
@@ -446,7 +563,21 @@ void CFGBuilder::visitCallInst(llvm::CallInst &I) {
       return;
     }
     if (isHandledOverflowIntrinsic(*Target)) {
-      // The extractvalue users below turn the value/overflow parts into C.
+      if (hasOnlyDirectExtractValueUsers(I)) {
+        // The extractvalue users below turn the value/overflow parts into C.
+        return;
+      }
+      auto Op = overflowIntrinsicBinaryOp(Target->getIntrinsicID());
+      if (Op) {
+        if (clang::Expr *Agg = buildOverflowIntrinsicAggregate(
+                Ctx, EB, FCtx.getTypeBuilder(), FCtx, I, *Op)) {
+          addExprOrStmt(I, *Agg);
+          return;
+        }
+      }
+      FCtx.getSAContext().getDiagnostics().warning(
+          FCtx.getFunction().getName(), llvmObjToString(&I),
+          "failed to lower overflow intrinsic aggregate result");
       return;
     }
   }
@@ -674,34 +805,28 @@ void CFGBuilder::visitExtractValueInst(llvm::ExtractValueInst &I) {
               overflowIntrinsicBinaryOp(Target->getIntrinsicID())) {
         assert(I.getNumIndices() == 1);
         auto Ind = *I.idx_begin();
-        auto Op0 = Call->getArgOperand(0);
-        auto Op1 = Call->getArgOperand(1);
         if (Ind == 0) {
-          auto binop = handleBinary(Ctx, EB, FCtx.getTypeBuilder(), *Op, *Call,
-                                    Op0, Op1,
-                                    nullptr, // &FCtx.getSAContext().getHighTypes().StructInfos
-                                    getTypeBuilder().getType(&I));
+          clang::Expr *binop = buildOverflowIntrinsicValue(
+              Ctx, EB, FCtx.getTypeBuilder(), *Op, *Call,
+              getTypeBuilder().getType(&I));
+          if (binop == nullptr) {
+            FCtx.getSAContext().getDiagnostics().warning(
+                FCtx.getFunction().getName(), llvmObjToString(&I),
+                "failed to lower overflow intrinsic value result");
+            return;
+          }
           addExprOrStmt(I, *binop);
           return;
         } else if (Ind == 1) {
-          // create call to fake library function llvm_*_is_overflow_ty()
-          auto BitWidth = Target->getArg(0)->getType()->getIntegerBitWidth();
-          std::string HelperName =
-              overflowIntrinsicHelperPrefix(Target->getIntrinsicID()).str() +
-              std::to_string(BitWidth);
-          auto FD = FCtx.getSAContext().getIntrinsic(HelperName);
-          auto Ty = Ctx.getIntTypeForBitwidth(BitWidth, 1);
-          auto Arg0 = EB.visitValue(Op0, Call, 0);
-          Arg0 = getTypeBuilder().checkCast(Arg0, Ty);
-          auto Arg1 = EB.visitValue(Op1, Call, 1);
-          Arg1 = getTypeBuilder().checkCast(Arg1, Ty);
-          clang::Expr *CallArgsStorage[] = {Arg0, Arg1};
-          llvm::ArrayRef<clang::Expr *> CallArgs(CallArgsStorage);
-          auto Call = clang::CallExpr::Create(
-              Ctx, makeDeclRefExpr(FD), CallArgs, FD->getReturnType(),
-              clang::VK_PRValue, clang::SourceLocation(),
-              clang::FPOptionsOverride());
-          addExprOrStmt(I, *Call);
+          clang::Expr *Flag = buildOverflowIntrinsicFlag(
+              Ctx, EB, FCtx.getTypeBuilder(), FCtx, *Call, *Target);
+          if (Flag == nullptr) {
+            FCtx.getSAContext().getDiagnostics().warning(
+                FCtx.getFunction().getName(), llvmObjToString(&I),
+                "failed to lower overflow intrinsic flag result");
+            return;
+          }
+          addExprOrStmt(I, *Flag);
           return;
         } else {
           assert(false);

@@ -188,7 +188,7 @@ std::string llvmObjToString(const llvm::Module *t) {
 
 clang::Expr *getNoCast(clang::Expr *E) {
   clang::Expr *ENoCast = E;
-  while (auto Cast = llvm::dyn_cast<clang::CastExpr>(ENoCast)) {
+  while (auto Cast = llvm::dyn_cast_or_null<clang::CastExpr>(ENoCast)) {
     ENoCast = Cast->getSubExpr();
   }
   return ENoCast;
