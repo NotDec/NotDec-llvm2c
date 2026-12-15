@@ -67,11 +67,60 @@ void demoteSSAFixHT(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
 
   HT.eraseTypesForDemotedValues(DemotedValues);
 
+  std::set<const llvm::AllocaInst *> AllocasBeforeDemote;
+  for (llvm::Function &F : M) {
+    for (llvm::BasicBlock &BB : F) {
+      for (llvm::Instruction &I : BB) {
+        if (auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+          AllocasBeforeDemote.insert(AI);
+        }
+      }
+    }
+  }
+
+  // Two PHIs may share a demoted stack slot only when their recovered
+  // upper/lower types and contravariant polarity agree, so the shared
+  // `<Rep>.reg2mem` slot can inherit the representative PHI's HType safely.
+  PhiCoalesceFn CanCoalesce =
+      [&](const llvm::PHINode *P1, const llvm::PHINode *P2) -> bool {
+    if (P1 == nullptr || P2 == nullptr) {
+      return false;
+    }
+    if (P1->getType() != P2->getType()) {
+      return false;
+    }
+    llvm::Function *F1 = const_cast<llvm::Function *>(
+        P1->getParent()->getParent());
+    llvm::Function *F2 = const_cast<llvm::Function *>(
+        P2->getParent()->getParent());
+    if (F1 == nullptr || F1 != F2) {
+      return false;
+    }
+    auto Key1 = std::make_pair(F1, P1->getName().str());
+    auto Key2 = std::make_pair(F1, P2->getName().str());
+    auto Upper1 = SlotNameMapUpper.find(Key1);
+    auto Upper2 = SlotNameMapUpper.find(Key2);
+    auto Lower1 = SlotNameMapLower.find(Key1);
+    auto Lower2 = SlotNameMapLower.find(Key2);
+    if (Upper1 == SlotNameMapUpper.end() ||
+        Upper2 == SlotNameMapUpper.end() ||
+        Lower1 == SlotNameMapLower.end() ||
+        Lower2 == SlotNameMapLower.end()) {
+      return false;
+    }
+    if (Upper1->second != Upper2->second || Lower1->second != Lower2->second) {
+      return false;
+    }
+    bool Contra1 = ContraVariantNameSet.count(Key1) != 0;
+    bool Contra2 = ContraVariantNameSet.count(Key2) != 0;
+    return Contra1 == Contra2;
+  };
+
   if (DebugDir) {
     // demote SSA using reg2mem
     printModule(M, join(DebugDir, "llvm2c-before-demotessa.ll").c_str());
   }
-  notdec::llvm2c::demoteSSA(M, MAM);
+  notdec::llvm2c::demoteSSA(M, MAM, CanCoalesce);
   if (DebugDir) {
     // demote SSA using reg2mem
     printModule(M, join(DebugDir, "llvm2c-after-demotessa.ll").c_str());
@@ -83,13 +132,15 @@ void demoteSSAFixHT(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
       for (llvm::Instruction &I : BB) {
         if (llvm::isa<llvm::AllocaInst>(&I)) {
           llvm::AllocaInst &AI = llvm::cast<llvm::AllocaInst>(I);
-          if (!HT.hasValueType(&AI, false) && !HT.hasValueType(&AI, true)) {
+          bool IsNewAlloca = AllocasBeforeDemote.count(&AI) == 0;
+          if (IsNewAlloca ||
+              (!HT.hasValueType(&AI, false) &&
+               !HT.hasValueType(&AI, true))) {
             auto N1 = AI.getName().str();
             if (!llvm::StringRef(N1).ends_with(".reg2mem")) {
               continue;
             }
             auto N = N1.substr(0, N1.length() - 8);
-            AI.setName(N);
             auto Key = std::make_pair(&F, N);
             auto UpperIt = SlotNameMapUpper.find(Key);
             auto LowerIt = SlotNameMapLower.find(Key);
@@ -97,6 +148,16 @@ void demoteSSAFixHT(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
                 LowerIt == SlotNameMapLower.end()) {
               continue;
             }
+            if (IsNewAlloca &&
+                (HT.hasValueType(&AI, false) || HT.hasValueType(&AI, true))) {
+              // An erased instruction's HType entry may have been attached to
+              // this freshly allocated alloca through pointer-address reuse;
+              // discard it before installing the demoted PHI's type.
+              HT.ValueTypesUpper.erase(&AI);
+              HT.ValueTypesLower.erase(&AI);
+              HT.ContraVariantValues.erase(&AI);
+            }
+            AI.setName(N);
             auto UpperTy = UpperIt->second;
             auto LowerTy = LowerIt->second;
             if (UpperTy != nullptr) {

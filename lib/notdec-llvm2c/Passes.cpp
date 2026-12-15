@@ -1,6 +1,15 @@
 #include "notdec-llvm2c/Passes.h"
 
+#include <algorithm>
+#include <deque>
+#include <utility>
+#include <vector>
+
+#include <llvm/ADT/BitVector.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
@@ -11,7 +20,9 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/Debug.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/ValueMapper.h>
 
+#include "notdec-llvm2c/Interface.h"
 #include "notdec-llvm2c/Utils.h"
 
 #define DEBUG_TYPE "notdec-backend-passes"
@@ -24,6 +35,11 @@ namespace notdec::llvm2c {
 
 /// Run the RegToMemPass to demote SSA to memory, i.e., eliminate Phi nodes.
 void demoteSSA(llvm::Module &M, llvm::ModuleAnalysisManager &MAM) {
+  demoteSSA(M, MAM, PhiCoalesceFn());
+}
+
+void demoteSSA(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
+               PhiCoalesceFn CanCoalesce) {
   // llvm::errs() << "demoteSSA\n";
   using namespace llvm;
 
@@ -33,7 +49,10 @@ void demoteSSA(llvm::Module &M, llvm::ModuleAnalysisManager &MAM) {
   // MPM.addPass(VerifierPass());
   MPM.addPass(createModuleToFunctionPassAdaptor(RetDupPass()));
   // MPM.addPass(VerifierPass());
-  MPM.addPass(createModuleToFunctionPassAdaptor(DemotePhiPass()));
+  MPM.addPass(createModuleToFunctionPassAdaptor(ColdTailDupPass()));
+  // MPM.addPass(VerifierPass());
+  MPM.addPass(
+      createModuleToFunctionPassAdaptor(DemotePhiPass(std::move(CanCoalesce))));
   // MPM.addPass(VerifierPass());
   MPM.addPass(createModuleToFunctionPassAdaptor(AdjustCFGPass()));
   MPM.run(M, MAM);
@@ -115,9 +134,25 @@ llvm::Value *DemotePHIToStack2(llvm::PHINode *P,
   return Slot;
 }
 
+static bool hasPhiAddressSlot(llvm::PHINode *P) {
+  using namespace llvm;
+  if (auto *SI = dyn_cast<StoreInst>(P->getNextNode())) {
+    if (SI->getValueOperand() == P) {
+      if (auto *AI = dyn_cast<AllocaInst>(SI->getPointerOperand())) {
+        return AI->getParent()->isEntryBlock();
+      }
+    }
+  }
+  return false;
+}
+
 llvm::PreservedAnalyses DemotePhiPass::run(llvm::Function &F,
                                            llvm::FunctionAnalysisManager &) {
   using namespace llvm;
+  if (F.empty()) {
+    return PreservedAnalyses::all();
+  }
+
   // Insert all new allocas into entry block.
   BasicBlock *BBEntry = &F.getEntryBlock();
   if (!pred_empty(BBEntry)) {
@@ -136,16 +171,437 @@ llvm::PreservedAnalyses DemotePhiPass::run(llvm::Function &F,
   CastInst *AllocaInsertionPoint = new BitCastInst(
       Constant::getNullValue(Type::getInt32Ty(F.getContext())),
       Type::getInt32Ty(F.getContext()), "reg2mem alloca point", &*I);
-  std::list<Instruction *> WorkList;
-  // Find all phi's
-  for (BasicBlock &BB : F)
-    for (auto &Phi : BB.phis())
-      WorkList.push_front(&Phi);
 
-  // Demote phi nodes
-  for (Instruction *I : WorkList)
-    DemotePHIToStack2(cast<PHINode>(I), AllocaInsertionPoint);
-  return llvm::PreservedAnalyses::none();
+  // Special PHIs that are immediately stored into an entry-block alloca keep
+  // their existing address slot and are handled separately (no coalescing).
+  DenseSet<const PHINode *> SpecialPhis;
+  SmallVector<PHINode *, 16> SpecialPhiList;
+  for (BasicBlock &BB : F) {
+    for (PHINode &PN : BB.phis()) {
+      if (hasPhiAddressSlot(&PN)) {
+        SpecialPhis.insert(&PN);
+        SpecialPhiList.push_back(&PN);
+      }
+    }
+  }
+
+  // Trivially dead candidate PHIs are erased without allocating a slot.
+  bool RemovedDead = true;
+  while (RemovedDead) {
+    RemovedDead = false;
+    for (BasicBlock &BB : F) {
+      for (auto It = BB.begin(); It != BB.end() && isa<PHINode>(&*It);) {
+        PHINode *PN = cast<PHINode>(&*It++);
+        if (SpecialPhis.contains(PN))
+          continue;
+        if (PN->use_empty()) {
+          PN->eraseFromParent();
+          RemovedDead = true;
+        }
+      }
+    }
+  }
+
+  std::vector<BasicBlock *> Blocks;
+  DenseMap<const BasicBlock *, unsigned> BlockIndex;
+  for (BasicBlock &BB : F) {
+    BlockIndex[&BB] = static_cast<unsigned>(Blocks.size());
+    Blocks.push_back(&BB);
+  }
+
+  std::vector<PHINode *> Phis;
+  DenseMap<const PHINode *, unsigned> PhiIndex;
+  for (BasicBlock &BB : F) {
+    for (PHINode &PN : BB.phis()) {
+      if (SpecialPhis.contains(&PN))
+        continue;
+      PhiIndex[&PN] = static_cast<unsigned>(Phis.size());
+      Phis.push_back(&PN);
+    }
+  }
+
+  const unsigned NumBlocks = static_cast<unsigned>(Blocks.size());
+  const unsigned NumPhis = static_cast<unsigned>(Phis.size());
+
+  std::vector<BitVector> Def(NumBlocks, BitVector(NumPhis, false));
+  std::vector<BitVector> RawUse(NumBlocks, BitVector(NumPhis, false));
+  for (unsigned i = 0; i < NumPhis; ++i) {
+    unsigned BI = BlockIndex[Phis[i]->getParent()];
+    Def[BI].set(i);
+  }
+
+  auto AddUse = [&](Value *V, const BasicBlock *UseBB) {
+    auto *PN = dyn_cast<PHINode>(V);
+    if (PN == nullptr)
+      return;
+    auto PIt = PhiIndex.find(PN);
+    if (PIt == PhiIndex.end())
+      return;
+    auto BIt = BlockIndex.find(UseBB);
+    if (BIt == BlockIndex.end())
+      return;
+    RawUse[BIt->second].set(PIt->second);
+  };
+
+  for (BasicBlock *BB : Blocks) {
+    for (Instruction &Inst : *BB) {
+      if (isa<PHINode>(&Inst))
+        continue;
+      for (unsigned OpIdx = 0; OpIdx < Inst.getNumOperands(); ++OpIdx) {
+        AddUse(Inst.getOperand(OpIdx), BB);
+      }
+    }
+  }
+
+  // PHI incoming values are used at the end of their predecessor block,
+  // including operands feeding a PHI in another block (and special PHIs).
+  std::vector<BitVector> EdgeUses(NumBlocks, BitVector(NumPhis, false));
+  for (BasicBlock &BB : F) {
+    for (PHINode &PN : BB.phis()) {
+      for (unsigned k = 0; k < PN.getNumIncomingValues(); ++k) {
+        Value *V = PN.getIncomingValue(k);
+        BasicBlock *Pred = PN.getIncomingBlock(k);
+        AddUse(V, Pred);
+        if (auto *VPhi = dyn_cast<PHINode>(V)) {
+          auto PIt = PhiIndex.find(VPhi);
+          auto BIt = BlockIndex.find(Pred);
+          if (PIt != PhiIndex.end() && BIt != BlockIndex.end()) {
+            EdgeUses[BIt->second].set(PIt->second);
+          }
+        }
+      }
+    }
+  }
+
+  // Liveness over candidate PHIs as SSA variables. PHIs are defined at block
+  // entry and their incoming operands are used at predecessor exits.
+  std::vector<BitVector> Gen(NumBlocks, BitVector(NumPhis, false));
+  std::vector<BitVector> LiveIn(NumBlocks, BitVector(NumPhis, false));
+  std::vector<BitVector> LiveOut(NumBlocks, BitVector(NumPhis, false));
+  for (unsigned b = 0; b < NumBlocks; ++b) {
+    Gen[b] = RawUse[b];
+    Gen[b].reset(Def[b]);
+  }
+
+  std::deque<unsigned> Worklist;
+  std::vector<char> InQueue(NumBlocks, 1);
+  for (unsigned b = 0; b < NumBlocks; ++b) {
+    Worklist.push_back(b);
+  }
+  while (!Worklist.empty()) {
+    unsigned b = Worklist.front();
+    Worklist.pop_front();
+    InQueue[b] = 0;
+
+    BitVector NewOut(NumPhis, false);
+    for (BasicBlock *Succ : successors(Blocks[b])) {
+      auto It = BlockIndex.find(Succ);
+      if (It != BlockIndex.end()) {
+        NewOut |= LiveIn[It->second];
+      }
+    }
+    BitVector NewIn(Gen[b]);
+    BitVector LiveThrough(NewOut);
+    LiveThrough.reset(Def[b]);
+    NewIn |= LiveThrough;
+
+    if (NewIn != LiveIn[b] || NewOut != LiveOut[b]) {
+      bool InChanged = (NewIn != LiveIn[b]);
+      LiveIn[b] = std::move(NewIn);
+      LiveOut[b] = std::move(NewOut);
+      if (InChanged) {
+        for (BasicBlock *Pred : predecessors(Blocks[b])) {
+          auto It = BlockIndex.find(Pred);
+          if (It != BlockIndex.end() && !InQueue[It->second]) {
+            InQueue[It->second] = 1;
+            Worklist.push_back(It->second);
+          }
+        }
+      }
+    }
+  }
+
+  std::vector<BitVector> EntryLive(NumBlocks, BitVector(NumPhis, false));
+  std::vector<BitVector> TermLive(NumBlocks, BitVector(NumPhis, false));
+  for (unsigned b = 0; b < NumBlocks; ++b) {
+    EntryLive[b] = LiveIn[b];
+    EntryLive[b] |= Def[b];
+    TermLive[b] = LiveOut[b];
+    TermLive[b] |= EdgeUses[b];
+    Instruction *Term = Blocks[b]->getTerminator();
+    if (Term != nullptr) {
+      for (unsigned OpIdx = 0; OpIdx < Term->getNumOperands(); ++OpIdx) {
+        if (auto *VPhi = dyn_cast<PHINode>(Term->getOperand(OpIdx))) {
+          auto It = PhiIndex.find(VPhi);
+          if (It != PhiIndex.end()) {
+            TermLive[b].set(It->second);
+          }
+        }
+      }
+    }
+  }
+
+  // Interference graph among candidate PHIs.
+  std::vector<BitVector> Interfere(NumPhis, BitVector(NumPhis, false));
+  auto AddInterference = [&](unsigned A, unsigned B) {
+    if (A == B)
+      return;
+    if (Interfere[A].test(B))
+      return;
+    Interfere[A].set(B);
+    Interfere[B].set(A);
+  };
+
+  // Any two PHIs simultaneously live at a block entry (including all PHIs
+  // defined in that block) interfere.
+  for (unsigned b = 0; b < NumBlocks; ++b) {
+    const BitVector &Live = EntryLive[b];
+    for (int A = Live.find_first(); A != -1; A = Live.find_next(A)) {
+      for (int B = Live.find_next(A); B != -1; B = Live.find_next(B)) {
+        AddInterference(static_cast<unsigned>(A), static_cast<unsigned>(B));
+      }
+    }
+  }
+
+  // Stores are inserted unconditionally at predecessor terminators. Gather
+  // PHIs receiving a value from each predecessor and add the conflicts needed
+  // to keep at most one shared-slot store per terminator and prevent a store
+  // from clobbering another live member of the same web.
+  std::vector<SmallVector<unsigned, 4>> DestByPred(NumBlocks);
+  for (unsigned i = 0; i < NumPhis; ++i) {
+    PHINode *PN = Phis[i];
+    for (unsigned k = 0; k < PN->getNumIncomingValues(); ++k) {
+      auto It = BlockIndex.find(PN->getIncomingBlock(k));
+      if (It != BlockIndex.end()) {
+        DestByPred[It->second].push_back(i);
+      }
+    }
+  }
+  for (unsigned b = 0; b < NumBlocks; ++b) {
+    auto &Dests = DestByPred[b];
+    if (Dests.empty())
+      continue;
+    // Two different PHIs fed by the same predecessor would both emit a store
+    // at that predecessor's terminator, so never coalesce them.
+    for (unsigned x = 0; x < Dests.size(); ++x) {
+      for (unsigned y = x + 1; y < Dests.size(); ++y) {
+        AddInterference(Dests[x], Dests[y]);
+      }
+    }
+    const BitVector &Live = TermLive[b];
+    for (unsigned Dst : Dests) {
+      PHINode *PN = Phis[Dst];
+      for (unsigned k = 0; k < PN->getNumIncomingValues(); ++k) {
+        if (PN->getIncomingBlock(k) != Blocks[b])
+          continue;
+        Value *V = PN->getIncomingValue(k);
+        if (V == PN)
+          continue; // self-copy: no store emitted
+        unsigned SrcIdx = NumPhis;
+        if (auto *VPhi = dyn_cast<PHINode>(V)) {
+          auto It = PhiIndex.find(VPhi);
+          if (It != PhiIndex.end())
+            SrcIdx = It->second;
+        }
+        for (int P = Live.find_first(); P != -1; P = Live.find_next(P)) {
+          if (static_cast<unsigned>(P) == Dst ||
+              static_cast<unsigned>(P) == SrcIdx)
+            continue;
+          AddInterference(Dst, static_cast<unsigned>(P));
+        }
+      }
+    }
+  }
+
+  // Union-Find over direct PHI-to-PHI copy edges.
+  std::vector<unsigned> Parent(NumPhis);
+  std::vector<unsigned> MinIdx(NumPhis);
+  std::vector<SmallVector<unsigned, 2>> Members(NumPhis);
+  for (unsigned i = 0; i < NumPhis; ++i) {
+    Parent[i] = i;
+    MinIdx[i] = i;
+    Members[i].push_back(i);
+  }
+  auto Find = [&](unsigned X) {
+    unsigned Root = X;
+    while (Parent[Root] != Root)
+      Root = Parent[Root];
+    while (Parent[X] != X) {
+      unsigned Next = Parent[X];
+      Parent[X] = Root;
+      X = Next;
+    }
+    return Root;
+  };
+  auto TryMerge = [&](unsigned A, unsigned B) {
+    unsigned RA = Find(A);
+    unsigned RB = Find(B);
+    if (RA == RB)
+      return;
+    for (unsigned MA : Members[RA]) {
+      for (unsigned MB : Members[RB]) {
+        if (Interfere[MA].test(MB))
+          return;
+        if (Phis[MA]->getType() != Phis[MB]->getType())
+          return;
+        if (CanCoalesce && !CanCoalesce(Phis[MA], Phis[MB]))
+          return;
+      }
+    }
+    if (MinIdx[RB] < MinIdx[RA])
+      std::swap(RA, RB);
+    Parent[RB] = RA;
+    MinIdx[RA] = std::min(MinIdx[RA], MinIdx[RB]);
+    for (unsigned M : Members[RB])
+      Members[RA].push_back(M);
+    Members[RB].clear();
+  };
+
+  for (unsigned Dst = 0; Dst < NumPhis; ++Dst) {
+    PHINode *PN = Phis[Dst];
+    for (unsigned k = 0; k < PN->getNumIncomingValues(); ++k) {
+      auto *SrcPN = dyn_cast<PHINode>(PN->getIncomingValue(k));
+      if (SrcPN == nullptr)
+        continue;
+      auto It = PhiIndex.find(SrcPN);
+      if (It == PhiIndex.end() || It->second == Dst)
+        continue;
+      unsigned Src = It->second;
+      if (PN->getType() != Phis[Src]->getType())
+        continue;
+      TryMerge(Dst, Src);
+    }
+  }
+
+  struct Web {
+    unsigned Rep = 0;
+    SmallVector<unsigned, 4> Members;
+    AllocaInst *Slot = nullptr;
+  };
+  std::vector<Web> Webs;
+  DenseMap<unsigned, unsigned> RootToWeb;
+  std::vector<unsigned> PhiToWeb(NumPhis, 0);
+  for (unsigned i = 0; i < NumPhis; ++i) {
+    unsigned Root = Find(i);
+    auto It = RootToWeb.find(Root);
+    if (It == RootToWeb.end()) {
+      unsigned WIdx = static_cast<unsigned>(Webs.size());
+      RootToWeb[Root] = WIdx;
+      Web W;
+      W.Rep = i;
+      W.Members.push_back(i);
+      Webs.push_back(std::move(W));
+      PhiToWeb[i] = WIdx;
+    } else {
+      Webs[It->second].Members.push_back(i);
+      PhiToWeb[i] = It->second;
+    }
+  }
+
+  // Prefer a short, named PHI as the representative so the shared alloca's
+  // name still maps back to a valid HType entry in demoteSSAFixHT.
+  auto BetterRep = [&](unsigned A, unsigned B) {
+    if (A == B)
+      return false;
+    StringRef NA = Phis[A]->getName();
+    StringRef NB = Phis[B]->getName();
+    if (NA.empty() != NB.empty())
+      return !NA.empty();
+    if (NA.size() != NB.size())
+      return NA.size() < NB.size();
+    if (NA != NB)
+      return NA < NB;
+    return A < B;
+  };
+  for (Web &W : Webs) {
+    unsigned Rep = W.Members.front();
+    for (unsigned M : W.Members) {
+      if (BetterRep(M, Rep))
+        Rep = M;
+    }
+    W.Rep = Rep;
+  }
+
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  std::vector<LoadInst *> Loads(NumPhis, nullptr);
+  for (Web &W : Webs) {
+    PHINode *RepPhi = Phis[W.Rep];
+    W.Slot = new AllocaInst(RepPhi->getType(), DL.getAllocaAddrSpace(), nullptr,
+                            RepPhi->getName() + ".reg2mem",
+                            AllocaInsertionPoint);
+    for (unsigned PhiIdx : W.Members) {
+      PHINode *P = Phis[PhiIdx];
+      BasicBlock::iterator InsertPt = P->getIterator();
+      while (InsertPt != P->getParent()->end() &&
+             (isa<PHINode>(InsertPt) || InsertPt->isEHPad())) {
+        ++InsertPt;
+      }
+      LoadInst *L = new LoadInst(P->getType(), W.Slot,
+                                 P->getName() + ".reload", &*InsertPt);
+      Loads[PhiIdx] = L;
+    }
+  }
+
+  struct IncomingRecord {
+    unsigned Dst;
+    unsigned PredIdx;
+    Value *V;
+  };
+  SmallVector<IncomingRecord, 32> IncomingRecords;
+  DenseMap<std::pair<unsigned, unsigned>, unsigned> WebPredCount;
+  for (unsigned i = 0; i < NumPhis; ++i) {
+    PHINode *PN = Phis[i];
+    unsigned WebId = PhiToWeb[i];
+    for (unsigned k = 0; k < PN->getNumIncomingValues(); ++k) {
+      auto It = BlockIndex.find(PN->getIncomingBlock(k));
+      if (It == BlockIndex.end())
+        continue;
+      IncomingRecords.push_back({i, It->second, PN->getIncomingValue(k)});
+      WebPredCount[{WebId, It->second}] += 1;
+    }
+  }
+
+  // Emit stores before RAUW so that incoming values that are candidate PHIs
+  // are automatically updated to the reloads inserted at their defining block
+  // entry. This preserves parallel-copy semantics (e.g. swaps).
+  for (const IncomingRecord &Rec : IncomingRecords) {
+    PHINode *DstPhi = Phis[Rec.Dst];
+    Value *V = Rec.V;
+    if (V == DstPhi)
+      continue; // self-copy
+    unsigned WebId = PhiToWeb[Rec.Dst];
+    if (auto *VPhi = dyn_cast<PHINode>(V)) {
+      auto It = PhiIndex.find(VPhi);
+      if (It != PhiIndex.end() && PhiToWeb[It->second] == WebId) {
+        // Same web: the shared slot already holds the source value. Only skip
+        // when this predecessor has no other same-web incoming edge.
+        if (WebPredCount.lookup({WebId, Rec.PredIdx}) == 1)
+          continue;
+      }
+    }
+    Web &W = Webs[WebId];
+    new StoreInst(V, W.Slot, Blocks[Rec.PredIdx]->getTerminator());
+  }
+
+  for (unsigned i = 0; i < NumPhis; ++i) {
+    Phis[i]->replaceAllUsesWith(Loads[i]);
+  }
+  for (unsigned i = 0; i < NumPhis; ++i) {
+    Phis[i]->eraseFromParent();
+  }
+
+  for (PHINode *P : SpecialPhiList) {
+    DemotePHIToStack2(P, AllocaInsertionPoint);
+  }
+
+  // Drop reloads that became dead because their only uses were coalesced
+  // copies into the same shared slot.
+  for (LoadInst *L : Loads) {
+    if (L != nullptr && L->use_empty()) {
+      L->eraseFromParent();
+    }
+  }
+  return PreservedAnalyses::none();
 }
 
 namespace {
@@ -560,6 +1016,201 @@ llvm::PreservedAnalyses RetDupPass::run(llvm::Function &F,
     }
   }
   return PreservedAnalyses::none();
+}
+
+namespace {
+
+bool isColdTailTerminator(llvm::Instruction *Term, llvm::BasicBlock *BB) {
+  using namespace llvm;
+  if (isa<UnreachableInst>(Term)) {
+    return true;
+  }
+  auto *BI = dyn_cast<BranchInst>(Term);
+  if (BI == nullptr || !BI->isUnconditional() || BI->getNumSuccessors() != 1) {
+    return false;
+  }
+  BasicBlock *ExitBB = BI->getSuccessor(0);
+  if (ExitBB == nullptr || ExitBB == BB) {
+    return false;
+  }
+  if (!ExitBB->phis().empty()) {
+    return false;
+  }
+  if (!isa<UnreachableInst>(ExitBB->getTerminator())) {
+    return false;
+  }
+  unsigned NonTermCount = 0;
+  for (Instruction &I : *ExitBB) {
+    if (I.isTerminator() || isa<PHINode>(&I)) {
+      continue;
+    }
+    if (++NonTermCount > 2) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool coldTailDefsUsedOutside(llvm::BasicBlock *BB) {
+  using namespace llvm;
+  for (Instruction &I : *BB) {
+    for (User *U : I.users()) {
+      auto *UI = dyn_cast<Instruction>(U);
+      if (UI == nullptr || UI->getParent() != BB) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+llvm::PreservedAnalyses ColdTailDupPass::run(llvm::Function &F,
+                                             llvm::FunctionAnalysisManager &) {
+  using namespace llvm;
+  if (F.empty()) {
+    return PreservedAnalyses::all();
+  }
+
+  bool Changed = false;
+  std::vector<BasicBlock *> Blocks;
+  DenseMap<const BasicBlock *, unsigned> InitialPredCounts;
+  DenseSet<const BasicBlock *> InitialSelfLoops;
+  for (BasicBlock &BB : F) {
+    Blocks.push_back(&BB);
+    SmallPtrSet<BasicBlock *, 8> UniquePreds;
+    for (BasicBlock *Pred : predecessors(&BB)) {
+      UniquePreds.insert(Pred);
+      if (Pred == &BB) {
+        InitialSelfLoops.insert(&BB);
+      }
+    }
+    InitialPredCounts[&BB] = static_cast<unsigned>(UniquePreds.size());
+  }
+
+  for (BasicBlock *B : Blocks) {
+    if (B->isEntryBlock()) {
+      continue;
+    }
+    if (InitialSelfLoops.contains(B)) {
+      continue;
+    }
+    unsigned InitialPreds = InitialPredCounts.lookup(B);
+    if (InitialPreds < 2 || InitialPreds > 6) {
+      continue;
+    }
+
+    SmallVector<BasicBlock *, 8> Preds;
+    SmallPtrSet<BasicBlock *, 8> Seen;
+    bool Rejected = false;
+    for (BasicBlock *Pred : predecessors(B)) {
+      if (Pred == B) {
+        Rejected = true; // self-loop
+        break;
+      }
+      if (Seen.insert(Pred).second) {
+        Preds.push_back(Pred);
+        if (Preds.size() > 6) {
+          Rejected = true;
+          break;
+        }
+      }
+    }
+    if (Rejected || Preds.size() < 2) {
+      continue;
+    }
+
+    if (!isColdTailTerminator(B->getTerminator(), B)) {
+      continue;
+    }
+
+    unsigned NonPhiCount = 0;
+    for (Instruction &I : *B) {
+      if (isa<PHINode>(&I) || I.isTerminator()) {
+        continue;
+      }
+      if (++NonPhiCount > 8) {
+        Rejected = true;
+        break;
+      }
+    }
+    if (Rejected) {
+      continue;
+    }
+
+    if (coldTailDefsUsedOutside(B)) {
+      continue;
+    }
+
+    // Duplicate PHIs cannot be mapped to a single incoming value per
+    // predecessor when a successor edge is repeated.
+    bool BadPhiShape = false;
+    for (PHINode &PN : B->phis()) {
+      if (PN.getNumIncomingValues() != Preds.size()) {
+        BadPhiShape = true;
+        break;
+      }
+      SmallPtrSet<BasicBlock *, 8> IncomingBlocks;
+      for (unsigned k = 0; k < PN.getNumIncomingValues(); ++k) {
+        if (!IncomingBlocks.insert(PN.getIncomingBlock(k)).second) {
+          BadPhiShape = true;
+          break;
+        }
+      }
+      if (BadPhiShape) {
+        break;
+      }
+    }
+    if (BadPhiShape) {
+      continue;
+    }
+
+    for (BasicBlock *Pred : Preds) {
+      ValueToValueMapTy VMap;
+      for (PHINode &PN : B->phis()) {
+        VMap[&PN] = PN.getIncomingValueForBlock(Pred);
+      }
+
+      if (Pred->getSingleSuccessor() == B) {
+        Instruction *PredTerm = Pred->getTerminator();
+        for (Instruction &I : *B) {
+          if (isa<PHINode>(&I)) {
+            continue;
+          }
+          Instruction *NewI = I.clone();
+          RemapInstruction(NewI, VMap,
+                           RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+          VMap[&I] = NewI;
+          NewI->insertBefore(PredTerm);
+        }
+        B->removePredecessor(Pred, true);
+        PredTerm->eraseFromParent();
+      } else {
+        BasicBlock *NewBB =
+            BasicBlock::Create(F.getContext(), B->getName() + "_dup", &F, B);
+        for (Instruction &I : *B) {
+          if (isa<PHINode>(&I)) {
+            continue;
+          }
+          Instruction *NewI = I.clone();
+          RemapInstruction(NewI, VMap,
+                           RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+          VMap[&I] = NewI;
+          NewI->insertInto(NewBB, NewBB->end());
+        }
+        B->removePredecessor(Pred, true);
+        Pred->getTerminator()->replaceSuccessorWith(B, NewBB);
+      }
+      Changed = true;
+    }
+
+    if (B->hasNPredecessors(0)) {
+      B->dropAllReferences();
+      B->eraseFromParent();
+    }
+  }
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
 } // namespace notdec::llvm2c
