@@ -46,17 +46,16 @@ IdentifierNamer &SAFuncContext::getIdentifierNamer() {
 clang::Expr *SAFuncContext::cacheExpr(llvm::Instruction &Inst,
                                       clang::Expr *Expr, CFGBlock &block,
                                       QualType Ty, std::optional<size_t> Slot) {
-  // Create a local variable for it, in order to be faithful to the IR.
-  auto Name = getIdentifierNamer().getTempName(Inst);
-
-  llvm::SmallString<128> Buf;
-  clang::IdentifierInfo *II2 = getIdentifierInfo(Name);
   if (Ty.isNull()) {
     Ty = toLValueType(getASTContext(), Expr->getType());
   }
   if (Ty->canDecayToPointerType()) {
     Ty = Ctx.getASTContext().getDecayedType(Ty);
   }
+
+  // Create a local variable for it, in order to be faithful to the IR.
+  auto Name = getIdentifierNamer().getTempName(Inst, Ty);
+  clang::IdentifierInfo *II2 = getIdentifierInfo(Name);
 
   if (Ty->isArrayType()) {
     llvm::errs() << "here\n";
@@ -276,6 +275,7 @@ void SAFuncContext::run() {
   // will not run over declaration
   assert(!Func.isDeclaration());
   Ctx.getIdentifierNamer().clearFuncCount();
+  Ctx.getIdentifierNamer().reserveFunctionNames(Func);
   auto PrevFD = Ctx.getFunctionDecl(Func);
   assert(PrevFD != nullptr && "SAFuncContext::run: FunctionDecl is null, not "
                               "created by `SAContext::createDecls`?");

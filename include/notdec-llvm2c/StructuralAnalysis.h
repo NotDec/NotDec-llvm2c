@@ -77,6 +77,20 @@ struct IdentifierNamer {
   unsigned int GlobCount = 0;
   unsigned int TempCount = 0;
   unsigned int ArgCount = 0;
+  // 短名规范化按恢复的 C 类型分类计数，每函数 clearFuncCount() 重置。
+  unsigned int CharPtrCount = 0;
+  unsigned int PtrCount = 0;
+  unsigned int BufCount = 0;
+  unsigned int FloatCount = 0;
+  unsigned int ScalarCount = 0;
+  // true 时保留 IR 原始名字（--preserve-ir-names 调试开关）。
+  bool PreserveIRNames = false;
+  // 当前函数内已占用的 C 标识符：语义名 + 已分配的自动短名。
+  llvm::StringSet<> UsedNames;
+
+  void setPreserveIRNames(bool Preserve) { PreserveIRNames = Preserve; }
+  bool preserveIRNames() const { return PreserveIRNames; }
+
   llvm::StringRef getBlockName(llvm::BasicBlock &Val, unsigned int id) {
     return getValueName(Val, "block_", id);
   }
@@ -89,16 +103,21 @@ struct IdentifierNamer {
   llvm::StringRef getStructName(llvm::StructType &Ty) {
     return getTypeName(Ty, "struct_", StructCount);
   }
-  llvm::StringRef getTempName(llvm::Value &Val) {
-    return getValueName(Val, "temp_", TempCount);
-  }
-  llvm::StringRef getArgName(llvm::Value &Val) {
-    return getValueName(Val, "arg_", ArgCount);
-  }
+  llvm::StringRef getTempName(llvm::Value &Val,
+                              clang::QualType Ty = clang::QualType());
+  llvm::StringRef getArgName(llvm::Value &Val);
+  // 预登记函数内非噪声语义名，让自动短名避开它们。
+  void reserveFunctionNames(llvm::Function &F);
   // clear arg count and temp count
   void clearFuncCount() {
     ArgCount = 0;
     TempCount = 0;
+    CharPtrCount = 0;
+    PtrCount = 0;
+    BufCount = 0;
+    FloatCount = 0;
+    ScalarCount = 0;
+    UsedNames.clear();
   }
   // Currently LLVM field has no name
   llvm::StringRef getFieldName(unsigned int id) {
@@ -113,6 +132,7 @@ protected:
                               unsigned int &id);
   llvm::StringRef getValueName(llvm::Value &Val, const char *prefix,
                                unsigned int &id);
+  llvm::StringRef getShortName(const char *Prefix, unsigned int &Counter);
   void escapeBuf();
   bool isAllUnderline() {
     for (auto c : Buf) {
@@ -571,6 +591,7 @@ public:
         TB(getASTContext(), VN, *Names, AM, CT, M.getDataLayout()),
         EB(*this, getASTContext(), TB), Diags(Diags) {
     TB.setDiagnostics(&this->Diags);
+    VN.setPreserveIRNames(this->opts.preserve_ir_names);
   }
   CodegenDiagnostics &getDiagnostics() { return Diags; }
   void createDecls();
@@ -728,8 +749,9 @@ public:
   void visitPHINode(llvm::PHINode &I) {
     if (FCtx.getOpts().sailrDephicationMode ==
         SAILRDephicationMode::AngrSharedDephication) {
-      auto II = FCtx.getIdentifierInfo(FCtx.getIdentifierNamer().getTempName(I));
       auto Ty = FCtx.getTypeBuilder().getType(&I);
+      auto II = FCtx.getIdentifierInfo(
+          FCtx.getIdentifierNamer().getTempName(I, Ty));
       clang::VarDecl *VD = clang::VarDecl::Create(
           Ctx, FCtx.getFunctionDecl(), clang::SourceLocation(),
           clang::SourceLocation(), II, Ty, nullptr, clang::SC_None);

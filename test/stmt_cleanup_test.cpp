@@ -10,6 +10,7 @@
 
 #include "notdec-llvm2c/Interface.h"
 #include "notdec-llvm2c/ASTPrinter/StmtPrinter.h"
+#include "notdec-llvm2c/StructuralAnalysis.h"
 #include "notdec-llvm2c/Utils.h"
 
 #include <cassert>
@@ -28,6 +29,7 @@
 #include <clang/AST/Decl.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/Stmt.h>
+#include <clang/AST/Type.h>
 #include <clang/Basic/SourceLocation.h>
 #include <clang/Frontend/ASTUnit.h>
 #include <clang/Frontend/PCHContainerOperations.h>
@@ -271,7 +273,8 @@ std::unique_ptr<llvm::Module> makeDoWhileModule(llvm::LLVMContext &Ctx) {
 
 std::string decompile(llvm::Module &M, bool FilterUnused,
                       const std::string &Path,
-                      const char *Structurer = "structured-phoenix") {
+                      const char *Structurer = "structured-phoenix",
+                      bool PreserveIRNames = false) {
   llvm::LoopAnalysisManager LAM;
   llvm::FunctionAnalysisManager FAM;
   llvm::CGSCCAnalysisManager CGAM;
@@ -297,6 +300,7 @@ std::string decompile(llvm::Module &M, bool FilterUnused,
   llvm2c::Options Opts;
   Opts.structurer = Structurer;
   Opts.filterUnusedDefinitions = FilterUnused;
+  Opts.preserve_ir_names = PreserveIRNames;
   llvm2c::decompileModule(M, MAM, Out, std::move(Opts), nullptr);
   Out.flush();
   Out.close();
@@ -867,6 +871,205 @@ void testMvDuplicateLabelRegression() {
   std::remove(Path.c_str());
 }
 
+void testIdentifierNamerShortNames() {
+  AstCleanupFixture F;
+  clang::ASTContext &Ctx = F.Ctx();
+  clang::QualType CharPtrTy = Ctx.getPointerType(Ctx.CharTy);
+  clang::QualType IntPtrTy = Ctx.getPointerType(Ctx.IntTy);
+  clang::QualType ArrayTy = Ctx.getConstantArrayType(
+      Ctx.CharTy, llvm::APInt(64, 24), nullptr,
+      clang::ArraySizeModifier::Normal, 0);
+
+  llvm::LLVMContext LC;
+  llvm::Module M("namer-test", LC);
+  auto *I64 = llvm::Type::getInt64Ty(LC);
+  auto *FnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(LC),
+                                       {I64, I64, I64}, false);
+  auto *Fn = llvm::Function::Create(FnTy, llvm::GlobalValue::ExternalLinkage,
+                                    "namer_fn", M);
+  llvm::Argument *Arg0 = Fn->getArg(0);
+  llvm::Argument *Arg1 = Fn->getArg(1);
+  llvm::Argument *Arg2 = Fn->getArg(2);
+  Arg0->setName("RDI.arg");
+  Arg1->setName("RSI.arg");
+
+  auto *Entry = llvm::BasicBlock::Create(LC, "entry", Fn);
+  llvm::IRBuilder<> B(Entry);
+  llvm::Value *VCoal =
+      B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 0), "RBP.coalesced_ssa");
+  llvm::Value *VUnique =
+      B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 1), "unique_df00_821");
+  llvm::Value *VRange = B.CreateAdd(
+      Arg0, llvm::ConstantInt::get(I64, 2), "RCX.range_summary_ssa1435");
+  llvm::Value *VStack = B.CreateAlloca(
+      llvm::ArrayType::get(llvm::Type::getInt8Ty(LC), 8), nullptr,
+      "notdec_stack.native");
+  llvm::Value *VRam =
+      B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 3), "ram_a040_2");
+  llvm::Value *VFloat =
+      B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 4), "unique_de00_4");
+  llvm::Value *VSemCount =
+      B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 5), "count");
+  llvm::Value *VSemFp =
+      B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 6), "fp");
+  llvm::Value *VSemP0 =
+      B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 7), "p0");
+  llvm::Value *VUnnamed = B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 8));
+  B.CreateRetVoid();
+
+  llvm2c::IdentifierNamer N;
+  N.clearFuncCount();
+  check("namer: RDI.arg -> arg0", N.getArgName(*Arg0) == "arg0");
+  check("namer: RSI.arg -> arg1", N.getArgName(*Arg1) == "arg1");
+  check("namer: unnamed arg index 2 -> arg2",
+        N.getArgName(*Arg2) == "arg2");
+
+  N.clearFuncCount();
+  check("namer: RBP.coalesced_ssa pointer -> p0",
+        N.getTempName(*VCoal, IntPtrTy) == "p0");
+  check("namer: unique_df00_821 char* -> s0",
+        N.getTempName(*VUnique, CharPtrTy) == "s0");
+  check("namer: RCX.range_summary_ssa1435 int -> v0",
+        N.getTempName(*VRange, Ctx.IntTy) == "v0");
+  check("namer: notdec_stack.native array -> buf0",
+        N.getTempName(*VStack, ArrayTy) == "buf0");
+  check("namer: ram_a040_2 char* -> s1",
+        N.getTempName(*VRam, CharPtrTy) == "s1");
+  check("namer: unique_de00_4 float -> f0",
+        N.getTempName(*VFloat, Ctx.FloatTy) == "f0");
+  check("namer: unnamed char* -> s2",
+        N.getTempName(*VUnnamed, CharPtrTy) == "s2");
+
+  N.clearFuncCount();
+  check("namer: semantic count kept",
+        N.getTempName(*VSemCount, Ctx.IntTy) == "count");
+  check("namer: semantic fp kept",
+        N.getTempName(*VSemFp, IntPtrTy) == "fp");
+  check("namer: semantic p0 kept",
+        N.getTempName(*VSemP0, Ctx.IntTy) == "p0");
+  check("namer: generated p1 avoids semantic p0",
+        N.getTempName(*VCoal, IntPtrTy) == "p1");
+
+  N.clearFuncCount();
+  N.reserveFunctionNames(*Fn);
+  check("namer: reservation avoids semantic p0 -> p1",
+        N.getTempName(*VCoal, IntPtrTy) == "p1");
+  check("namer: reserved semantic count kept",
+        N.getTempName(*VSemCount, Ctx.IntTy) == "count");
+
+  N.setPreserveIRNames(true);
+  N.clearFuncCount();
+  check("namer preserve: RDI.arg -> RDI_arg",
+        N.getArgName(*Arg0) == "RDI_arg");
+  check("namer preserve: unique_df00_821 kept",
+        N.getTempName(*VUnique, CharPtrTy) == "unique_df00_821");
+  check("namer preserve: RBP.coalesced_ssa kept",
+        N.getTempName(*VCoal, IntPtrTy) == "RBP_coalesced_ssa");
+  check("namer preserve: range_summary_ssa kept",
+        N.getTempName(*VRange, Ctx.IntTy) == "RCX_range_summary_ssa1435");
+  check("namer preserve: notdec_stack.native kept",
+        N.getTempName(*VStack, ArrayTy) == "notdec_stack_native");
+  N.setPreserveIRNames(false);
+}
+
+constexpr const char *ShortNamePipelineIr = R"IR(
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+
+define internal i64 @noise_func(i64 %RDI.arg, i64 %RSI.arg) {
+entry:
+  %notdec_stack.native = alloca [8 x i8], align 8
+  %unique_df00_821 = alloca i64, align 8
+  %RBP.coalesced_ssa = alloca i64, align 8
+  %count = alloca i64, align 8
+  %fp = alloca i64, align 8
+  %p0 = alloca i64, align 8
+  store i64 0, ptr %notdec_stack.native, align 8
+  store i64 %RDI.arg, ptr %unique_df00_821, align 8
+  store i64 %RSI.arg, ptr %RBP.coalesced_ssa, align 8
+  %v1 = load i64, ptr %unique_df00_821, align 8
+  %v2 = load i64, ptr %RBP.coalesced_ssa, align 8
+  store i64 %v1, ptr %count, align 8
+  store i64 %v2, ptr %fp, align 8
+  store i64 %v1, ptr %p0, align 8
+  %sum = add i64 %v1, %v2
+  ret i64 %sum
+}
+)IR";
+
+unsigned countSignatureWithNames(const std::string &C, const char *FuncName,
+                                 const char *NameA, const char *NameB) {
+  unsigned Count = 0;
+  for (const std::string &Line : trimmedLines(C)) {
+    if (Line.find(FuncName) == std::string::npos) {
+      continue;
+    }
+    if (Line.find(';') == std::string::npos &&
+        Line.find('{') == std::string::npos) {
+      continue;
+    }
+    if (Line.find(NameA) != std::string::npos &&
+        Line.find(NameB) != std::string::npos) {
+      ++Count;
+    }
+  }
+  return Count;
+}
+
+void testShortNamePipeline() {
+  llvm::LLVMContext Ctx;
+  std::unique_ptr<llvm::Module> M = parseIrString(ShortNamePipelineIr, Ctx);
+  check("short pipeline: IR parses", M != nullptr);
+  if (M == nullptr) {
+    return;
+  }
+  std::string Path = tempPath(".c");
+  std::string C = decompile(*M, false, Path, "structured-phoenix", false);
+  check("short pipeline: output non-empty", !C.empty());
+  check("short pipeline: decl and def share arg0/arg1",
+        countSignatureWithNames(C, "noise_func", "arg0", "arg1") >= 2);
+  check("short pipeline: IR noise names gone",
+        C.find("RDI_arg") == std::string::npos &&
+            C.find("RSI_arg") == std::string::npos &&
+            C.find("unique_df00_821") == std::string::npos &&
+            C.find("RBP_coalesced_ssa") == std::string::npos &&
+            C.find("notdec_stack_native") == std::string::npos);
+  check("short pipeline: semantic names kept",
+        C.find("count;") != std::string::npos &&
+            C.find("fp;") != std::string::npos &&
+            C.find("p0;") != std::string::npos);
+  check("short pipeline: generated short names present",
+        C.find("buf0") != std::string::npos &&
+            C.find("v0") != std::string::npos);
+  check("short pipeline: clang syntax ok",
+        clangSyntaxOk(Path, "short name pipeline"));
+  std::remove(Path.c_str());
+}
+
+void testPreserveIRNamesPipeline() {
+  llvm::LLVMContext Ctx;
+  std::unique_ptr<llvm::Module> M = parseIrString(ShortNamePipelineIr, Ctx);
+  check("preserve pipeline: IR parses", M != nullptr);
+  if (M == nullptr) {
+    return;
+  }
+  std::string Path = tempPath(".c");
+  std::string C = decompile(*M, false, Path, "structured-phoenix", true);
+  check("preserve pipeline: output non-empty", !C.empty());
+  check("preserve pipeline: decl and def share RDI_arg/RSI_arg",
+        countSignatureWithNames(C, "noise_func", "RDI_arg", "RSI_arg") >= 2);
+  check("preserve pipeline: IR variable names kept",
+        C.find("unique_df00_821") != std::string::npos &&
+            C.find("RBP_coalesced_ssa") != std::string::npos &&
+            C.find("notdec_stack_native") != std::string::npos);
+  check("preserve pipeline: no short arg names",
+        C.find("arg0") == std::string::npos &&
+            C.find("arg1") == std::string::npos);
+  check("preserve pipeline: clang syntax ok",
+        clangSyntaxOk(Path, "preserve IR names pipeline"));
+  std::remove(Path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -880,6 +1083,9 @@ int main() {
   testDeadLabelCleanupCountsGotos();
   testPwdLabelRegression();
   testMvDuplicateLabelRegression();
+  testIdentifierNamerShortNames();
+  testShortNamePipeline();
+  testPreserveIRNamesPipeline();
   llvm::errs() << "stmt-cleanup-test: " << Passed << " checks passed\n";
   return 0;
 }

@@ -50,6 +50,8 @@ struct Options {
   // strict=true 保留旧的 abort/assert 语义：不支持的构造直接中断，用于回归
   // 测试确认降级路径没有掩盖新问题。默认 best-effort：降级 + 诊断。
   bool strict = false;
+  // 调试开关：保留 IR 原始变量/参数名，关闭短名规范化。
+  bool preserve_ir_names = false;
 };
 
 // 后端输入。把 IR、恢复类型和选项打包成一个显式请求，替代"参数列表 + 全局

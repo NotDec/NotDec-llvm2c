@@ -196,7 +196,6 @@ void CFGBuilder::visitAllocaInst(llvm::AllocaInst &I) {
       return;
     }
     // create a local variable
-    auto II = FCtx.getIdentifierInfo(FCtx.getIdentifierNamer().getTempName(I));
     auto PTy = FCtx.getTypeBuilder().getType(&I);
 
     // for array type, we do not need to get pointee type.
@@ -214,6 +213,9 @@ void CFGBuilder::visitAllocaInst(llvm::AllocaInst &I) {
           FCtx.getFunction().getName(), llvmObjToString(&I),
           "alloca with unknown pointee type lowered to a byte buffer");
     }
+
+    auto II = FCtx.getIdentifierInfo(
+        FCtx.getIdentifierNamer().getTempName(I, VDTy));
 
     // TODO: ensure that type size is the same to ensure semantic.
     clang::VarDecl *VD = clang::VarDecl::Create(
@@ -820,7 +822,8 @@ clang::Expr *materializeAggregateCallField(clang::ASTContext &Ctx,
   }
 
   if (llvm::isa<clang::CallExpr>(Base)) {
-    auto II = FCtx.getIdentifierInfo(FCtx.getIdentifierNamer().getTempName(Call));
+    auto II = FCtx.getIdentifierInfo(
+        FCtx.getIdentifierNamer().getTempName(Call, StructQTy));
     auto *VD = clang::VarDecl::Create(
         Ctx, FCtx.getFunctionDecl(), clang::SourceLocation(),
         clang::SourceLocation(), II, StructQTy, nullptr, clang::SC_None);

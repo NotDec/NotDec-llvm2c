@@ -424,6 +424,7 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
 }
 
 void SAContext::createDecls() {
+  getIdentifierNamer().setPreserveIRNames(getOpts().preserve_ir_names);
   // visit all record definitions
   for (llvm::StructType *Ty : M.getIdentifiedStructTypes()) {
     // 之前这里无条件 errs() 一行 "Creating struct: ..."，交互循环每次重跑都会
@@ -450,6 +451,7 @@ void SAContext::createDecls() {
       continue;
     }
     getIdentifierNamer().clearFuncCount();
+    getIdentifierNamer().reserveFunctionNames(F);
     // llvm::errs() << "SAContext: Declare Function: " << F.getName() << "\n";
 
     // create function decl
