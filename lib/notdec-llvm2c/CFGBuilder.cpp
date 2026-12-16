@@ -7,7 +7,9 @@
 #include "notdec-llvm2c/StructuralAnalysis.h"
 
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <clang/AST/Expr.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Operator.h>
@@ -489,96 +491,133 @@ LoadExprCreater::LoadExprCreater(size_t Ind, SAFuncContext &FCtx, CFGBlock &Blk,
   assert(Ind < Blk.size());
 }
 
+namespace {
+
+// Checks whether the value loaded by L is still valid at InsertLoc (just
+// before InsertLoc). We scan backwards from InsertLoc along predecessor edges
+// and stop at L (the load itself is before InsertLoc on that path) or at any
+// MemoryDef that may clobber L's location.
+bool isLoadUnclobberedBefore(const llvm::LoadInst &L,
+                             llvm::Instruction *InsertLoc,
+                             SAFuncContext &FCtx) {
+  if (&L == InsertLoc) {
+    return true;
+  }
+  if (L.isVolatile()) {
+    return false;
+  }
+  auto &MSSAR =
+      FCtx.getFAM().getResult<llvm::MemorySSAAnalysis>(FCtx.getFunction());
+  auto &MSSA = MSSAR.getMSSA();
+  auto Walker = MSSA.getWalker();
+  llvm::MemoryLocation Loc = llvm::MemoryLocation::get(&L);
+
+  auto ClobbersLoc = [&](llvm::MemoryAccess *MA) {
+    if (!llvm::isa<llvm::MemoryDef>(MA)) {
+      return false;
+    }
+    // The location-aware overload returns the starting MemoryDef itself when
+    // it may clobber Loc, otherwise it skips non-aliasing defs.
+    return Walker->getClobberingMemoryAccess(MA, Loc) == MA;
+  };
+
+  struct ScanPos {
+    llvm::BasicBlock *BB;
+    llvm::Instruction *StopBefore; // nullptr scans from the block end.
+  };
+  llvm::SmallVector<ScanPos, 16> Worklist;
+  Worklist.push_back({InsertLoc->getParent(), InsertLoc});
+  llvm::SmallPtrSet<llvm::BasicBlock *, 16> FullyScanned;
+  bool SawLoad = false;
+
+  while (!Worklist.empty()) {
+    ScanPos Pos = Worklist.pop_back_val();
+    llvm::BasicBlock *BB = Pos.BB;
+    if (Pos.StopBefore == nullptr && !FullyScanned.insert(BB).second) {
+      continue;
+    }
+    auto It =
+        Pos.StopBefore != nullptr ? Pos.StopBefore->getIterator() : BB->end();
+    bool ReachedLoad = false;
+    while (It != BB->begin()) {
+      --It;
+      llvm::Instruction *Inst = &*It;
+      if (Inst == &L) {
+        ReachedLoad = true;
+        SawLoad = true;
+        break;
+      }
+      llvm::MemoryAccess *MA = MSSA.getMemoryAccess(Inst);
+      if (MA != nullptr && ClobbersLoc(MA)) {
+        return false;
+      }
+    }
+    if (ReachedLoad) {
+      continue;
+    }
+    if (llvm::pred_empty(BB)) {
+      // A backward path reached the entry without seeing L, so L does not
+      // dominate InsertLoc. Do not clone the load there.
+      return false;
+    }
+    for (llvm::BasicBlock *Pred : llvm::predecessors(BB)) {
+      Worklist.push_back({Pred, nullptr});
+    }
+  }
+  return SawLoad;
+}
+
+} // namespace
+
 // Checks if this->Load can be moved before InsertLoc
 bool LoadExprCreater::canClone(llvm::Instruction *InsertLoc) {
   if (&this->Load == InsertLoc) {
     return true;
   }
-  if (this->Load.isVolatile()) {
+  if (!isLoadUnclobberedBefore(this->Load, InsertLoc, FCtx)) {
     return false;
   }
-  // 获得MemorySSA，然后分析
-  auto &MSSAR =
-      FCtx.getFAM().getResult<llvm::MemorySSAAnalysis>(FCtx.getFunction());
-  auto &MSSA = MSSAR.getMSSA();
-  auto &DT =
-      FCtx.getFAM().getResult<llvm::DominatorTreeAnalysis>(FCtx.getFunction());
-  // MSSA.ensureOptimizedUses();
-  auto Walker = MSSA.getWalker();
 
-  llvm::MemoryLocation Loc = llvm::MemoryLocation::get(&Load);
-
-  llvm::MemoryUse *LoadMU = cast<llvm::MemoryUse>(MSSA.getMemoryAccess(&Load));
-  llvm::MemoryAccess *UserMA = nullptr;
-  // Because we insert before, we do not need to consider it.
-  // auto UserMA1 = MSSA.getMemoryAccess(InsertLoc);
-  // if (UserMA1 && !isa<llvm::MemoryUse>(UserMA1)) {
-  //   UserMA = UserMA1;
-  // }
-  // Walk backward to find the most recent memory access (non-MemoryUse) in the
-  // block. Because getClobberingMemoryAccess assert arg is not MemoryUse.
-  llvm::BasicBlock *BB = InsertLoc->getParent();
-  auto It = InsertLoc->getIterator();
-  while (UserMA == nullptr) {
-    while (It != BB->begin()) {
-      --It;
-      // if we met the load inst without any memory def in the middle.
-      if (&*It == &this->Load) {
-        return true;
-      }
-      auto UserMA1 = MSSA.getMemoryAccess(&*It);
-      if (UserMA1 && !isa<llvm::MemoryUse>(UserMA1)) {
-        UserMA = UserMA1;
-      }
-      if (UserMA)
-        break;
+  // Cloning this load also recomputes the C expression for its pointer
+  // operand. If that address DAG contains another load that is clobbered
+  // before InsertLoc, recomputing the address would read the updated value
+  // (e.g. the loop-carried RBP reload after its reg2mem slot is stored).
+  // Walk the pointer operand DAG conservatively; PHIs and calls are already
+  // materialized separately, so do not follow across them.
+  constexpr unsigned MaxAddressDAGNodes = 256;
+  llvm::SmallPtrSet<const llvm::Value *, 32> Visited;
+  llvm::SmallVector<const llvm::Value *, 32> Worklist;
+  Worklist.push_back(this->Load.getPointerOperand());
+  while (!Worklist.empty()) {
+    const llvm::Value *V = Worklist.pop_back_val();
+    if (V == nullptr || !Visited.insert(V).second) {
+      continue;
     }
-    // If still nullptr, get for the block (if any)
-    if (!UserMA) {
-      UserMA = MSSA.getMemoryAccess(BB);
+    if (Visited.size() > MaxAddressDAGNodes) {
+      return false;
     }
-    // If still nullptr, get from only dominator
-    if (!UserMA) {
-      if (auto Pred = BB->getSinglePredecessor()) {
-        BB = Pred;
-        It = Pred->end();
+    if (auto *DepLoad = llvm::dyn_cast<llvm::LoadInst>(V)) {
+      if (!isLoadUnclobberedBefore(*DepLoad, InsertLoc, FCtx)) {
+        return false;
+      }
+    }
+    auto *Inst = llvm::dyn_cast<llvm::Instruction>(V);
+    if (Inst == nullptr) {
+      continue;
+    }
+    if (llvm::isa<llvm::PHINode>(Inst) || llvm::isa<llvm::CallBase>(Inst) ||
+        llvm::isa<llvm::InvokeInst>(Inst)) {
+      continue;
+    }
+    for (const llvm::Value *Op : Inst->operands()) {
+      if (Op == nullptr || llvm::isa<llvm::Constant>(Op) ||
+          llvm::isa<llvm::Argument>(Op)) {
         continue;
       }
+      Worklist.push_back(Op);
     }
-    // If still nullptr, walk to direct dominator
-    if (!UserMA) {
-      auto *BBNode = DT.getNode(BB);
-      if (BBNode) {
-        auto *IDomNode = BBNode->getIDom();
-        if (IDomNode) {
-          auto *ImmediateDominator = IDomNode->getBlock();
-          BB = ImmediateDominator;
-          It = ImmediateDominator->end();
-          continue;
-        }
-      }
-    }
-    if (UserMA) {
-      break;
-    }
-    if (UserMA == nullptr) {
-      llvm::errs() << "Cannot find memory SSA for this inst!\n";
-      MemorySSAAnnotatedWriter MSSAW(&MSSA);
-      BB->getParent()->print(llvm::errs(), &MSSAW);
-      llvm::errs() << "We are checking if " << this->Load
-                   << " can be moved before " << *InsertLoc << "!\n";
-    }
-    assert(UserMA != nullptr);
   }
-  // auto *UserMU = dyn_cast<llvm::MemoryUse>(UserMA);
-  llvm::MemoryAccess *DefAtLoad = Walker->getClobberingMemoryAccess(LoadMU);
-  llvm::MemoryAccess *DefAtUser =
-      Walker->getClobberingMemoryAccess(UserMA, Loc);
-  if (DefAtLoad == DefAtUser) {
-    return true; // Good to reuse
-  } else {
-    return false; // Value updated! Cannot reuse.
-  }
+  return true;
 }
 
 clang::Expr *LoadExprCreater::getSafeExpr() {

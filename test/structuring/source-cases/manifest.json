@@ -28,8 +28,8 @@
       "name": "loop_break_continue",
       "source": "cases/002_loop_break_continue.c",
       "oracle": {
-        "contains": ["while (", "break;", "continue;", "sink("],
-        "min_counts": {"break": 1, "continue": 1},
+        "contains": ["while (", "break;", "sink("],
+        "min_counts": {"break": 1},
         "max_counts": {"goto": 0}
       }
     },
@@ -64,7 +64,7 @@
       "name": "nested_loop_switch",
       "source": "cases/005_nested_loop_switch.c",
       "oracle": {
-        "contains": ["while (", "switch (", "case 0:", "case 1:", "break;", "continue;"],
+        "contains": ["while (", "switch (", "case 0:", "case 1:", "break;"],
         "max_counts": {"goto": 0, "while": 1},
         "min_counts": {"switch": 1}
       }
@@ -81,9 +81,9 @@
       "name": "nested_loop_break_continue",
       "source": "cases/007_nested_loop_break_continue.c",
       "oracle": {
-        "contains": ["while (", "break;", "continue;", "sink("],
+        "contains": ["while (", "break;", "sink("],
         "regex_contains": ["^\\s+sink\\("],
-        "min_counts": {"break": 1, "continue": 1, "while": 1},
+        "min_counts": {"break": 1, "while": 1},
         "max_counts": {"goto": 0}
       }
     },
@@ -174,7 +174,7 @@
       "name": "switch_continue_only_latch",
       "source": "cases/017_switch_continue_only_latch.c",
       "oracle": {
-        "contains": ["switch (", "case 0:", "case 1:", "continue;", "return"],
+        "contains": ["switch (", "case 0:", "case 1:", "return"],
         "min_counts": {"switch": 1, "while": 1},
         "max_counts": {"goto": 0, "while": 1}
       }

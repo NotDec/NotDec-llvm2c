@@ -2162,7 +2162,8 @@ bool shouldAppendVirtualFallbackTransfer(const StructuredCFG &Cfg,
 void appendFallbackNode(const StructuredCFG &Cfg, const MutableRegionNode &Node,
                         const std::vector<VirtualEdge> &VirtualEdges,
                         const Region &R, StructuredNode &Root,
-                        StructuredTree &Tree) {
+                        StructuredTree &Tree,
+                        bool SuppressTailBranch = false) {
   if (Node.StructuredRoot != InvalidNodeId) {
     Root.Children.push_back(Node.StructuredRoot);
     if (Node.Blocks.empty()) {
@@ -2170,6 +2171,9 @@ void appendFallbackNode(const StructuredCFG &Cfg, const MutableRegionNode &Node,
     }
     const CFGBlock *Tail = Cfg.getBlock(Node.TailBlock);
     if (Tail == nullptr) {
+      return;
+    }
+    if (SuppressTailBranch) {
       return;
     }
     // The root may already render the tail's branch as an If (a terminal-arm
@@ -2201,6 +2205,9 @@ void appendFallbackNode(const StructuredCFG &Cfg, const MutableRegionNode &Node,
   }
   const CFGBlock *Tail = Cfg.getBlock(Node.TailBlock);
   if (Tail == nullptr) {
+    return;
+  }
+  if (SuppressTailBranch) {
     return;
   }
 
@@ -3949,8 +3956,11 @@ bool makeGraphDoWhileLoop(const StructuredCFG &Cfg,
   for (GraphNodeId Id : Members) {
     const MutableRegionNode *Node = Graph.getNode(Id);
     if (Node != nullptr) {
+      // The latch branch is rendered as the do-while condition; omitting its
+      // fallback If avoids emitting a duplicate `if (cond) break; else
+      // continue;` at the end of the loop body.
       appendFallbackNode(Cfg, *Node, EmptyVirtualEdges, LoopRegion, Body,
-                         Tree);
+                         Tree, Id == LatchId);
     }
   }
 
