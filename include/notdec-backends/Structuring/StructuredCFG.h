@@ -422,6 +422,12 @@ struct StructuredNode {
   // Keep the default edge target in the tree so renderers do not have to guess
   // it from the original shared CFG block.
   BlockId DefaultTarget = InvalidBlockId;
+  // Fallback If nodes can also come from rewritten/copied CFG candidates whose
+  // block ids are absent from the original shared CFG. Record both branch
+  // targets on the node itself; renderers only fall back to the shared CFG
+  // when these are unset.
+  BlockId TrueTarget = InvalidBlockId;
+  BlockId FalseTarget = InvalidBlockId;
 
   std::vector<SwitchCase> Cases;
   std::vector<StructuredSwitchCase> StructuredCases;

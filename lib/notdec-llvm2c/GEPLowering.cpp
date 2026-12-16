@@ -8,6 +8,59 @@
 
 namespace notdec::llvm2c {
 
+// 把任意恢复类型的表达式转成目标整型（缺省为指针宽度的 long），用于指针
+// 算术索引与比较操作数。指针/数组走 PointerToIntegral，浮点走
+// FloatingToIntegral，避免生成 `ptr + ptr` 或 `double >= ptr` 这类非法 C。
+clang::Expr *coerceExprToInteger(clang::ASTContext &Ctx, clang::Expr *E,
+                                 clang::QualType IntTy) {
+  if (E == nullptr) {
+    return nullptr;
+  }
+  if (IntTy.isNull()) {
+    IntTy = Ctx.getIntPtrType();
+    if (IntTy.isNull()) {
+      IntTy = Ctx.LongTy;
+    }
+  }
+  clang::QualType SrcTy = E->getType();
+  if (SrcTy.isNull()) {
+    return E;
+  }
+  if (SrcTy->isIntegerType()) {
+    if (Ctx.hasSameType(Ctx.getCanonicalType(SrcTy),
+                        Ctx.getCanonicalType(IntTy))) {
+      return E;
+    }
+    return createCStyleCastExpr(Ctx, IntTy, clang::VK_PRValue,
+                                clang::CK_IntegralCast, E);
+  }
+  clang::Expr *Src = E;
+  if (SrcTy->isArrayType() || SrcTy->isFunctionType()) {
+    const clang::CastKind DecayKind = SrcTy->isArrayType()
+                                          ? clang::CK_ArrayToPointerDecay
+                                          : clang::CK_FunctionToPointerDecay;
+    clang::QualType DecayedTy = Ctx.getDecayedType(SrcTy);
+    Src = clang::ImplicitCastExpr::Create(
+        Ctx, DecayedTy, DecayKind, Src, nullptr, clang::VK_PRValue,
+        clang::FPOptionsOverride());
+    SrcTy = Src->getType();
+  }
+  if (SrcTy->isAnyPointerType() || SrcTy->isNullPtrType()) {
+    return createCStyleCastExpr(Ctx, IntTy, clang::VK_PRValue,
+                                clang::CK_PointerToIntegral, Src);
+  }
+  if (SrcTy->isFloatingType()) {
+    return createCStyleCastExpr(Ctx, IntTy, clang::VK_PRValue,
+                                clang::CK_FloatingToIntegral, Src);
+  }
+  if (SrcTy->isEnumeralType() || SrcTy->isBooleanType()) {
+    return createCStyleCastExpr(Ctx, IntTy, clang::VK_PRValue,
+                                clang::CK_IntegralCast, Src);
+  }
+  return createCStyleCastExpr(Ctx, IntTy, clang::VK_PRValue,
+                              clang::CK_BitCast, Src);
+}
+
 
 // GEP 的结构化索引遍历。
 //
@@ -64,7 +117,11 @@ clang::Expr *tryStructuralGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
       if (IsZeroIndex(Index)) {
         Val = deref(Ctx, Val);
       } else {
-        Val = createBinaryOperator(Ctx, Val, Index, clang::BO_Add,
+        clang::Expr *IntIndex = Index;
+        if (Index != nullptr && !Index->getType()->isIntegerType()) {
+          IntIndex = coerceExprToInteger(Ctx, Index, clang::QualType());
+        }
+        Val = createBinaryOperator(Ctx, Val, IntIndex, clang::BO_Add,
                                    Val->getType(), clang::VK_LValue);
         Val = deref(Ctx, Val);
       }
@@ -154,7 +211,10 @@ clang::Expr *buildByteOffsetGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
   int64_t ConstOff = 0;
   clang::Expr *DynOff = nullptr;
 
-  clang::QualType PtrDiffTy = Ctx.getPointerDiffType();
+  clang::QualType PtrDiffTy = Ctx.getIntPtrType();
+  if (PtrDiffTy.isNull()) {
+    PtrDiffTy = Ctx.LongTy;
+  }
   auto MakeOffsetLiteral = [&](int64_t Value) -> clang::Expr * {
     return clang::IntegerLiteral::Create(
         Ctx, llvm::APInt(64, static_cast<uint64_t>(Value), /*isSigned=*/true),
@@ -164,11 +224,14 @@ clang::Expr *buildByteOffsetGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
     if (E == nullptr) {
       return nullptr;
     }
-    if (Ctx.getTypeSize(E->getType()) == Ctx.getTypeSize(PtrDiffTy)) {
-      return E;
+    if (E->getType()->isIntegerType()) {
+      if (Ctx.getTypeSize(E->getType()) == Ctx.getTypeSize(PtrDiffTy)) {
+        return E;
+      }
+      return createCStyleCastExpr(Ctx, PtrDiffTy, clang::VK_PRValue,
+                                  clang::CK_IntegralCast, E);
     }
-    return createCStyleCastExpr(Ctx, PtrDiffTy, clang::VK_PRValue,
-                                clang::CK_IntegralCast, E);
+    return coerceExprToInteger(Ctx, E, PtrDiffTy);
   };
   auto Accumulate = [&](clang::Expr *Index, int64_t Stride) -> bool {
     if (Index == nullptr) {
@@ -292,6 +355,9 @@ clang::Expr *TypeBuilder::ptrAdd(clang::Expr *Val, clang::Expr *Index) {
   if (CT) {
     return CT->handlePtrAdd(Val, Index);
   } else {
+    if (Index != nullptr && !Index->getType()->isIntegerType()) {
+      Index = coerceExprToInteger(Ctx, Index, Ctx.getIntPtrType());
+    }
     // create cast to char* and add.
     auto CharPtrTy = Ctx.getPointerType(Ctx.CharTy);
     auto Casted = createCStyleCastExpr(Ctx, CharPtrTy, clang::VK_LValue,

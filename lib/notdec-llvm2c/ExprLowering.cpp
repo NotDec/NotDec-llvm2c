@@ -9,6 +9,9 @@
 
 namespace notdec::llvm2c {
 
+clang::Expr *coerceExprToInteger(clang::ASTContext &Ctx, clang::Expr *E,
+                                 clang::QualType IntTy);
+
 // 表达式层面的自由函数：cast 选择、比较/二元运算、有符号性转换。
 //
 // 从 StructuralAnalysis.cpp 和 CFGBuilder.cpp 里抽出来的：它们既被
@@ -291,8 +294,29 @@ clang::Expr *handleCmp(clang::ASTContext &Ctx, TypeBuilder &TB, ExprBuilder &EB,
   } else if (OpCode == llvm::CmpInst::FCMP_TRUE) {
     return clang::IntegerLiteral::Create(Ctx, llvm::APInt(32, 1, false),
                                          Ctx.IntTy, clang::SourceLocation());
-  } else if (OpCode == llvm::CmpInst::FCMP_ORD ||
-             OpCode == llvm::CmpInst::FCMP_UNO) {
+  }
+
+  const bool IsFPPredicate = llvm::CmpInst::isFPPredicate(OpCode);
+  clang::QualType FloatTy = Ctx.DoubleTy;
+  if (IsFPPredicate && Op0 != nullptr &&
+      Op0->getType()->isFloatingPointTy()) {
+    clang::QualType Converted = TB.visitType(*Op0->getType());
+    if (!Converted.isNull() && Converted->isFloatingType()) {
+      FloatTy = Converted;
+    }
+  }
+  auto EnsureFloating = [&](clang::Expr *E) -> clang::Expr * {
+    if (E == nullptr || E->getType()->isFloatingType()) {
+      return E;
+    }
+    return TB.checkCast(E, FloatTy);
+  };
+  if (IsFPPredicate) {
+    lhs = EnsureFloating(lhs);
+  }
+
+  if (OpCode == llvm::CmpInst::FCMP_ORD ||
+      OpCode == llvm::CmpInst::FCMP_UNO) {
     // ord: yields true if both operands are not a QNAN.
     // convert to op1 == op1 && op2 == op2.
     // uno: yields true if either operand is a QNAN.
@@ -309,6 +333,7 @@ clang::Expr *handleCmp(clang::ASTContext &Ctx, TypeBuilder &TB, ExprBuilder &EB,
       return lhs;
     } else {
       rhs = EB.visitValue(Op1, Result, 1);
+      rhs = EnsureFloating(rhs);
       rhs = createBinaryOperator(Ctx, rhs, rhs, clang::BO_NE,
                                  TB.getType(Result), clang::VK_PRValue);
       cmp = createBinaryOperator(
@@ -325,26 +350,84 @@ clang::Expr *handleCmp(clang::ASTContext &Ctx, TypeBuilder &TB, ExprBuilder &EB,
   auto op = convertOp(OpCode);
   assert(op.has_value() && "CFGBuilder.visitCmpInst: unexpected predicate");
   Conversion cv = getSignedness(OpCode);
-  if (cv == Signed) {
-    lhs = castSigned(Ctx, TB, lhs);
-  } else if (cv == Unsigned) {
-    lhs = castUnsigned(Ctx, TB, lhs);
-  }
   rhs = EB.visitValue(Op1, Result, 1);
-  if (cv == Signed) {
-    lhs = castSigned(Ctx, TB, lhs);
-  } else if (cv == Unsigned) {
-    lhs = castUnsigned(Ctx, TB, lhs);
-  }
-  // ensure both pointer type or integer type, for eq and ne.
-  if (op == clang::BO_EQ || op == clang::BO_NE) {
-    if (lhs->getType()->isAnyPointerType() &&
-        !rhs->getType()->isAnyPointerType()) {
-      rhs = TB.checkCast(rhs, lhs->getType());
+
+  if (IsFPPredicate) {
+    rhs = EnsureFloating(rhs);
+  } else if (llvm::CmpInst::isIntPredicate(OpCode)) {
+    // 目标整型按 icmp 的符号性和 IR 操作数位宽（指针取指针宽度）选择。
+    unsigned BitWidth = 0;
+    if (Op0 != nullptr) {
+      llvm::Type *OpTy = Op0->getType();
+      if (OpTy->isPointerTy()) {
+        BitWidth = TB.getPointerSizeInBits();
+      } else if (OpTy->isIntegerTy()) {
+        BitWidth = OpTy->getIntegerBitWidth();
+      }
     }
-    if (!lhs->getType()->isAnyPointerType() &&
-        rhs->getType()->isAnyPointerType()) {
-      lhs = TB.checkCast(lhs, rhs->getType());
+    if (BitWidth == 0) {
+      BitWidth = TB.getPointerSizeInBits();
+    }
+    const bool IsUnsigned = (cv == Unsigned);
+    clang::QualType IntTy =
+        Ctx.getIntTypeForBitwidth(BitWidth, IsUnsigned ? 0 : 1);
+    if (IntTy.isNull()) {
+      unsigned PtrWidth = TB.getPointerSizeInBits();
+      IntTy = Ctx.getIntTypeForBitwidth(PtrWidth, IsUnsigned ? 0 : 1);
+    }
+    if (IntTy.isNull()) {
+      IntTy = IsUnsigned ? Ctx.UnsignedLongTy : Ctx.LongTy;
+    }
+    if (lhs != nullptr && lhs->getType()->isFloatingType()) {
+      lhs = TB.checkCast(lhs, IntTy);
+    }
+    if (rhs != nullptr && rhs->getType()->isFloatingType()) {
+      rhs = TB.checkCast(rhs, IntTy);
+    }
+    if (cv == Signed) {
+      lhs = castSigned(Ctx, TB, lhs);
+      rhs = castSigned(Ctx, TB, rhs);
+    } else if (cv == Unsigned) {
+      lhs = castUnsigned(Ctx, TB, lhs);
+      rhs = castUnsigned(Ctx, TB, rhs);
+    }
+    if (lhs == nullptr || rhs == nullptr) {
+      return nullptr;
+    }
+    if (op == clang::BO_EQ || op == clang::BO_NE) {
+      // ensure both pointer type or integer type, for eq and ne.
+      if (lhs->getType()->isAnyPointerType() &&
+          !rhs->getType()->isAnyPointerType()) {
+        rhs = TB.checkCast(rhs, lhs->getType());
+      }
+      if (!lhs->getType()->isAnyPointerType() &&
+          rhs->getType()->isAnyPointerType()) {
+        lhs = TB.checkCast(lhs, rhs->getType());
+      }
+    } else {
+      auto IsPointerLike = [](const clang::Expr *E) {
+        clang::QualType QT = E->getType();
+        return !QT.isNull() &&
+               (QT->isAnyPointerType() || QT->isArrayType() ||
+                QT->isFunctionType());
+      };
+      auto IsArithmeticComparable = [](const clang::Expr *E) {
+        clang::QualType QT = E->getType();
+        return !QT.isNull() &&
+               (QT->isArithmeticType() || QT->isEnumeralType());
+      };
+      const bool LhsPointerLike = IsPointerLike(lhs);
+      const bool RhsPointerLike = IsPointerLike(rhs);
+      if (LhsPointerLike && RhsPointerLike) {
+        // 双侧都是指针/数组：保留原指针比较（数组参数自然衰变）。
+      } else if (LhsPointerLike || RhsPointerLike ||
+                 !IsArithmeticComparable(lhs) ||
+                 !IsArithmeticComparable(rhs)) {
+        // 关系比较不允许指针与非指针（或非算术类型）混比：双侧统一转为
+        // 按 icmp 符号性选出的整型，保持原始位语义。
+        lhs = coerceExprToInteger(Ctx, lhs, IntTy);
+        rhs = coerceExprToInteger(Ctx, rhs, IntTy);
+      }
     }
   }
   cmp = createBinaryOperator(Ctx, lhs, rhs, *op, TB.getType(Result),

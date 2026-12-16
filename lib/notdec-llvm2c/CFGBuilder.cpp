@@ -1057,7 +1057,15 @@ void CFGBuilder::visitReturnInst(llvm::ReturnInst &I) {
 /// If the usage matches the and/or logical operator, then convert to && or ||
 void CFGBuilder::visitSelectInst(llvm::SelectInst &I) {
   auto &TB = FCtx.getTypeBuilder();
-  auto RTy = TB.getTypeL(&I);
+  clang::QualType RTy;
+  if (I.getType()->isAggregateType()) {
+    // A single recovered scalar/pointer slot cannot describe an aggregate
+    // select result (e.g. `{ i64, i1 }` from overflow intrinsics): keep the IR
+    // aggregate type instead of casting struct literals through char*.
+    RTy = TB.visitType(*I.getType());
+  } else {
+    RTy = TB.getTypeL(&I);
+  }
   clang::Expr *cond = EB.visitValue(I.getCondition(), &I, 0);
   if (I.getType()->isIntegerTy(1)) {
     // select i1 expr1, i1 true, i1 expr2 -> expr1 || expr2
@@ -1084,6 +1092,14 @@ void CFGBuilder::visitSelectInst(llvm::SelectInst &I) {
   // TODO: find a common type, ensure same type.
   clang::Expr *tr = EB.visitValue(I.getTrueValue(), &I, 1, RTy);
   clang::Expr *fl = EB.visitValue(I.getFalseValue(), &I, 2, RTy);
+  if ((RTy.isNull() || !RTy->isRecordType()) && tr != nullptr &&
+      fl != nullptr && tr->getType()->isRecordType() &&
+      fl->getType()->isRecordType() &&
+      TB.isTypeCompatible(tr->getType(), fl->getType())) {
+    RTy = tr->getType();
+    tr = TB.checkCast(tr, RTy);
+    fl = TB.checkCast(fl, RTy);
+  }
   auto exp =
       createConditionalOperator(Ctx, cond, tr, fl, RTy, clang::VK_PRValue);
   addExprOrStmt(I, *exp);

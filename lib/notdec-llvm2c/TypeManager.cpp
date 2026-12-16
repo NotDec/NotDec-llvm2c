@@ -35,6 +35,9 @@
 
 namespace notdec::llvm2c {
 
+clang::Expr *coerceExprToInteger(clang::ASTContext &Ctx, clang::Expr *E,
+                                 clang::QualType IntTy);
+
 namespace {
 
 std::string sanitizeSingleLine(llvm::StringRef Text);
@@ -1826,6 +1829,9 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
   assert((Base->getType()->isPointerType() ||
           Base->getType()->canDecayToPointerType()) &&
          "tryHandlePtrAdd: Base is not a pointer type");
+  if (Index != nullptr && !Index->getType()->isIntegerType()) {
+    Index = coerceExprToInteger(Ctx, Index, Ctx.getIntPtrType());
+  }
   clang::QualType ValQTy = Base->getType();
   const clang::Type *ValTy = Base->getType().getTypePtr();
 
@@ -1991,6 +1997,9 @@ clang::Expr *ClangTypeResult::handlePtrAdd(clang::Expr *Val,
   assert((Val->getType()->isPointerType() ||
           Val->getType()->canDecayToPointerType()) &&
          "handlePtrAdd: Val is not a pointer type");
+  if (Index != nullptr && !Index->getType()->isIntegerType()) {
+    Index = coerceExprToInteger(Ctx, Index, Ctx.getIntPtrType());
+  }
   auto Result = tryHandlePtrAdd(Val, Index);
   if (Result != nullptr) {
     return Result;

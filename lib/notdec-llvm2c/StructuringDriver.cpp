@@ -1158,9 +1158,7 @@ private:
   }
 
   const st::CFGBlock *getSharedBlock(st::BlockId Id) const {
-    const st::CFGBlock *Block = SharedCfg.getBlock(Id);
-    assert(Block != nullptr);
-    return Block;
+    return SharedCfg.getBlock(Id);
   }
 
   clang::LabelStmt *getOrCreateLabelStmt(st::BlockId Id) {
@@ -1220,25 +1218,44 @@ private:
     // printed goto is undeclared.
     if (Node->Kind == st::StructuredNodeKind::If &&
         !(Node->Children.empty() &&
-          (Node->Then != st::InvalidNodeId || Node->Else != st::InvalidNodeId)) &&
-        Node->Block != st::InvalidBlockId) {
-      const st::CFGBlock *Block = SharedCfg.getBlock(Node->Block);
-      if (Block != nullptr && Block->Successors.size() >= 2) {
-        AddTarget(Block->Successors[0]);
-        AddTarget(Block->Successors[1]);
+          (Node->Then != st::InvalidNodeId || Node->Else != st::InvalidNodeId))) {
+      st::BlockId TrueTarget = Node->TrueTarget;
+      st::BlockId FalseTarget = Node->FalseTarget;
+      if (TrueTarget == st::InvalidBlockId ||
+          FalseTarget == st::InvalidBlockId) {
+        const st::CFGBlock *Block =
+            Node->Block != st::InvalidBlockId
+                ? SharedCfg.getBlock(Node->Block)
+                : nullptr;
+        if (Block != nullptr && Block->Successors.size() >= 2) {
+          if (TrueTarget == st::InvalidBlockId) {
+            TrueTarget = Block->Successors[0];
+          }
+          if (FalseTarget == st::InvalidBlockId) {
+            FalseTarget = Block->Successors[1];
+          }
+        }
       }
+      AddTarget(TrueTarget);
+      AddTarget(FalseTarget);
     }
     if (Node->Kind == st::StructuredNodeKind::Switch &&
         !(Node->Children.empty() &&
           (!Node->StructuredCases.empty() ||
-           Node->Default != st::InvalidNodeId)) &&
-        Node->Block != st::InvalidBlockId) {
-      const st::CFGBlock *Block = SharedCfg.getBlock(Node->Block);
-      if (Block != nullptr && !Block->Successors.empty()) {
-        AddTarget(Block->Successors.front());
-        for (const st::SwitchCase &Case : Node->Cases) {
-          AddTarget(Case.Target);
+           Node->Default != st::InvalidNodeId))) {
+      st::BlockId DefaultTarget = Node->DefaultTarget;
+      if (DefaultTarget == st::InvalidBlockId) {
+        const st::CFGBlock *Block =
+            Node->Block != st::InvalidBlockId
+                ? SharedCfg.getBlock(Node->Block)
+                : nullptr;
+        if (Block != nullptr && !Block->Successors.empty()) {
+          DefaultTarget = Block->Successors.front();
         }
+      }
+      AddTarget(DefaultTarget);
+      for (const st::SwitchCase &Case : Node->Cases) {
+        AddTarget(Case.Target);
       }
     }
 
@@ -2013,17 +2030,33 @@ private:
 
   void renderIf(const st::StructuredNode &Node,
                 std::vector<clang::Stmt *> &Stmts) {
-    const st::CFGBlock *Block = getSharedBlock(Node.Block);
-    assert(Block->Successors.size() == 2);
-
+    st::BlockId TrueTarget = Node.TrueTarget;
+    st::BlockId FalseTarget = Node.FalseTarget;
+    if (Node.Block != st::InvalidBlockId &&
+        (TrueTarget == st::InvalidBlockId ||
+         FalseTarget == st::InvalidBlockId)) {
+      const st::CFGBlock *Block = SharedCfg.getBlock(Node.Block);
+      if (Block != nullptr && Block->Successors.size() == 2) {
+        if (TrueTarget == st::InvalidBlockId) {
+          TrueTarget = Block->Successors[0];
+        }
+        if (FalseTarget == st::InvalidBlockId) {
+          FalseTarget = Block->Successors[1];
+        }
+      }
+    }
     auto *Cond = llvm::cast<clang::Expr>(getPayload(Node.Condition));
-    auto *ThenGoto = SA.makeGotoStmt(getOrCreateLabel(Block->Successors[0]));
-    auto *If = clang::IfStmt::Create(
-        Ctx, clang::SourceLocation(), clang::IfStatementKind::Ordinary,
-        nullptr, nullptr, Cond, clang::SourceLocation(),
-        clang::SourceLocation(), ThenGoto, clang::SourceLocation());
-    Stmts.push_back(If);
-    Stmts.push_back(SA.makeGotoStmt(getOrCreateLabel(Block->Successors[1])));
+    if (TrueTarget != st::InvalidBlockId) {
+      auto *ThenGoto = SA.makeGotoStmt(getOrCreateLabel(TrueTarget));
+      auto *If = clang::IfStmt::Create(
+          Ctx, clang::SourceLocation(), clang::IfStatementKind::Ordinary,
+          nullptr, nullptr, Cond, clang::SourceLocation(),
+          clang::SourceLocation(), ThenGoto, clang::SourceLocation());
+      Stmts.push_back(If);
+    }
+    if (FalseTarget != st::InvalidBlockId) {
+      Stmts.push_back(SA.makeGotoStmt(getOrCreateLabel(FalseTarget)));
+    }
   }
 
   clang::Stmt *renderSwitch(const st::StructuredTree &Tree,
@@ -2039,10 +2072,13 @@ private:
     std::vector<clang::Stmt *> Cases;
     std::vector<SwitchBodyLabel> BodyLabels;
     std::map<SwitchBodyKey, std::size_t> BodyLabelIndex;
-    const st::CFGBlock *Block = getSharedBlock(Node.Block);
     st::BlockId DefaultTarget = Node.DefaultTarget;
-    if (DefaultTarget == st::InvalidBlockId && !Block->Successors.empty()) {
-      DefaultTarget = Block->Successors.front();
+    if (DefaultTarget == st::InvalidBlockId &&
+        Node.Block != st::InvalidBlockId) {
+      const st::CFGBlock *Block = SharedCfg.getBlock(Node.Block);
+      if (Block != nullptr && !Block->Successors.empty()) {
+        DefaultTarget = Block->Successors.front();
+      }
     }
 
     auto BodyKey = [&](st::NodeId Body, st::BlockId Target) {
@@ -2113,8 +2149,14 @@ private:
   }
 
   clang::Stmt *renderSwitch(const st::StructuredNode &Node) {
-    const st::CFGBlock *Block = getSharedBlock(Node.Block);
-    assert(Block->Successors.size() > 1);
+    st::BlockId DefaultTarget = Node.DefaultTarget;
+    if (DefaultTarget == st::InvalidBlockId &&
+        Node.Block != st::InvalidBlockId) {
+      const st::CFGBlock *Block = SharedCfg.getBlock(Node.Block);
+      if (Block != nullptr && !Block->Successors.empty()) {
+        DefaultTarget = Block->Successors.front();
+      }
+    }
 
     auto *Cond = llvm::cast<clang::Expr>(getPayload(Node.Condition));
     Cond = SA.castRenderSwitchCondition(Cond);
@@ -2124,10 +2166,14 @@ private:
         clang::SourceLocation());
     std::vector<clang::Stmt *> Cases;
 
-    auto *DefaultGoto =
-        SA.makeGotoStmt(getOrCreateLabel(Block->Successors.front()));
+    clang::Stmt *DefaultBody = nullptr;
+    if (DefaultTarget != st::InvalidBlockId) {
+      DefaultBody = SA.makeGotoStmt(getOrCreateLabel(DefaultTarget));
+    } else {
+      DefaultBody = new (Ctx) clang::NullStmt(clang::SourceLocation());
+    }
     auto *Default = new (Ctx) clang::DefaultStmt(
-        clang::SourceLocation(), clang::SourceLocation(), DefaultGoto);
+        clang::SourceLocation(), clang::SourceLocation(), DefaultBody);
 
     for (const auto &Case : Node.Cases) {
       auto *CaseStmt = clang::CaseStmt::Create(

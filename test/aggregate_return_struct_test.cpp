@@ -412,11 +412,190 @@ void testGenericLiteralStructReuse() {
   std::remove(Path.c_str());
 }
 
+void testAggregateSelectKeepsStructType() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("select-aggregate-struct", Ctx);
+  configureModule(M);
+
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  auto *I1 = llvm::Type::getInt1Ty(Ctx);
+  auto *AggTy = llvm::StructType::get(Ctx, {I64, I1});
+  auto *FTy = llvm::FunctionType::get(I1, {I1, I64, I64}, false);
+  auto *F = llvm::Function::Create(FTy, llvm::GlobalValue::ExternalLinkage,
+                                   "select_aggregate", M);
+  auto ArgIt = F->arg_begin();
+  auto *Cond = &*ArgIt++;
+  auto *A = &*ArgIt++;
+  auto *B = &*ArgIt++;
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", F);
+  llvm::IRBuilder<> Builder(Entry);
+  auto *T0 = Builder.CreateInsertValue(llvm::UndefValue::get(AggTy), A, {0});
+  auto *T1 = Builder.CreateInsertValue(T0, Builder.getTrue(), {1});
+  auto *F0 = Builder.CreateInsertValue(llvm::UndefValue::get(AggTy), B, {0});
+  auto *F1 = Builder.CreateInsertValue(F0, Builder.getFalse(), {1});
+  auto *Sel = Builder.CreateSelect(Cond, T1, F1, "sel");
+  auto *Flag = Builder.CreateExtractValue(Sel, {1}, "flag");
+  Builder.CreateRet(Flag);
+
+  auto HT = std::make_unique<llvm2c::HTypeResult>();
+  HT->HTCtx = std::make_shared<notdec::ast::HTypeContext>();
+  // 与 coreutils/date 的 overflow select 同形：恢复类型是 65-bit 的
+  // bottom/top，旧代码会把它降级成 char[8] 指针再强转聚合字面量。
+  HT->ValueTypesLower[Sel] = HT->HTCtx->getBottomType(false, 65);
+  HT->ValueTypesUpper[Sel] = HT->HTCtx->getTopType(false, 65);
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  std::string Path = tempPath(".c");
+  DecompileResult R =
+      decompileWithLog(M, std::move(Opts), std::move(HT), Path);
+  check("aggregate select output is non-empty", !R.C.empty());
+  check("aggregate select does not cast struct to char*",
+        R.C.find("(char *)(struct") == std::string::npos);
+  check("aggregate select keeps struct conditional",
+        R.C.find("select_aggregate(") != std::string::npos);
+  check("aggregate select generated C clang -fsyntax-only ok",
+        clangSyntaxOk(Path, "aggregate-select"));
+  if (R.C.empty() || R.C.find("(char *)(struct") != std::string::npos) {
+    llvm::errs() << "----- output -----\n" << R.C << "\n------------------\n";
+  }
+  std::remove(Path.c_str());
+}
+
+void testPointerAddIndexCoercedToInteger() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("gep-pointer-index", Ctx);
+  configureModule(M);
+
+  auto *I8 = llvm::Type::getInt8Ty(Ctx);
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  llvm::PointerType *PtrTy = llvm::PointerType::getUnqual(Ctx);
+
+  // 字节 GEP：base 恢复为 char*，索引被 TR 误恢复为 int*。
+  auto *ByteF = llvm::Function::Create(
+      llvm::FunctionType::get(I8, {PtrTy, I64}, false),
+      llvm::GlobalValue::ExternalLinkage, "gep_ptr_index_byte", M);
+  llvm::Value *ByteBase = ByteF->getArg(0);
+  llvm::Value *ByteIndex = ByteF->getArg(1);
+  {
+    auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", ByteF);
+    llvm::IRBuilder<> Builder(Entry);
+    auto *GEP = Builder.CreateGEP(I8, ByteBase, ByteIndex, "byte.gep");
+    Builder.CreateRet(Builder.CreateLoad(I8, GEP, "byte.load"));
+  }
+
+  // 结构化 GEP：base 恢复为 long*，索引同样被误恢复成 int*。
+  auto *StructF = llvm::Function::Create(
+      llvm::FunctionType::get(I64, {PtrTy, I64}, false),
+      llvm::GlobalValue::ExternalLinkage, "gep_ptr_index_struct", M);
+  llvm::Value *StructBase = StructF->getArg(0);
+  llvm::Value *StructIndex = StructF->getArg(1);
+  {
+    auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", StructF);
+    llvm::IRBuilder<> Builder(Entry);
+    auto *GEP = Builder.CreateGEP(I64, StructBase, StructIndex, "struct.gep");
+    Builder.CreateRet(Builder.CreateLoad(I64, GEP, "struct.load"));
+  }
+
+  auto HT = std::make_unique<llvm2c::HTypeResult>();
+  HT->HTCtx = std::make_shared<notdec::ast::HTypeContext>();
+  auto *CharPtr = HT->HTCtx->getPointerType(false, 64, HT->HTCtx->getChar());
+  auto *Int32 = HT->HTCtx->getIntegerType(false, 32, /*IsUnsigned=*/false);
+  auto *Int32Ptr = HT->HTCtx->getPointerType(false, 64, Int32);
+  auto *LongTy = HT->HTCtx->getIntegerType(false, 64, /*IsUnsigned=*/false);
+  auto *LongPtr = HT->HTCtx->getPointerType(false, 64, LongTy);
+  auto SetType = [&](llvm::Value *V, notdec::ast::HType *Ty) {
+    HT->ValueTypesLower[V] = Ty;
+    HT->ValueTypesUpper[V] = Ty;
+  };
+  SetType(ByteBase, CharPtr);
+  SetType(ByteIndex, Int32Ptr);
+  SetType(StructBase, LongPtr);
+  SetType(StructIndex, Int32Ptr);
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  std::string Path = tempPath(".c");
+  DecompileResult R =
+      decompileWithLog(M, std::move(Opts), std::move(HT), Path);
+  check("pointer-index GEP output is non-empty", !R.C.empty());
+  check("pointer-index GEP adds pointer after cast",
+        R.C.find(" + arg") == std::string::npos);
+  check("pointer-index GEP generated C clang -fsyntax-only ok",
+        clangSyntaxOk(Path, "pointer-index-gep"));
+  if (R.C.empty()) {
+    llvm::errs() << "----- output -----\n" << R.C << "\n------------------\n";
+  }
+  std::remove(Path.c_str());
+}
+
+void testCmpReconcilesFloatAndPointer() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("cmp-mixed-types", Ctx);
+  configureModule(M);
+
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  auto *I1 = llvm::Type::getInt1Ty(Ctx);
+  auto *MixedF = llvm::Function::Create(
+      llvm::FunctionType::get(I1, {I64, I64}, false),
+      llvm::GlobalValue::ExternalLinkage, "cmp_double_pointer_ge", M);
+  {
+    auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", MixedF);
+    llvm::IRBuilder<> Builder(Entry);
+    auto *Cmp = Builder.CreateICmpSGE(MixedF->getArg(0), MixedF->getArg(1),
+                                      "mixed.cmp");
+    Builder.CreateRet(Cmp);
+  }
+
+  auto *UnsignedF = llvm::Function::Create(
+      llvm::FunctionType::get(I1, {I64, I64}, false),
+      llvm::GlobalValue::ExternalLinkage, "cmp_unsigned_rhs", M);
+  {
+    auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", UnsignedF);
+    llvm::IRBuilder<> Builder(Entry);
+    auto *Cmp = Builder.CreateICmpUGT(UnsignedF->getArg(0),
+                                      UnsignedF->getArg(1), "unsigned.cmp");
+    Builder.CreateRet(Cmp);
+  }
+
+  auto HT = std::make_unique<llvm2c::HTypeResult>();
+  HT->HTCtx = std::make_shared<notdec::ast::HTypeContext>();
+  auto *DoubleTy = HT->HTCtx->getFloatType(false, 64);
+  auto *CharPtr = HT->HTCtx->getPointerType(false, 64, HT->HTCtx->getChar());
+  auto *SignedLong = HT->HTCtx->getIntegerType(false, 64, false);
+  auto SetType = [&](llvm::Value *V, notdec::ast::HType *Ty) {
+    HT->ValueTypesLower[V] = Ty;
+    HT->ValueTypesUpper[V] = Ty;
+  };
+  SetType(MixedF->getArg(0), DoubleTy);
+  SetType(MixedF->getArg(1), CharPtr);
+  SetType(UnsignedF->getArg(0), SignedLong);
+  SetType(UnsignedF->getArg(1), SignedLong);
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  std::string Path = tempPath(".c");
+  DecompileResult R =
+      decompileWithLog(M, std::move(Opts), std::move(HT), Path);
+  check("cmp mixed output is non-empty", !R.C.empty());
+  check("cmp mixed casts unsigned comparison rhs",
+        R.C.find("> (unsigned long)") != std::string::npos);
+  check("cmp mixed generated C clang -fsyntax-only ok",
+        clangSyntaxOk(Path, "cmp-mixed"));
+  if (R.C.empty()) {
+    llvm::errs() << "----- output -----\n" << R.C << "\n------------------\n";
+  }
+  std::remove(Path.c_str());
+}
+
 } // namespace
 
 int main() {
   testAggregateReturnWithScalarReturnSlots();
   testGenericLiteralStructReuse();
+  testAggregateSelectKeepsStructType();
+  testPointerAddIndexCoercedToInteger();
+  testCmpReconcilesFloatAndPointer();
   llvm::errs() << "aggregate-return-struct-test: " << Passed
                << " checks passed\n";
   return 0;

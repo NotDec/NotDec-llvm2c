@@ -888,6 +888,37 @@ void testMvDuplicateLabelRegression() {
   std::remove(Path.c_str());
 }
 
+constexpr const char *RewrittenSelfSwitchIr = R"IR(
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+
+define i8 @FUN_9c40() {
+entry:
+  br label %bb_9fac
+
+bb_9fac:                                          ; preds = %bb_9fac, %entry
+  switch i8 0, label %bb_9fac [
+    i8 48, label %bb_9fac
+    i8 -128, label %bb_9fac
+  ]
+}
+)IR";
+
+void testRewrittenSwitchWithoutSharedBlock() {
+  llvm::LLVMContext Ctx;
+  std::unique_ptr<llvm::Module> M = parseIrString(RewrittenSelfSwitchIr, Ctx);
+  check("rewritten-switch: IR parses", M != nullptr);
+  if (M == nullptr) {
+    return;
+  }
+  std::string Path = tempPath(".c");
+  std::string C = decompile(*M, true, Path, "structured-sailr");
+  check("rewritten-switch: output is non-empty", !C.empty());
+  check("rewritten-switch: clang syntax ok",
+        clangSyntaxOk(Path, "rewritten-switch"));
+  std::remove(Path.c_str());
+}
+
 void testIdentifierNamerShortNames() {
   AstCleanupFixture F;
   clang::ASTContext &Ctx = F.Ctx();
@@ -1386,6 +1417,7 @@ int main() {
   testDeadLabelCleanupCountsGotos();
   testPwdLabelRegression();
   testMvDuplicateLabelRegression();
+  testRewrittenSwitchWithoutSharedBlock();
   testIdentifierNamerShortNames();
   testShortNamePipeline();
   testPreserveIRNamesPipeline();

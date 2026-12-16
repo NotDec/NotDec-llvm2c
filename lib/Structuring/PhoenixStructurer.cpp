@@ -559,6 +559,12 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     IfNode.Block = Tail->Id;
     IfNode.Condition = Tail->Condition;
     IfNode.ConditionNegated = NegateCondition;
+    if (!Tail->Successors.empty()) {
+      IfNode.TrueTarget = Tail->Successors[0];
+    }
+    if (Tail->Successors.size() > 1) {
+      IfNode.FalseTarget = Tail->Successors[1];
+    }
     IfNode.Then = Then->StructuredRoot != InvalidNodeId
                       ? Then->StructuredRoot
                       : buildLinearNode(Cfg, Then->Blocks, Tree);
@@ -743,7 +749,9 @@ bool reduceSwitchOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     SwitchNode.Condition = Tail->Condition;
 
     GraphNodeId DefaultId = Targets.front();
-    SwitchNode.DefaultTarget = Tail->Successors.front();
+    if (!Tail->Successors.empty()) {
+      SwitchNode.DefaultTarget = Tail->Successors.front();
+    }
     // Cases sharing one target must reuse a single body NodeId;
     // building the body per case wraps the same StructuredRoot in
     // fresh Sequence nodes and renders its `structured_block_*`
@@ -862,6 +870,12 @@ NodeId buildBreakIfNode(const CFGBlock &Block, bool NegateCondition,
   IfNode.Block = Block.Id;
   IfNode.Condition = Block.Condition;
   IfNode.ConditionNegated = NegateCondition;
+  if (!Block.Successors.empty()) {
+    IfNode.TrueTarget = Block.Successors[0];
+  }
+  if (Block.Successors.size() > 1) {
+    IfNode.FalseTarget = Block.Successors[1];
+  }
   IfNode.Then = Tree.addNode(std::move(BreakNode));
   return Tree.addNode(std::move(IfNode));
 }
@@ -1708,6 +1722,12 @@ NodeId buildVirtualizedBranchSource(const CFGBlock &Tail,
   IfNode.Block = Tail.Id;
   IfNode.Condition = Tail.Condition;
   IfNode.ConditionNegated = RemovedFalse;
+  if (!Tail.Successors.empty()) {
+    IfNode.TrueTarget = Tail.Successors[0];
+  }
+  if (Tail.Successors.size() > 1) {
+    IfNode.FalseTarget = Tail.Successors[1];
+  }
   IfNode.Then = Tree.addNode(makeControlTransfer(Edge.ToBlock, RenderKind));
   Sequence.Children.push_back(Tree.addNode(std::move(IfNode)));
   Sequence.Children.push_back(Tree.addNode(makeControlTransfer(
@@ -1772,6 +1792,9 @@ NodeId buildVirtualizedSwitchSource(const CFGBlock &Tail,
   SwitchNode.Kind = StructuredNodeKind::Switch;
   SwitchNode.Block = Tail.Id;
   SwitchNode.Condition = Tail.Condition;
+  if (!Tail.Successors.empty()) {
+    SwitchNode.DefaultTarget = Tail.Successors.front();
+  }
 
   if (R.Kind == RegionKind::NaturalLoop) {
     if (Source.StructuredRoot != InvalidNodeId &&
@@ -2231,12 +2254,14 @@ void appendFallbackNode(const StructuredCFG &Cfg, const MutableRegionNode &Node,
     IfNode.Block = Tail->Id;
     IfNode.Condition = Tail->Condition;
     if (!Tail->Successors.empty()) {
+      IfNode.TrueTarget = Tail->Successors[0];
       IfNode.Then = Tree.addNode(
           makeControlTransfer(Tail->Successors[0],
                               classifyNaturalLoopExit(
                                   Cfg, R, Tail->Successors[0])));
     }
     if (Tail->Successors.size() > 1) {
+      IfNode.FalseTarget = Tail->Successors[1];
       IfNode.Else = Tree.addNode(
           makeControlTransfer(Tail->Successors[1],
                               classifyNaturalLoopExit(
@@ -3652,7 +3677,9 @@ bool reduceLoopHeaderSwitchSharedLatchArms(
   SwitchNode.Kind = StructuredNodeKind::Switch;
   SwitchNode.Block = Tail->Id;
   SwitchNode.Condition = Tail->Condition;
-  SwitchNode.DefaultTarget = Tail->Successors.front();
+  if (!Tail->Successors.empty()) {
+    SwitchNode.DefaultTarget = Tail->Successors.front();
+  }
   // Reuse one body NodeId per shared target (see reduceSwitchOnce):
   // rendering the same arm body under several case labels would
   // duplicate its `structured_block_*` labels.
@@ -3743,7 +3770,9 @@ bool reduceLoopHeaderSwitchContinueArms(
   SwitchNode.Kind = StructuredNodeKind::Switch;
   SwitchNode.Block = Tail->Id;
   SwitchNode.Condition = Tail->Condition;
-  SwitchNode.DefaultTarget = Tail->Successors.front();
+  if (!Tail->Successors.empty()) {
+    SwitchNode.DefaultTarget = Tail->Successors.front();
+  }
   // Reuse one body NodeId per shared target (see reduceSwitchOnce):
   // rendering the same arm body under several case labels would
   // duplicate its `structured_block_*` labels.
