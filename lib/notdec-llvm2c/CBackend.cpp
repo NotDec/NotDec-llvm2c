@@ -50,8 +50,17 @@ void demoteSSAFixHT(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
             return HT.HTCtx->getPointerType(false, PointerSize, Ty);
           };
           auto NameKey = std::make_pair(&F, PN.getName().str());
-          auto *UpperTy = wrapDemotedType(HT.getValueType(&PN, false));
-          auto *LowerTy = wrapDemotedType(HT.getValueType(&PN, true));
+          HType *RawUpper = HT.getValueType(&PN, false);
+          HType *RawLower = HT.getValueType(&PN, true);
+          // 与 HTypeResult::getDefaultValueType 的 bottom->upper 回退保持一致：
+          // 若先包装成 PointerType(bottom)，isBottomType() 即失效，降级出的
+          // alloca 会丢失 upper 的结构体指针类型。
+          if (RawLower != nullptr && RawLower->isBottomType() &&
+              RawUpper != nullptr) {
+            RawLower = RawUpper;
+          }
+          auto *UpperTy = wrapDemotedType(RawUpper);
+          auto *LowerTy = wrapDemotedType(RawLower);
           if (HT.ContraVariantValues.count(&PN) != 0) {
             ContraVariantNameSet.insert(NameKey);
           }

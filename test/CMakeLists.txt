@@ -17,6 +17,17 @@ add_test(NAME phi-demote-htypes
           --notdec $<TARGET_FILE:notdec>
 )
 
+add_executable(phi-demote-bottom-htype-test
+  phi_demote_bottom_htype_test.cpp
+)
+target_link_libraries(phi-demote-bottom-htype-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME phi-demote-bottom-htype
+  COMMAND phi-demote-bottom-htype-test
+)
+
 add_executable(type-manager-set-lowering-test
   type_manager_set_lowering_test.cpp
 )
