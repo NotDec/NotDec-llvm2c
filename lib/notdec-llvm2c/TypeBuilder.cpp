@@ -1,9 +1,13 @@
 #include "notdec-llvm2c/StructuralAnalysis.h"
 
+#include <algorithm>
+
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclTemplate.h>
+#include <clang/AST/Expr.h>
 #include <clang/AST/Type.h>
 #include <clang/Basic/TargetInfo.h>
+#include <llvm/ADT/APInt.h>
 #include <llvm/IR/DerivedTypes.h>
 
 #include "notdec-llvm2c/TypeManager.h"
@@ -16,6 +20,30 @@ namespace notdec::llvm2c {
 // 从 StructuralAnalysis.cpp 拆出来的：这一部分只依赖 ASTContext、HTypeResult
 // 和恢复侧的 ABI 规则，不碰语句 CFG；和 GEP lowering 一起构成"类型侧"。
 // 成员声明见 StructuralAnalysis.h 里的 TypeBuilder。
+
+static bool isIntegerLiteralCastTarget(clang::QualType To) {
+  if (!To->isBuiltinType()) {
+    return false;
+  }
+  const auto *BT =
+      llvm::dyn_cast<clang::BuiltinType>(To->getCanonicalTypeInternal());
+  if (BT == nullptr) {
+    return false;
+  }
+  // StmtPrinter 对 char/short 会打印 i8/Ui16 这类非标准 C 后缀，因此只对
+  // int/long/long long 及其无符号版本重建字面量。
+  switch (BT->getKind()) {
+  case clang::BuiltinType::Int:
+  case clang::BuiltinType::UInt:
+  case clang::BuiltinType::Long:
+  case clang::BuiltinType::ULong:
+  case clang::BuiltinType::LongLong:
+  case clang::BuiltinType::ULongLong:
+    return true;
+  default:
+    return false;
+  }
+}
 
 clang::Expr *TypeBuilder::checkCast(clang::Expr *Val, clang::QualType To) {
   if (Val == nullptr) {
@@ -32,6 +60,37 @@ clang::Expr *TypeBuilder::checkCast(clang::Expr *Val, clang::QualType To) {
 
   if (isTypeCompatible(Val->getType(), To)) {
     return Val;
+  }
+  // 整型字面量向标准整型目标的转换若数值无损且类型打印安全，直接重建为
+  // 目标类型的字面量，消除 `(unsigned long)72L` 这类冗余强转。
+  if (auto *IL = llvm::dyn_cast<clang::IntegerLiteral>(Val)) {
+    if (isIntegerLiteralCastTarget(To)) {
+      const unsigned ToWidth = Ctx.getIntWidth(To);
+      const llvm::APInt Src = IL->getValue();
+      const unsigned SrcWidth = Src.getBitWidth();
+      const unsigned CmpWidth = std::max(ToWidth, SrcWidth) + 1;
+      const bool SrcSigned = IL->getType()->isSignedIntegerType();
+      const llvm::APInt V =
+          SrcSigned ? Src.sext(CmpWidth) : Src.zext(CmpWidth);
+      bool Fits = false;
+      if (To->isSignedIntegerType()) {
+        const llvm::APInt Min =
+            llvm::APInt::getSignedMinValue(ToWidth).sext(CmpWidth);
+        const llvm::APInt Max =
+            llvm::APInt::getSignedMaxValue(ToWidth).sext(CmpWidth);
+        // 精确排除 To 的最小值：它打印成 `-<2^(W-1)>` 后，正号部分的
+        // 字面量类型会溢出到更宽类型，可能改变后续运算的符号语义。
+        Fits = V.sgt(Min) && V.sle(Max);
+      } else {
+        const llvm::APInt Max =
+            llvm::APInt::getMaxValue(ToWidth).zext(CmpWidth);
+        Fits = V.isNonNegative() && V.ule(Max);
+      }
+      if (Fits) {
+        return clang::IntegerLiteral::Create(Ctx, V.trunc(ToWidth), To,
+                                             IL->getLocation());
+      }
+    }
   }
   if (CT) {
     if (auto R = CT->gepCast(Val, To)) {

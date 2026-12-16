@@ -94,6 +94,17 @@ add_test(NAME aggregate-return-struct
   COMMAND aggregate-return-struct-test
 )
 
+add_executable(stmt-cleanup-test
+  stmt_cleanup_test.cpp
+)
+target_link_libraries(stmt-cleanup-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME stmt-cleanup
+  COMMAND stmt-cleanup-test
+)
+
 add_executable(ptr-float-cast-test
   ptr_float_cast_test.cpp
 )

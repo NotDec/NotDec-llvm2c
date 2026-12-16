@@ -1064,6 +1064,146 @@ bool coldTailDefsUsedOutside(llvm::BasicBlock *BB) {
   return false;
 }
 
+bool isMergeableColdBlock(llvm::BasicBlock *BB) {
+  using namespace llvm;
+  if (BB->isEntryBlock() || BB->hasAddressTaken() || BB->isEHPad()) {
+    return false;
+  }
+  if (!BB->phis().empty() || !isa<UnreachableInst>(BB->getTerminator())) {
+    return false;
+  }
+  unsigned NonTermCount = 0;
+  for (Instruction &I : *BB) {
+    if (isa<PHINode>(&I)) {
+      return false;
+    }
+    if (I.isTerminator()) {
+      continue;
+    }
+    if (isa<AllocaInst>(&I) || isa<InvokeInst>(&I) ||
+        I.getOpcode() == Instruction::CallBr) {
+      return false;
+    }
+    if (++NonTermCount > 8) {
+      return false;
+    }
+  }
+  if (NonTermCount == 0) {
+    return false;
+  }
+  bool HasPred = false;
+  for (BasicBlock *Pred : predecessors(BB)) {
+    HasPred = true;
+    if (Pred == BB) {
+      return false;
+    }
+    Instruction *Term = Pred->getTerminator();
+    if (!isa<BranchInst>(Term) && !isa<SwitchInst>(Term)) {
+      return false;
+    }
+  }
+  if (!HasPred) {
+    return false;
+  }
+  return !coldTailDefsUsedOutside(BB);
+}
+
+// 判断两个无 PHI 冷块是否只差块内 SSA 名字：操作类型/属性一致，且操作数要么
+// 是完全相同的外部值，要么是按相同位置定义的两个块内值。
+bool coldBlocksEquivalent(const llvm::BasicBlock &A,
+                          const llvm::BasicBlock &B) {
+  using namespace llvm;
+  if (A.size() != B.size()) {
+    return false;
+  }
+  SmallVector<const Instruction *, 16> InstrA;
+  SmallVector<const Instruction *, 16> InstrB;
+  DenseMap<const Instruction *, unsigned> IndexA;
+  DenseMap<const Instruction *, unsigned> IndexB;
+  for (const Instruction &I : A) {
+    if (isa<PHINode>(&I)) {
+      return false;
+    }
+    IndexA[&I] = static_cast<unsigned>(InstrA.size());
+    InstrA.push_back(&I);
+  }
+  for (const Instruction &I : B) {
+    if (isa<PHINode>(&I)) {
+      return false;
+    }
+    IndexB[&I] = static_cast<unsigned>(InstrB.size());
+    InstrB.push_back(&I);
+  }
+  if (InstrA.size() != InstrB.size()) {
+    return false;
+  }
+  for (unsigned i = 0; i < InstrA.size(); ++i) {
+    const Instruction *IA = InstrA[i];
+    const Instruction *IB = InstrB[i];
+    if (!IA->isSameOperationAs(IB)) {
+      return false;
+    }
+    for (unsigned k = 0; k < IA->getNumOperands(); ++k) {
+      const Value *OA = IA->getOperand(k);
+      const Value *OB = IB->getOperand(k);
+      const auto *IAOp = dyn_cast<Instruction>(OA);
+      const auto *IBOp = dyn_cast<Instruction>(OB);
+      const bool LocalA = IAOp != nullptr && IAOp->getParent() == &A;
+      const bool LocalB = IBOp != nullptr && IBOp->getParent() == &B;
+      if (LocalA != LocalB) {
+        return false;
+      }
+      if (LocalA) {
+        const auto ItA = IndexA.find(IAOp);
+        const auto ItB = IndexB.find(IBOp);
+        if (ItA == IndexA.end() || ItB == IndexB.end() ||
+            ItA->second != ItB->second) {
+          return false;
+        }
+      } else if (OA != OB) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool mergeIdenticalColdBlocks(llvm::Function &F) {
+  using namespace llvm;
+  bool Changed = false;
+  SmallVector<BasicBlock *, 16> Worklist;
+  for (BasicBlock &BB : F) {
+    Worklist.push_back(&BB);
+  }
+  SmallVector<BasicBlock *, 16> Representatives;
+  for (BasicBlock *B : Worklist) {
+    if (!isMergeableColdBlock(B)) {
+      continue;
+    }
+    BasicBlock *Match = nullptr;
+    for (BasicBlock *R : Representatives) {
+      if (coldBlocksEquivalent(*R, *B)) {
+        Match = R;
+        break;
+      }
+    }
+    if (Match == nullptr) {
+      Representatives.push_back(B);
+      continue;
+    }
+    SmallPtrSet<BasicBlock *, 8> Redirected;
+    for (BasicBlock *Pred : predecessors(B)) {
+      if (Redirected.insert(Pred).second) {
+        Pred->getTerminator()->replaceSuccessorWith(B, Match);
+      }
+    }
+    B->dropAllReferences();
+    B->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
+
 } // namespace
 
 llvm::PreservedAnalyses ColdTailDupPass::run(llvm::Function &F,
@@ -1073,7 +1213,9 @@ llvm::PreservedAnalyses ColdTailDupPass::run(llvm::Function &F,
     return PreservedAnalyses::all();
   }
 
-  bool Changed = false;
+  // 先把内容相同（仅块内 SSA 名字不同）的无 PHI 冷退出块合并成一份，再由下面
+  // 的复制逻辑只处理带 PHI 的冷块，避免共享错误退出路径被展开成多份。
+  bool Changed = mergeIdenticalColdBlocks(F);
   std::vector<BasicBlock *> Blocks;
   DenseMap<const BasicBlock *, unsigned> InitialPredCounts;
   DenseSet<const BasicBlock *> InitialSelfLoops;
@@ -1094,6 +1236,12 @@ llvm::PreservedAnalyses ColdTailDupPass::run(llvm::Function &F,
       continue;
     }
     if (InitialSelfLoops.contains(B)) {
+      continue;
+    }
+    // 只有带 PHI 的冷块值得复制以拆掉多前驱 PHI；无 PHI 的多前驱共享
+    // 冷退出块（例如多个错误分支共享的 fprintf + exit）复制只会产生
+    // 多份完全相同的代码。
+    if (B->phis().empty()) {
       continue;
     }
     unsigned InitialPreds = InitialPredCounts.lookup(B);

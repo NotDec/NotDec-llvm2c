@@ -6,6 +6,7 @@
 
 #include "notdec-llvm2c/StructuralAnalysis.h"
 
+#include <llvm/ADT/SmallPtrSet.h>
 #include <clang/AST/Expr.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
@@ -136,6 +137,42 @@ static bool hasOnlyDirectExtractValueUsers(const llvm::CallInst &Call) {
   return true;
 }
 
+static bool isKeepaliveOrMetadataCall(const llvm::CallBase &Call) {
+  const llvm::Function *Target = Call.getCalledFunction();
+  if (Target == nullptr) {
+    return false;
+  }
+  llvm::StringRef Name = Target->getName();
+  return Name == "notdec.register.native_frame.keep" ||
+         Name.starts_with("llvm.dbg") || Name.starts_with("llvm.lifetime");
+}
+
+// 仅通过保活/元数据调用（可直接或经由 bitcast/addrspacecast 中转）消费的值
+// 不需要在 C 里保留：调用本身被 visitCallInst 跳过，声明/转换也应一起跳过。
+static bool hasOnlyKeepaliveOrMetadataUses(
+    const llvm::Value &V,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &Visited) {
+  if (!Visited.insert(&V).second) {
+    return true;
+  }
+  for (const llvm::User *U : V.users()) {
+    if (auto *Call = llvm::dyn_cast<llvm::CallBase>(U)) {
+      if (isKeepaliveOrMetadataCall(*Call)) {
+        continue;
+      }
+    }
+    if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(U)) {
+      if ((Cast->getOpcode() == llvm::Instruction::BitCast ||
+           Cast->getOpcode() == llvm::Instruction::AddrSpaceCast) &&
+          hasOnlyKeepaliveOrMetadataUses(*Cast, Visited)) {
+        continue;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
 // CFGBuilder / LoadExprCreater：把 IR 指令翻译成 clang 语句和表达式，并挂到
 // 语句 CFG 上。拆 TU 的依据是它只依赖 CFGBuilder/SAFuncContext 的公开接口
 // （addExprOrStmt/addMapping/cacheExpr），不碰结构恢复。
@@ -150,6 +187,12 @@ void CFGBuilder::visitInstruction(llvm::Instruction &I) {
 void CFGBuilder::visitAllocaInst(llvm::AllocaInst &I) {
   // check if the instruction is in the entry block.
   if (isEntryLikeBlock(*I.getParent()) && !I.isArrayAllocation()) {
+    // 只被 native_frame.keep / dbg / lifetime 使用的 entry alloca 是死局部
+    // 变量（典型是孤立的 notdec_stack.native），不生成 C 声明。
+    llvm::SmallPtrSet<const llvm::Value *, 8> Visited;
+    if (!I.use_empty() && hasOnlyKeepaliveOrMetadataUses(I, Visited)) {
+      return;
+    }
     // create a local variable
     auto II = FCtx.getIdentifierInfo(FCtx.getIdentifierNamer().getTempName(I));
     auto PTy = FCtx.getTypeBuilder().getType(&I);
@@ -557,7 +600,8 @@ void CFGBuilder::visitCmpInst(llvm::CmpInst &I) {
 
 void CFGBuilder::visitCallInst(llvm::CallInst &I) {
   if (auto Target = I.getCalledFunction()) {
-    if (Target->getName().starts_with("llvm.dbg") ||
+    if (Target->getName() == "notdec.register.native_frame.keep" ||
+        Target->getName().starts_with("llvm.dbg") ||
         Target->getName().starts_with("llvm.lifetime") ||
         Target->getName().starts_with("llvm.assume")) {
       return;
@@ -915,6 +959,14 @@ void CFGBuilder::visitCastInst(llvm::CastInst &I) {
   // Ignore reg2mem alloca point inserted by reg2mem.
   if (I.getNumUses() == 0 && I.getName().starts_with("reg2mem alloca point")) {
     return;
+  }
+  if (!I.use_empty() &&
+      (I.getOpcode() == llvm::Instruction::BitCast ||
+       I.getOpcode() == llvm::Instruction::AddrSpaceCast)) {
+    llvm::SmallPtrSet<const llvm::Value *, 8> Visited;
+    if (hasOnlyKeepaliveOrMetadataUses(I, Visited)) {
+      return;
+    }
   }
   auto *Val = EB.visitValue(I.getOperand(0), &I, 0);
   auto destTy = getType(&I, nullptr, -1);

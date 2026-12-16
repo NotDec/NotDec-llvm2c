@@ -581,6 +581,164 @@ void testColdTailDupBranchToExitBlock() {
   assert(P2Sink->getArgOperand(0) == B);
 }
 
+void testColdTailDupSkipsNoPhiSharedColdBlock() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("cold-tail-dup-no-phi", Ctx);
+  llvm::Type *VoidTy = llvm::Type::getVoidTy(Ctx);
+  llvm::Type *I1 = llvm::Type::getInt1Ty(Ctx);
+  llvm::Type *I32 = llvm::Type::getInt32Ty(Ctx);
+  llvm::Type *I64 = llvm::Type::getInt64Ty(Ctx);
+
+  auto *Sink = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink", M);
+  auto *ExitFn = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I32}, false),
+      llvm::GlobalValue::ExternalLinkage, "exit_fn", M);
+  auto *F = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I1, I64}, false),
+      llvm::GlobalValue::ExternalLinkage, "cold_no_phi", M);
+
+  auto ArgIt = F->arg_begin();
+  llvm::Argument *Cond = &*ArgIt++;
+  llvm::Argument *A = &*ArgIt++;
+
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", F);
+  auto *P1 = llvm::BasicBlock::Create(Ctx, "p1", F);
+  auto *P2 = llvm::BasicBlock::Create(Ctx, "p2", F);
+  auto *Cold = llvm::BasicBlock::Create(Ctx, "cold", F);
+
+  llvm::IRBuilder<> Builder(Entry);
+  Builder.CreateCondBr(Cond, P1, P2);
+  Builder.SetInsertPoint(P1);
+  Builder.CreateBr(Cold);
+  Builder.SetInsertPoint(P2);
+  Builder.CreateBr(Cold);
+  Builder.SetInsertPoint(Cold);
+  Builder.CreateCall(Sink, {A});
+  Builder.CreateCall(ExitFn, {llvm::ConstantInt::get(I32, 1)});
+  Builder.CreateUnreachable();
+
+  llvm::FunctionAnalysisManager FAM;
+  notdec::llvm2c::ColdTailDupPass Pass;
+  (void)Pass.run(*F, FAM);
+
+  assert(verifies(*F));
+  bool ColdStillPresent = false;
+  bool HasDup = false;
+  unsigned SinkCalls = 0;
+  unsigned ExitCalls = 0;
+  for (llvm::BasicBlock &BB : *F) {
+    if (BB.getName() == "cold") {
+      ColdStillPresent = true;
+    }
+    if (BB.getName().ends_with("_dup")) {
+      HasDup = true;
+    }
+    for (llvm::Instruction &I : BB) {
+      if (auto *CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+        if (CI->getCalledFunction() == Sink) {
+          ++SinkCalls;
+        } else if (CI->getCalledFunction() == ExitFn) {
+          ++ExitCalls;
+        }
+      }
+    }
+  }
+  assert(ColdStillPresent);
+  assert(!HasDup);
+  assert(SinkCalls == 1);
+  assert(ExitCalls == 1);
+  assert(llvm::cast<llvm::BranchInst>(P1->getTerminator())->getSuccessor(0) ==
+         Cold);
+  assert(llvm::cast<llvm::BranchInst>(P2->getTerminator())->getSuccessor(0) ==
+         Cold);
+}
+
+void testColdTailDupMergesIdenticalNoPhiColdBlocks() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("cold-tail-merge-no-phi", Ctx);
+  llvm::Type *VoidTy = llvm::Type::getVoidTy(Ctx);
+  llvm::Type *I1 = llvm::Type::getInt1Ty(Ctx);
+  llvm::Type *I32 = llvm::Type::getInt32Ty(Ctx);
+  llvm::Type *I64 = llvm::Type::getInt64Ty(Ctx);
+
+  auto *Sink = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I64}, false),
+      llvm::GlobalValue::ExternalLinkage, "sink", M);
+  auto *ExitFn = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I32}, false),
+      llvm::GlobalValue::ExternalLinkage, "exit_fn", M);
+  auto *F = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I1, I64}, false),
+      llvm::GlobalValue::ExternalLinkage, "cold_merge_no_phi", M);
+
+  auto ArgIt = F->arg_begin();
+  llvm::Argument *Cond = &*ArgIt++;
+  llvm::Argument *A = &*ArgIt++;
+
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", F);
+  auto *P1 = llvm::BasicBlock::Create(Ctx, "p1", F);
+  auto *P2 = llvm::BasicBlock::Create(Ctx, "p2", F);
+  auto *Cold1 = llvm::BasicBlock::Create(Ctx, "cold1", F);
+  auto *Cold2 = llvm::BasicBlock::Create(Ctx, "cold2", F);
+
+  llvm::IRBuilder<> Builder(Entry);
+  Builder.CreateCondBr(Cond, P1, P2);
+  Builder.SetInsertPoint(P1);
+  Builder.CreateBr(Cold1);
+  Builder.SetInsertPoint(P2);
+  Builder.CreateBr(Cold2);
+  auto buildCold = [&](llvm::BasicBlock *BB) {
+    Builder.SetInsertPoint(BB);
+    auto *Add = Builder.CreateAdd(A, llvm::ConstantInt::get(I64, 32), "off");
+    auto *Ptr = Builder.CreateIntToPtr(Add, llvm::PointerType::getUnqual(Ctx),
+                                       "ptr");
+    auto *Load = Builder.CreateLoad(I64, Ptr, "val");
+    Builder.CreateCall(Sink, {Load});
+    Builder.CreateCall(ExitFn, {llvm::ConstantInt::get(I32, 1)});
+    Builder.CreateUnreachable();
+  };
+  buildCold(Cold1);
+  buildCold(Cold2);
+
+  llvm::FunctionAnalysisManager FAM;
+  notdec::llvm2c::ColdTailDupPass Pass;
+  (void)Pass.run(*F, FAM);
+
+  assert(verifies(*F));
+  unsigned ColdBlocks = 0;
+  unsigned SinkCalls = 0;
+  unsigned ExitCalls = 0;
+  llvm::BasicBlock *Merged = nullptr;
+  for (llvm::BasicBlock &BB : *F) {
+    if (BB.getName().starts_with("cold")) {
+      ++ColdBlocks;
+      Merged = &BB;
+    }
+    if (BB.getName().ends_with("_dup")) {
+      Merged = nullptr;
+    }
+    for (llvm::Instruction &I : BB) {
+      if (auto *CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+        if (CI->getCalledFunction() == Sink) {
+          ++SinkCalls;
+        } else if (CI->getCalledFunction() == ExitFn) {
+          ++ExitCalls;
+        }
+      }
+    }
+  }
+  assert(ColdBlocks == 1);
+  assert(Merged != nullptr);
+  assert(SinkCalls == 1);
+  assert(ExitCalls == 1);
+  assert(llvm::cast<llvm::BranchInst>(P1->getTerminator())->getSuccessor(0) ==
+         Merged);
+  assert(llvm::cast<llvm::BranchInst>(P2->getTerminator())->getSuccessor(0) ==
+         Merged);
+}
+
 void testDemotePhiSelfCopyFilter() {
   llvm::LLVMContext Ctx;
   llvm::Module M("phi-self-copy", Ctx);
@@ -879,6 +1037,8 @@ int main() {
   testHTypeResultErasesTypesForDemotedValues();
   testColdTailDupUnreachableExit();
   testColdTailDupBranchToExitBlock();
+  testColdTailDupSkipsNoPhiSharedColdBlock();
+  testColdTailDupMergesIdenticalNoPhiColdBlocks();
   testDemotePhiSelfCopyFilter();
   testDemotePhiCoalescesCopyChain();
   testDemotePhiPreservesSwap();

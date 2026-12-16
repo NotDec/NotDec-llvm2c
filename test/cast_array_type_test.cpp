@@ -12,6 +12,9 @@
 #include "notdec-llvm2c/Utils.h"
 
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <string>
 
@@ -25,6 +28,8 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/Support/raw_ostream.h>
+
+#include <unistd.h>
 
 namespace {
 
@@ -153,6 +158,27 @@ void checkNoArrayCast(Fixture &F, const char *What, clang::Expr *E,
   check(What, Text.find(ForbiddenCast) == std::string::npos);
 }
 
+void checkClangSyntax(const std::string &Code, const char *Label) {
+  static int Counter = 0;
+  std::string Path = "/tmp/notdec-cast-array-type-" +
+                     std::to_string(::getpid()) + "-" +
+                     std::to_string(Counter++) + ".c";
+  {
+    std::ofstream Out(Path);
+    Out << Code;
+  }
+  std::string Cmd =
+      std::string("/sn640/NotDec/llvm-22.1.0.obj/bin/clang") +
+      " -fsyntax-only -x c " + Path;
+  int Rc = std::system(Cmd.c_str());
+  if (Rc != 0) {
+    llvm::errs() << "FAIL: " << Label << ": clang -fsyntax-only failed\n"
+                 << Code << "\n";
+  }
+  std::remove(Path.c_str());
+  check(Label, Rc == 0);
+}
+
 } // namespace
 
 int main() {
@@ -235,6 +261,89 @@ int main() {
     checkNoArrayCast(F, "getNull decays array type", Null, "(char[16])");
     check("getNull target is pointer",
           Null != nullptr && Null->getType()->isPointerType());
+  }
+
+  // 整型字面量向标准整型目标的无损转换直接重建目标类型字面量。
+  {
+    auto &Ctx = F.clangCtx();
+    auto *Lit72L = clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt(64, 72), Ctx.LongTy, clang::SourceLocation());
+    clang::Expr *UL72 = F.TB().checkCast(Lit72L, Ctx.UnsignedLongTy);
+    check("72L -> unsigned long rebuilds literal",
+          llvm::isa<clang::IntegerLiteral>(UL72));
+    check("72L -> unsigned long has target type",
+          UL72->getType().getCanonicalType() == Ctx.UnsignedLongTy);
+    check("72L -> unsigned long prints 72UL", F.print(UL72) == "72UL");
+
+    auto *Lit1L = clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt(64, 1), Ctx.LongTy, clang::SourceLocation());
+    clang::Expr *UL1 = F.TB().checkCast(Lit1L, Ctx.UnsignedLongTy);
+    check("1L -> unsigned long rebuilds literal",
+          llvm::isa<clang::IntegerLiteral>(UL1));
+    check("1L -> unsigned long prints 1UL", F.print(UL1) == "1UL");
+
+    clang::Expr *UI72 = F.TB().checkCast(Lit72L, Ctx.UnsignedIntTy);
+    check("72L -> unsigned int rebuilds literal",
+          llvm::isa<clang::IntegerLiteral>(UI72));
+    check("72L -> unsigned int has target type",
+          UI72->getType().getCanonicalType() == Ctx.UnsignedIntTy);
+    check("72L -> unsigned int prints 72U", F.print(UI72) == "72U");
+
+    auto *Neg1L = clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt(64, static_cast<uint64_t>(-1)), Ctx.LongTy,
+        clang::SourceLocation());
+    clang::Expr *NegInt = F.TB().checkCast(Neg1L, Ctx.IntTy);
+    check("negative fitting literal rebuilds to int",
+          llvm::isa<clang::IntegerLiteral>(NegInt));
+    check("negative fitting literal has int type",
+          NegInt->getType().getCanonicalType() == Ctx.IntTy);
+    check("negative fitting literal prints -1", F.print(NegInt) == "-1");
+
+    clang::Expr *NegToUnsigned =
+        F.TB().checkCast(Neg1L, Ctx.UnsignedLongTy);
+    check("negative -> unsigned long keeps cast",
+          llvm::isa<clang::CStyleCastExpr>(NegToUnsigned));
+
+    auto *MaxUL = clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt::getMaxValue(64), Ctx.UnsignedLongTy,
+        clang::SourceLocation());
+    clang::Expr *OverflowLong = F.TB().checkCast(MaxUL, Ctx.LongTy);
+    check("ULONG_MAX -> long keeps cast",
+          llvm::isa<clang::CStyleCastExpr>(OverflowLong));
+
+    auto *BigUL = clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt(64, 0x100000000ULL), Ctx.UnsignedLongTy,
+        clang::SourceLocation());
+    clang::Expr *TruncUInt = F.TB().checkCast(BigUL, Ctx.UnsignedIntTy);
+    check("out-of-range -> unsigned int keeps cast",
+          llvm::isa<clang::CStyleCastExpr>(TruncUInt));
+
+    auto *MinInt = clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt(64, static_cast<uint64_t>(-2147483648LL)),
+        Ctx.LongTy, clang::SourceLocation());
+    clang::Expr *MinIntCast = F.TB().checkCast(MinInt, Ctx.IntTy);
+    check("signed min literal keeps cast to preserve type",
+          llvm::isa<clang::CStyleCastExpr>(MinIntCast));
+
+    auto *OneInt = clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt(32, 1), Ctx.IntTy, clang::SourceLocation());
+    clang::Expr *UShortCast = F.TB().checkCast(OneInt, Ctx.UnsignedShortTy);
+    check("1 -> unsigned short keeps cast (no Ui16 literal)",
+          llvm::isa<clang::CStyleCastExpr>(UShortCast));
+    check("unsigned short cast prints standard C",
+          F.print(UShortCast) == "(unsigned short)1");
+    clang::Expr *BoolCast = F.TB().checkCast(OneInt, Ctx.BoolTy);
+    check("1 -> _Bool keeps cast", llvm::isa<clang::CStyleCastExpr>(BoolCast));
+
+    std::string Code =
+        "void literal_casts(void) {\n"
+        "  unsigned long a = " + F.print(UL72) + ";\n"
+        "  unsigned long b = " + F.print(UL1) + ";\n"
+        "  unsigned int c = " + F.print(UI72) + ";\n"
+        "  int d = " + F.print(NegInt) + ";\n"
+        "  unsigned short e = " + F.print(UShortCast) + ";\n"
+        "}\n";
+    checkClangSyntax(Code, "rebuilt/kept literal casts are valid C");
   }
 
   llvm::errs() << "cast-array-type-test: " << Passed << " checks passed\n";

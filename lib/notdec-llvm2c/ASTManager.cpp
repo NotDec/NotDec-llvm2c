@@ -769,7 +769,17 @@ void ASTManager::print(DeclPrinter &Printer, bool FilterUnusedDefinitions) {
   OS << "// ====== End of Type Declarations ======\n\n";
 
   OS << "// ====== Function Declarations ======\n";
-  Printer.VisitTranslationUnitDecl(FunctionDeclarations);
+  Printer.VisitDeclContext(FunctionDeclarations, false, [](Decl *D) -> bool {
+    if (auto *FD = llvm::dyn_cast<clang::FunctionDecl>(D)) {
+      // 伪保活调用已被 CFGBuilder 跳过，不再发出外部前置声明。
+      llvm::StringRef Name = FD->getName();
+      if (Name == "notdec_register_native_frame_keep" ||
+          Name == "notdec.register.native_frame.keep") {
+        return false;
+      }
+    }
+    return true;
+  });
   OS << "// ====== End of Function Declarations ======\n\n";
 
   OS << "// ====== Type Definitions ======\n";
