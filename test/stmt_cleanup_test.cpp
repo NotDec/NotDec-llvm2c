@@ -5,19 +5,35 @@
 // 2. entry 非数组 alloca 若只被该类保活/元数据调用（含经由
 //    bitcast/addrspacecast 中转）使用，不生成局部变量声明；
 // 3. 有真实 load/store 使用的 alloca 仍保留声明。
+// 4. 渲染后 AST 清理：goto-return 内联、死 label 清理、前向跳过 goto 反转，
+//    以及 pwd / mv 同源的 structured_block_* 标签不遗漏、不重定义回归。
 
 #include "notdec-llvm2c/Interface.h"
+#include "notdec-llvm2c/ASTPrinter/StmtPrinter.h"
+#include "notdec-llvm2c/Utils.h"
 
 #include <cassert>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include <clang/AST/ASTContext.h>
+#include <clang/AST/Decl.h>
+#include <clang/AST/Expr.h>
+#include <clang/AST/Stmt.h>
+#include <clang/Basic/SourceLocation.h>
+#include <clang/Frontend/ASTUnit.h>
+#include <clang/Frontend/PCHContainerOperations.h>
+#include <clang/Tooling/Tooling.h>
+#include <llvm/ADT/APInt.h>
+#include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
@@ -28,10 +44,16 @@
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Triple.h>
 
 #include <unistd.h>
+
+namespace notdec::llvm2c {
+void cleanupRenderedStatements(clang::ASTContext &Ctx,
+                               std::vector<clang::Stmt *> &Stmts);
+}
 
 namespace {
 
@@ -248,7 +270,8 @@ std::unique_ptr<llvm::Module> makeDoWhileModule(llvm::LLVMContext &Ctx) {
 }
 
 std::string decompile(llvm::Module &M, bool FilterUnused,
-                      const std::string &Path) {
+                      const std::string &Path,
+                      const char *Structurer = "structured-phoenix") {
   llvm::LoopAnalysisManager LAM;
   llvm::FunctionAnalysisManager FAM;
   llvm::CGSCCAnalysisManager CGAM;
@@ -272,7 +295,7 @@ std::string decompile(llvm::Module &M, bool FilterUnused,
     return {};
   }
   llvm2c::Options Opts;
-  Opts.structurer = "structured-phoenix";
+  Opts.structurer = Structurer;
   Opts.filterUnusedDefinitions = FilterUnused;
   llvm2c::decompileModule(M, MAM, Out, std::move(Opts), nullptr);
   Out.flush();
@@ -473,6 +496,377 @@ void testKeepaliveCleanup(bool FilterUnused) {
   std::remove(Path.c_str());
 }
 
+struct AstCleanupFixture {
+  std::unique_ptr<clang::ASTUnit> AST{
+      clang::tooling::buildASTFromCodeWithArgs(
+          "int a; int b; int c;\nvoid f(void);\n",
+          {"-target", "x86_64-unknown-linux-gnu"}, "stmt-cleanup-ast.c")};
+
+  clang::ASTContext &Ctx() { return AST->getASTContext(); }
+  clang::IdentifierInfo *II(const char *Name) {
+    return &Ctx().Idents.get(Name);
+  }
+  clang::FunctionDecl *Func() {
+    for (clang::Decl *Decl : Ctx().getTranslationUnitDecl()->decls()) {
+      if (auto *FD = llvm::dyn_cast<clang::FunctionDecl>(Decl);
+          FD != nullptr && FD->getName() == "f") {
+        return FD;
+      }
+    }
+    return nullptr;
+  }
+  clang::VarDecl *Var(const char *Name) {
+    for (clang::Decl *Decl : Ctx().getTranslationUnitDecl()->decls()) {
+      if (auto *VD = llvm::dyn_cast<clang::VarDecl>(Decl);
+          VD != nullptr && VD->getName() == Name) {
+        return VD;
+      }
+    }
+    return nullptr;
+  }
+};
+
+clang::Expr *makeVarRef(AstCleanupFixture &F, const char *Name) {
+  clang::VarDecl *VD = F.Var(Name);
+  assert(VD != nullptr);
+  return clang::DeclRefExpr::Create(
+      F.Ctx(), clang::NestedNameSpecifierLoc(), clang::SourceLocation(), VD,
+      false, clang::SourceLocation(), VD->getType().getNonReferenceType(),
+      clang::VK_LValue);
+}
+
+clang::Stmt *makeAssignStmt(AstCleanupFixture &F, const char *Lhs,
+                            const char *Rhs) {
+  return clang::BinaryOperator::Create(
+      F.Ctx(), makeVarRef(F, Lhs), makeVarRef(F, Rhs), clang::BO_Assign,
+      F.Ctx().IntTy, clang::VK_LValue, clang::OK_Ordinary,
+      clang::SourceLocation(), clang::FPOptionsOverride());
+}
+
+clang::Expr *makeGEExpr(AstCleanupFixture &F, const char *Lhs,
+                        const char *Rhs) {
+  return clang::BinaryOperator::Create(
+      F.Ctx(), makeVarRef(F, Lhs), makeVarRef(F, Rhs), clang::BO_GE,
+      F.Ctx().IntTy, clang::VK_PRValue, clang::OK_Ordinary,
+      clang::SourceLocation(), clang::FPOptionsOverride());
+}
+
+clang::Expr *makeIntLiteral(AstCleanupFixture &F, int Value) {
+  return clang::IntegerLiteral::Create(
+      F.Ctx(), llvm::APInt(32, static_cast<uint64_t>(Value)), F.Ctx().IntTy,
+      clang::SourceLocation());
+}
+
+clang::Stmt *makeCompound(AstCleanupFixture &F,
+                          std::vector<clang::Stmt *> Body) {
+  return clang::CompoundStmt::Create(
+      F.Ctx(), Body, clang::FPOptionsOverride(), clang::SourceLocation(),
+      clang::SourceLocation());
+}
+
+clang::Stmt *makeIf(AstCleanupFixture &F, clang::Expr *Cond,
+                    clang::Stmt *Then) {
+  return clang::IfStmt::Create(
+      F.Ctx(), clang::SourceLocation(), clang::IfStatementKind::Ordinary,
+      nullptr, nullptr, Cond, clang::SourceLocation(),
+      clang::SourceLocation(), Then, clang::SourceLocation(), nullptr);
+}
+
+clang::LabelDecl *makeLabel(AstCleanupFixture &F, const char *Name) {
+  clang::FunctionDecl *FD = F.Func();
+  assert(FD != nullptr);
+  return clang::LabelDecl::Create(F.Ctx(), FD, clang::SourceLocation(),
+                                  F.II(Name));
+}
+
+clang::Stmt *makeLabelStmt(AstCleanupFixture &F, clang::LabelDecl *Label) {
+  return new (F.Ctx())
+      clang::LabelStmt(clang::SourceLocation(), Label,
+                       new (F.Ctx()) clang::NullStmt(clang::SourceLocation()));
+}
+
+clang::Stmt *makeGoto(AstCleanupFixture &F, clang::LabelDecl *Label) {
+  return new (F.Ctx())
+      clang::GotoStmt(Label, clang::SourceLocation(), clang::SourceLocation());
+}
+
+clang::Stmt *makeReturn(AstCleanupFixture &F, clang::Expr *Value = nullptr) {
+  return clang::ReturnStmt::Create(F.Ctx(), clang::SourceLocation(), Value,
+                                   nullptr);
+}
+
+std::string printStmtList(AstCleanupFixture &F,
+                          const std::vector<clang::Stmt *> &Stmts) {
+  std::string Out;
+  llvm::raw_string_ostream OS(Out);
+  clang::PrintingPolicy Policy = F.Ctx().getPrintingPolicy();
+  llvm2c::StmtPrinter Printer(OS, nullptr, Policy, 0, "\n", &F.Ctx());
+  for (clang::Stmt *Stmt : Stmts) {
+    Printer.PrintStmt(Stmt);
+  }
+  OS.flush();
+  return Out;
+}
+
+bool astStmtListSyntaxOk(AstCleanupFixture &F,
+                         const std::vector<clang::Stmt *> &Stmts,
+                         const char *RetType, const char *Label) {
+  std::string Code = std::string(RetType) +
+                     " f(int c, int a, int b) {\n" +
+                     printStmtList(F, Stmts) + "}\n";
+  std::string Path = tempPath(".c");
+  {
+    std::ofstream Out(Path);
+    Out << Code;
+  }
+  bool Ok = clangSyntaxOk(Path, Label);
+  if (!Ok) {
+    llvm::errs() << "generated AST cleanup output:\n" << Code << "\n";
+  }
+  std::remove(Path.c_str());
+  return Ok;
+}
+
+bool checkStructuredLabelsUniqueAndDefined(const std::string &C) {
+  std::map<std::string, int> Defs;
+  std::map<std::string, int> Gotos;
+  const std::string Prefix = "structured_block_";
+  std::istringstream In(C);
+  std::string Line;
+  while (std::getline(In, Line)) {
+    std::size_t Pos = 0;
+    while ((Pos = Line.find(Prefix, Pos)) != std::string::npos) {
+      std::size_t Begin = Pos + Prefix.size();
+      std::size_t End = Begin;
+      while (End < Line.size() &&
+             std::isdigit(static_cast<unsigned char>(Line[End]))) {
+        ++End;
+      }
+      if (End == Begin) {
+        Pos = Begin;
+        continue;
+      }
+      std::string Name = Line.substr(Pos, End - Pos);
+      bool IsGoto = Pos >= 5 && Line.compare(Pos - 5, 5, "goto ") == 0;
+      if (IsGoto) {
+        ++Gotos[Name];
+      } else if (End < Line.size() && Line[End] == ':') {
+        ++Defs[Name];
+      }
+      Pos = End;
+    }
+  }
+  for (const auto &[Name, Count] : Gotos) {
+    if (Defs[Name] != 1) {
+      return false;
+    }
+  }
+  for (const auto &[Name, Count] : Defs) {
+    if (Count != 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::unique_ptr<llvm::Module> parseIrString(llvm::StringRef Ir,
+                                            llvm::LLVMContext &Ctx) {
+  llvm::SMDiagnostic Err;
+  std::unique_ptr<llvm::Module> M = llvm::parseAssemblyString(Ir, Err, Ctx);
+  if (M == nullptr) {
+    Err.print("stmt-cleanup-test", llvm::errs());
+  }
+  return M;
+}
+
+void testReturnGotoInlineCleanup() {
+  AstCleanupFixture F;
+  auto *Lret = makeLabel(F, "L_ret");
+  std::vector<clang::Stmt *> Stmts = {
+      makeIf(F, makeVarRef(F, "c"),
+             makeCompound(F, {makeGoto(F, Lret)})),
+      makeAssignStmt(F, "a", "b"),
+      makeLabelStmt(F, Lret),
+      makeReturn(F),
+  };
+  llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+  std::string Out = printStmtList(F, Stmts);
+  check("goto-return: goto removed", Out.find("goto") == std::string::npos);
+  check("goto-return: L_ret label removed",
+        Out.find("L_ret") == std::string::npos);
+  check("goto-return: if (c) retained", Out.find("if (c)") != std::string::npos);
+  check("goto-return: return inlined", Out.find("return;") != std::string::npos);
+  check("goto-return: clang syntax ok",
+        astStmtListSyntaxOk(F, Stmts, "void", "goto-return AST"));
+
+  AstCleanupFixture G;
+  auto *LretLit = makeLabel(G, "L_ret_lit");
+  std::vector<clang::Stmt *> LiteralStmts = {
+      makeIf(G, makeVarRef(G, "c"),
+             makeCompound(G, {makeGoto(G, LretLit)})),
+      makeAssignStmt(G, "a", "b"),
+      makeLabelStmt(G, LretLit),
+      makeReturn(G, makeIntLiteral(G, 0)),
+  };
+  llvm2c::cleanupRenderedStatements(G.Ctx(), LiteralStmts);
+  std::string LiteralOut = printStmtList(G, LiteralStmts);
+  check("literal-return: goto removed",
+        LiteralOut.find("goto") == std::string::npos);
+  check("literal-return: label removed",
+        LiteralOut.find("L_ret_lit") == std::string::npos);
+  check("literal-return: return 0 inlined",
+        LiteralOut.find("return 0;") != std::string::npos);
+  check("literal-return: clang syntax ok",
+        astStmtListSyntaxOk(G, LiteralStmts, "int", "literal-return AST"));
+}
+
+void testForwardSkipGotoInversion() {
+  AstCleanupFixture F;
+  auto *L = makeLabel(F, "L");
+  std::vector<clang::Stmt *> Stmts = {
+      makeIf(F, makeGEExpr(F, "a", "b"),
+             makeCompound(F, {makeGoto(F, L)})),
+      makeAssignStmt(F, "a", "b"),
+      makeLabelStmt(F, L),
+  };
+  llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+  std::string Out = printStmtList(F, Stmts);
+  check("forward-skip: goto removed", Out.find("goto") == std::string::npos);
+  check("forward-skip: L label removed", Out.find("L:") == std::string::npos);
+  check("forward-skip: condition inverted to a < b",
+        Out.find("if (a < b)") != std::string::npos);
+  check("forward-skip: skipped statement preserved",
+        Out.find("a = b;") != std::string::npos);
+  check("forward-skip: clang syntax ok",
+        astStmtListSyntaxOk(F, Stmts, "void", "forward-skip AST"));
+}
+
+void testDeadLabelCleanupCountsGotos() {
+  AstCleanupFixture F;
+  auto *L = makeLabel(F, "L");
+  std::vector<clang::Stmt *> Stmts = {
+      makeIf(F, makeVarRef(F, "c"),
+             makeCompound(F, {makeGoto(F, L)})),
+      makeAssignStmt(F, "a", "b"),
+      makeLabelStmt(F, L),
+      makeAssignStmt(F, "b", "a"),
+      makeReturn(F),
+      makeGoto(F, L),
+  };
+  llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+  std::string Out = printStmtList(F, Stmts);
+  check("dead-label: referenced label kept",
+        Out.find("L:") != std::string::npos);
+  check("dead-label: both gotos kept",
+        countOccurrences(Out, "goto L;") == 2);
+  check("dead-label: clang syntax ok",
+        astStmtListSyntaxOk(F, Stmts, "void", "dead-label AST"));
+}
+
+constexpr const char *PwdLabelIr = R"IR(
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+
+define i64 @FUN_2db1() {
+entry:
+  br label %bb_2e06
+
+bb_2e02:                                          ; preds = %bb_2e26, %bb_2e06
+  %unique_4700_829 = add i64 0, 0
+  br label %bb_2e06
+
+bb_2e06:                                          ; preds = %bb_2e02, %entry
+  switch i8 0, label %bb_2e02 [
+    i8 0, label %bb_2ea0
+    i8 47, label %bb_2ea0
+    i8 46, label %bb_2e26
+  ]
+
+bb_2e26:                                          ; preds = %bb_2e06
+  switch i8 0, label %bb_2e02 [
+    i8 0, label %bb_2ea0
+    i8 47, label %bb_2ea0
+  ]
+
+bb_2ea0:                                          ; preds = %bb_2e26, %bb_2e26, %bb_2e06, %bb_2e06
+  ret i64 0
+}
+)IR";
+
+constexpr const char *MvDupLabelIr = R"IR(
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+
+define i8 @FUN_10c50() {
+entry:
+  br label %bb_10d27
+
+bb_10d27:                                         ; preds = %entry
+  br i1 false, label %bb_10eb0, label %bb_10ee1
+
+bb_10eb0:                                         ; preds = %bb_10d27
+  br i1 false, label %bb_10ec0, label %bb_113a9
+
+bb_10ec0:                                         ; preds = %bb_10eb0
+  %unique_de00_4207 = load i32, ptr null, align 1
+  unreachable
+
+bb_10ee1:                                         ; preds = %bb_10d27
+  br i1 false, label %bb_10ee1.common.ret_crit_edge, label %bb_113a9
+
+bb_10ee1.common.ret_crit_edge:                    ; preds = %bb_10ee1
+  ret i8 0
+
+bb_113a9:                                         ; preds = %bb_10ee1, %bb_10eb0
+  %0 = call i64 @llvm.fshl.i64(i64 0, i64 0, i64 0)
+  ret i8 0
+}
+
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+)IR";
+
+void testPwdLabelRegression() {
+  llvm::LLVMContext Ctx;
+  std::unique_ptr<llvm::Module> M = parseIrString(PwdLabelIr, Ctx);
+  check("pwd regression: IR parses", M != nullptr);
+  if (M == nullptr) {
+    return;
+  }
+  std::string Path = tempPath(".c");
+  std::string C = decompile(*M, true, Path, "structured-sailr");
+  check("pwd regression: output non-empty", !C.empty());
+  check("pwd regression: labels unique and defined",
+        checkStructuredLabelsUniqueAndDefined(C));
+  check("pwd regression: stale target not emitted",
+        C.find("structured_block_5") == std::string::npos);
+  check("pwd regression: redirected label emitted",
+        C.find("structured_block_7:") != std::string::npos);
+  check("pwd regression: clang syntax ok",
+        clangSyntaxOk(Path, "pwd labeled regression"));
+  std::remove(Path.c_str());
+}
+
+void testMvDuplicateLabelRegression() {
+  llvm::LLVMContext Ctx;
+  std::unique_ptr<llvm::Module> M = parseIrString(MvDupLabelIr, Ctx);
+  check("mv regression: IR parses", M != nullptr);
+  if (M == nullptr) {
+    return;
+  }
+  std::string Path = tempPath(".c");
+  std::string C = decompile(*M, true, Path, "structured-sailr");
+  check("mv regression: output non-empty", !C.empty());
+  check("mv regression: labels unique and defined",
+        checkStructuredLabelsUniqueAndDefined(C));
+  check("mv regression: targeted label kept",
+        C.find("structured_block_7:") != std::string::npos);
+  check("mv regression: goto kept",
+        C.find("goto structured_block_7;") != std::string::npos);
+  check("mv regression: clang syntax ok",
+        clangSyntaxOk(Path, "mv duplicate label regression"));
+  std::remove(Path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -481,6 +875,11 @@ int main() {
   testLoadExprCanCloneDependencies(false);
   testLoadExprCanCloneDependencies(true);
   testDoWhileTailIfCleanup();
+  testReturnGotoInlineCleanup();
+  testForwardSkipGotoInversion();
+  testDeadLabelCleanupCountsGotos();
+  testPwdLabelRegression();
+  testMvDuplicateLabelRegression();
   llvm::errs() << "stmt-cleanup-test: " << Passed << " checks passed\n";
   return 0;
 }

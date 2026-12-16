@@ -26,6 +26,9 @@ namespace notdec::llvm2c {
 
 namespace st = notdec::backend::structuring;
 
+void cleanupRenderedStatements(clang::ASTContext &Ctx,
+                               std::vector<clang::Stmt *> &Stmts);
+
 namespace {
 
 clang::VarDecl *assignmentTargetVar(clang::Stmt *Stmt) {
@@ -144,6 +147,605 @@ clang::FunctionDecl *directZeroArgCallee(clang::CallExpr *Call) {
   return llvm::dyn_cast_or_null<clang::FunctionDecl>(DeclRef->getDecl());
 }
 
+class RenderedStmtCleaner {
+  clang::ASTContext &Ctx;
+
+public:
+  explicit RenderedStmtCleaner(clang::ASTContext &Ctx) : Ctx(Ctx) {}
+
+  static clang::GotoStmt *singleGotoStmt(clang::Stmt *Stmt) {
+    if (auto *Goto = llvm::dyn_cast_or_null<clang::GotoStmt>(Stmt)) {
+      return Goto;
+    }
+    auto *Compound = llvm::dyn_cast_or_null<clang::CompoundStmt>(Stmt);
+    if (Compound == nullptr || Compound->size() != 1) {
+      return nullptr;
+    }
+    return llvm::dyn_cast_or_null<clang::GotoStmt>(Compound->body_front());
+  }
+
+  static bool stmtContainsAnyLabel(const clang::Stmt *Stmt) {
+    if (Stmt == nullptr) {
+      return false;
+    }
+    if (llvm::isa<clang::LabelStmt>(Stmt)) {
+      return true;
+    }
+    for (const clang::Stmt *Child : Stmt->children()) {
+      if (stmtContainsAnyLabel(Child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  clang::Expr *invertCond(clang::Expr *Cond) {
+    if (auto *BO = llvm::dyn_cast<clang::BinaryOperator>(Cond)) {
+      clang::BinaryOperatorKind Inverted;
+      switch (BO->getOpcode()) {
+      case clang::BO_EQ:
+        Inverted = clang::BO_NE;
+        break;
+      case clang::BO_NE:
+        Inverted = clang::BO_EQ;
+        break;
+      case clang::BO_LT:
+        Inverted = clang::BO_GE;
+        break;
+      case clang::BO_GT:
+        Inverted = clang::BO_LE;
+        break;
+      case clang::BO_LE:
+        Inverted = clang::BO_GT;
+        break;
+      case clang::BO_GE:
+        Inverted = clang::BO_LT;
+        break;
+      default:
+        return createUnaryOperator(Ctx, Cond, clang::UO_LNot, Ctx.IntTy,
+                                   clang::VK_PRValue);
+      }
+      return createBinaryOperator(Ctx, BO->getLHS(), BO->getRHS(), Inverted,
+                                  BO->getType(), BO->getValueKind());
+    }
+    return createUnaryOperator(Ctx, Cond, clang::UO_LNot, Ctx.IntTy,
+                               clang::VK_PRValue);
+  }
+
+  static bool isSideEffectFreeLiteralExpr(const clang::Expr *Expr) {
+    while (Expr != nullptr) {
+      if (const auto *Paren = llvm::dyn_cast<clang::ParenExpr>(Expr)) {
+        Expr = Paren->getSubExpr();
+        continue;
+      }
+      if (const auto *Cast = llvm::dyn_cast<clang::CastExpr>(Expr)) {
+        Expr = Cast->getSubExpr();
+        continue;
+      }
+      break;
+    }
+    if (Expr == nullptr) {
+      return false;
+    }
+    if (llvm::isa<clang::IntegerLiteral>(Expr) ||
+        llvm::isa<clang::CharacterLiteral>(Expr) ||
+        llvm::isa<clang::FloatingLiteral>(Expr)) {
+      return true;
+    }
+    if (const auto *Unary = llvm::dyn_cast<clang::UnaryOperator>(Expr)) {
+      switch (Unary->getOpcode()) {
+      case clang::UO_Plus:
+      case clang::UO_Minus:
+      case clang::UO_LNot:
+      case clang::UO_Not:
+        return isSideEffectFreeLiteralExpr(Unary->getSubExpr());
+      default:
+        return false;
+      }
+    }
+    return false;
+  }
+
+  static bool isSafeReturnStatement(const clang::ReturnStmt *Ret) {
+    if (Ret == nullptr) {
+      return false;
+    }
+    const clang::Expr *Value = Ret->getRetValue();
+    return Value == nullptr || isSideEffectFreeLiteralExpr(Value);
+  }
+
+  void collectSafeReturnTargetsInStmt(
+      const clang::Stmt *Stmt,
+      std::map<const clang::LabelDecl *, clang::ReturnStmt *> &Targets) {
+    if (Stmt == nullptr) {
+      return;
+    }
+    if (const auto *Compound = llvm::dyn_cast<clang::CompoundStmt>(Stmt)) {
+      std::vector<clang::Stmt *> Body(Compound->body_begin(),
+                                      Compound->body_end());
+      collectSafeReturnTargetsInList(Body, Targets);
+      return;
+    }
+    if (const auto *If = llvm::dyn_cast<clang::IfStmt>(Stmt)) {
+      collectSafeReturnTargetsInStmt(If->getThen(), Targets);
+      collectSafeReturnTargetsInStmt(If->getElse(), Targets);
+      return;
+    }
+    if (const auto *Switch = llvm::dyn_cast<clang::SwitchStmt>(Stmt)) {
+      collectSafeReturnTargetsInStmt(Switch->getBody(), Targets);
+      return;
+    }
+    if (const auto *Case = llvm::dyn_cast<clang::CaseStmt>(Stmt)) {
+      collectSafeReturnTargetsInStmt(Case->getSubStmt(), Targets);
+      return;
+    }
+    if (const auto *Default = llvm::dyn_cast<clang::DefaultStmt>(Stmt)) {
+      collectSafeReturnTargetsInStmt(Default->getSubStmt(), Targets);
+      return;
+    }
+    if (const auto *While = llvm::dyn_cast<clang::WhileStmt>(Stmt)) {
+      collectSafeReturnTargetsInStmt(While->getBody(), Targets);
+      return;
+    }
+    if (const auto *Do = llvm::dyn_cast<clang::DoStmt>(Stmt)) {
+      collectSafeReturnTargetsInStmt(Do->getBody(), Targets);
+      return;
+    }
+    if (const auto *For = llvm::dyn_cast<clang::ForStmt>(Stmt)) {
+      collectSafeReturnTargetsInStmt(For->getBody(), Targets);
+      return;
+    }
+    if (const auto *Label = llvm::dyn_cast<clang::LabelStmt>(Stmt)) {
+      collectSafeReturnTargetsInStmt(Label->getSubStmt(), Targets);
+    }
+  }
+
+  void collectSafeReturnTargetsInList(
+      const std::vector<clang::Stmt *> &List,
+      std::map<const clang::LabelDecl *, clang::ReturnStmt *> &Targets) {
+    for (std::size_t I = 0; I < List.size(); ++I) {
+      clang::Stmt *Stmt = List[I];
+      if (auto *Label = llvm::dyn_cast_or_null<clang::LabelStmt>(Stmt)) {
+        clang::ReturnStmt *Ret = nullptr;
+        if (auto *Sub =
+                llvm::dyn_cast<clang::ReturnStmt>(Label->getSubStmt())) {
+          Ret = Sub;
+        } else if (I + 1 < List.size()) {
+          if (auto *NextRet =
+                  llvm::dyn_cast<clang::ReturnStmt>(List[I + 1])) {
+            Ret = NextRet;
+          } else if (auto *Compound =
+                         llvm::dyn_cast<clang::CompoundStmt>(List[I + 1])) {
+            if (Compound->size() == 1) {
+              Ret = llvm::dyn_cast<clang::ReturnStmt>(Compound->body_front());
+            }
+          }
+        }
+        if (Label->getDecl() != nullptr && isSafeReturnStatement(Ret)) {
+          Targets.emplace(Label->getDecl(), Ret);
+        }
+      }
+      collectSafeReturnTargetsInStmt(Stmt, Targets);
+    }
+  }
+
+  bool inlineSafeReturnGotosInStmt(
+      clang::Stmt *&Stmt,
+      const std::map<const clang::LabelDecl *, clang::ReturnStmt *> &Targets) {
+    if (Stmt == nullptr) {
+      return false;
+    }
+    if (auto *Goto = llvm::dyn_cast<clang::GotoStmt>(Stmt)) {
+      auto It = Targets.find(Goto->getLabel());
+      if (It == Targets.end()) {
+        return false;
+      }
+      Stmt = clang::ReturnStmt::Create(Ctx, clang::SourceLocation(),
+                                       It->second->getRetValue(), nullptr);
+      return true;
+    }
+    if (auto *Compound = llvm::dyn_cast<clang::CompoundStmt>(Stmt)) {
+      std::vector<clang::Stmt *> Body(Compound->body_begin(),
+                                      Compound->body_end());
+      if (!inlineSafeReturnGotosInList(Body, Targets)) {
+        return false;
+      }
+      Stmt = clang::CompoundStmt::Create(
+          Ctx, Body, clang::FPOptionsOverride(), clang::SourceLocation(),
+          clang::SourceLocation());
+      return true;
+    }
+    if (auto *If = llvm::dyn_cast<clang::IfStmt>(Stmt)) {
+      bool Changed = false;
+      clang::Stmt *Then = If->getThen();
+      if (inlineSafeReturnGotosInStmt(Then, Targets)) {
+        If->setThen(Then);
+        Changed = true;
+      }
+      clang::Stmt *Else = If->getElse();
+      if (inlineSafeReturnGotosInStmt(Else, Targets)) {
+        If->setElse(Else);
+        Changed = true;
+      }
+      return Changed;
+    }
+    if (auto *Switch = llvm::dyn_cast<clang::SwitchStmt>(Stmt)) {
+      clang::Stmt *Body = Switch->getBody();
+      if (inlineSafeReturnGotosInStmt(Body, Targets)) {
+        Switch->setBody(Body);
+        return true;
+      }
+      return false;
+    }
+    if (auto *Case = llvm::dyn_cast<clang::CaseStmt>(Stmt)) {
+      clang::Stmt *Sub = Case->getSubStmt();
+      if (inlineSafeReturnGotosInStmt(Sub, Targets)) {
+        Case->setSubStmt(Sub);
+        return true;
+      }
+      return false;
+    }
+    if (auto *Default = llvm::dyn_cast<clang::DefaultStmt>(Stmt)) {
+      clang::Stmt *Sub = Default->getSubStmt();
+      if (inlineSafeReturnGotosInStmt(Sub, Targets)) {
+        Default->setSubStmt(Sub);
+        return true;
+      }
+      return false;
+    }
+    if (auto *While = llvm::dyn_cast<clang::WhileStmt>(Stmt)) {
+      clang::Stmt *Body = While->getBody();
+      if (inlineSafeReturnGotosInStmt(Body, Targets)) {
+        While->setBody(Body);
+        return true;
+      }
+      return false;
+    }
+    if (auto *Do = llvm::dyn_cast<clang::DoStmt>(Stmt)) {
+      clang::Stmt *Body = Do->getBody();
+      if (inlineSafeReturnGotosInStmt(Body, Targets)) {
+        Do->setBody(Body);
+        return true;
+      }
+      return false;
+    }
+    if (auto *For = llvm::dyn_cast<clang::ForStmt>(Stmt)) {
+      clang::Stmt *Body = For->getBody();
+      if (inlineSafeReturnGotosInStmt(Body, Targets)) {
+        For->setBody(Body);
+        return true;
+      }
+      return false;
+    }
+    if (auto *Label = llvm::dyn_cast<clang::LabelStmt>(Stmt)) {
+      clang::Stmt *Sub = Label->getSubStmt();
+      if (inlineSafeReturnGotosInStmt(Sub, Targets)) {
+        Label->setSubStmt(Sub);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool inlineSafeReturnGotosInList(
+      std::vector<clang::Stmt *> &List,
+      const std::map<const clang::LabelDecl *, clang::ReturnStmt *> &Targets) {
+    bool Changed = false;
+    for (clang::Stmt *&Stmt : List) {
+      Changed |= inlineSafeReturnGotosInStmt(Stmt, Targets);
+    }
+    return Changed;
+  }
+
+  static void countGotoRefsInStmt(
+      const clang::Stmt *Stmt,
+      std::map<const clang::LabelDecl *, unsigned> &Counts) {
+    if (Stmt == nullptr) {
+      return;
+    }
+    if (const auto *Goto = llvm::dyn_cast<clang::GotoStmt>(Stmt)) {
+      if (Goto->getLabel() != nullptr) {
+        ++Counts[Goto->getLabel()];
+      }
+    }
+    for (const clang::Stmt *Child : Stmt->children()) {
+      countGotoRefsInStmt(Child, Counts);
+    }
+  }
+
+  void countAllGotoRefs(
+      const std::vector<clang::Stmt *> &Stmts,
+      std::map<const clang::LabelDecl *, unsigned> &Counts) const {
+    for (const clang::Stmt *Stmt : Stmts) {
+      countGotoRefsInStmt(Stmt, Counts);
+    }
+  }
+
+  bool invertForwardSkipInStmt(
+      clang::Stmt *&Stmt,
+      const std::map<const clang::LabelDecl *, unsigned> &Counts) {
+    if (Stmt == nullptr) {
+      return false;
+    }
+    if (auto *Compound = llvm::dyn_cast<clang::CompoundStmt>(Stmt)) {
+      std::vector<clang::Stmt *> Body(Compound->body_begin(),
+                                      Compound->body_end());
+      if (!invertForwardSkipInList(Body, Counts)) {
+        return false;
+      }
+      Stmt = clang::CompoundStmt::Create(
+          Ctx, Body, clang::FPOptionsOverride(), clang::SourceLocation(),
+          clang::SourceLocation());
+      return true;
+    }
+    if (auto *If = llvm::dyn_cast<clang::IfStmt>(Stmt)) {
+      clang::Stmt *Then = If->getThen();
+      if (invertForwardSkipInStmt(Then, Counts)) {
+        If->setThen(Then);
+        return true;
+      }
+      clang::Stmt *Else = If->getElse();
+      if (invertForwardSkipInStmt(Else, Counts)) {
+        If->setElse(Else);
+        return true;
+      }
+      return false;
+    }
+    if (auto *Switch = llvm::dyn_cast<clang::SwitchStmt>(Stmt)) {
+      clang::Stmt *Body = Switch->getBody();
+      if (invertForwardSkipInStmt(Body, Counts)) {
+        Switch->setBody(Body);
+        return true;
+      }
+      return false;
+    }
+    if (auto *Case = llvm::dyn_cast<clang::CaseStmt>(Stmt)) {
+      clang::Stmt *Sub = Case->getSubStmt();
+      if (invertForwardSkipInStmt(Sub, Counts)) {
+        Case->setSubStmt(Sub);
+        return true;
+      }
+      return false;
+    }
+    if (auto *Default = llvm::dyn_cast<clang::DefaultStmt>(Stmt)) {
+      clang::Stmt *Sub = Default->getSubStmt();
+      if (invertForwardSkipInStmt(Sub, Counts)) {
+        Default->setSubStmt(Sub);
+        return true;
+      }
+      return false;
+    }
+    if (auto *While = llvm::dyn_cast<clang::WhileStmt>(Stmt)) {
+      clang::Stmt *Body = While->getBody();
+      if (invertForwardSkipInStmt(Body, Counts)) {
+        While->setBody(Body);
+        return true;
+      }
+      return false;
+    }
+    if (auto *Do = llvm::dyn_cast<clang::DoStmt>(Stmt)) {
+      clang::Stmt *Body = Do->getBody();
+      if (invertForwardSkipInStmt(Body, Counts)) {
+        Do->setBody(Body);
+        return true;
+      }
+      return false;
+    }
+    if (auto *For = llvm::dyn_cast<clang::ForStmt>(Stmt)) {
+      clang::Stmt *Body = For->getBody();
+      if (invertForwardSkipInStmt(Body, Counts)) {
+        For->setBody(Body);
+        return true;
+      }
+      return false;
+    }
+    if (auto *Label = llvm::dyn_cast<clang::LabelStmt>(Stmt)) {
+      clang::Stmt *Sub = Label->getSubStmt();
+      if (invertForwardSkipInStmt(Sub, Counts)) {
+        Label->setSubStmt(Sub);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool invertForwardSkipInList(
+      std::vector<clang::Stmt *> &List,
+      const std::map<const clang::LabelDecl *, unsigned> &Counts) {
+    for (clang::Stmt *&Stmt : List) {
+      if (invertForwardSkipInStmt(Stmt, Counts)) {
+        return true;
+      }
+    }
+
+    for (std::size_t I = 0; I < List.size(); ++I) {
+      auto *If = llvm::dyn_cast_or_null<clang::IfStmt>(List[I]);
+      if (If == nullptr || If->getElse() != nullptr) {
+        continue;
+      }
+      clang::GotoStmt *Goto = singleGotoStmt(If->getThen());
+      if (Goto == nullptr || Goto->getLabel() == nullptr) {
+        continue;
+      }
+      auto CountIt = Counts.find(Goto->getLabel());
+      if (CountIt == Counts.end() || CountIt->second != 1) {
+        continue;
+      }
+
+      std::size_t LabelIndex = List.size();
+      for (std::size_t J = I + 1; J < List.size(); ++J) {
+        if (auto *Label = llvm::dyn_cast_or_null<clang::LabelStmt>(List[J])) {
+          if (Label->getDecl() == Goto->getLabel() &&
+              llvm::isa<clang::NullStmt>(Label->getSubStmt()) && J > I + 1) {
+            LabelIndex = J;
+          }
+          break;
+        }
+        if (stmtContainsAnyLabel(List[J])) {
+          break;
+        }
+      }
+      if (LabelIndex == List.size()) {
+        continue;
+      }
+
+      std::vector<clang::Stmt *> Body;
+      Body.reserve(LabelIndex - I - 1);
+      for (std::size_t J = I + 1; J < LabelIndex; ++J) {
+        Body.push_back(List[J]);
+      }
+      clang::Expr *Inverted = invertCond(If->getCond());
+      clang::Stmt *NewThen = clang::CompoundStmt::Create(
+          Ctx, Body, clang::FPOptionsOverride(), clang::SourceLocation(),
+          clang::SourceLocation());
+      auto *NewIf = clang::IfStmt::Create(
+          Ctx, clang::SourceLocation(), clang::IfStatementKind::Ordinary,
+          nullptr, nullptr, Inverted, clang::SourceLocation(),
+          clang::SourceLocation(), NewThen, clang::SourceLocation(), nullptr);
+      std::vector<clang::Stmt *> Replacement;
+      Replacement.reserve(List.size() - (LabelIndex - I) + 1);
+      Replacement.insert(Replacement.end(), List.begin(), List.begin() + I);
+      Replacement.push_back(NewIf);
+      Replacement.insert(Replacement.end(), List.begin() + LabelIndex + 1,
+                         List.end());
+      List = std::move(Replacement);
+      return true;
+    }
+    return false;
+  }
+
+  static bool hasGotoRef(
+      const std::map<const clang::LabelDecl *, unsigned> &Counts,
+      const clang::LabelDecl *Decl) {
+    auto It = Counts.find(Decl);
+    return It != Counts.end() && It->second != 0;
+  }
+
+  void removeDeadLabelsInList(
+      std::vector<clang::Stmt *> &List,
+      const std::map<const clang::LabelDecl *, unsigned> &Counts) {
+    std::vector<clang::Stmt *> Filtered;
+    Filtered.reserve(List.size());
+    for (clang::Stmt *Stmt : List) {
+      if (auto *Label = llvm::dyn_cast_or_null<clang::LabelStmt>(Stmt);
+          Label != nullptr && !hasGotoRef(Counts, Label->getDecl())) {
+        clang::Stmt *Sub = Label->getSubStmt();
+        if (Sub != nullptr && !llvm::isa<clang::NullStmt>(Sub)) {
+          removeDeadLabelsInStmt(Sub, Counts);
+          Filtered.push_back(Sub);
+        }
+        continue;
+      }
+      removeDeadLabelsInStmt(Stmt, Counts);
+      if (Stmt != nullptr) {
+        Filtered.push_back(Stmt);
+      }
+    }
+    List = std::move(Filtered);
+  }
+
+  void removeDeadLabelsInStmt(
+      clang::Stmt *&Stmt,
+      const std::map<const clang::LabelDecl *, unsigned> &Counts) {
+    if (Stmt == nullptr) {
+      return;
+    }
+    if (auto *Label = llvm::dyn_cast<clang::LabelStmt>(Stmt)) {
+      if (!hasGotoRef(Counts, Label->getDecl())) {
+        clang::Stmt *Sub = Label->getSubStmt();
+        if (Sub == nullptr) {
+          Stmt = new (Ctx) clang::NullStmt(clang::SourceLocation());
+        } else {
+          removeDeadLabelsInStmt(Sub, Counts);
+          Stmt = Sub;
+        }
+        return;
+      }
+      clang::Stmt *Sub = Label->getSubStmt();
+      removeDeadLabelsInStmt(Sub, Counts);
+      Label->setSubStmt(Sub);
+      return;
+    }
+    if (auto *Compound = llvm::dyn_cast<clang::CompoundStmt>(Stmt)) {
+      std::vector<clang::Stmt *> Body(Compound->body_begin(),
+                                      Compound->body_end());
+      removeDeadLabelsInList(Body, Counts);
+      Stmt = clang::CompoundStmt::Create(
+          Ctx, Body, clang::FPOptionsOverride(), clang::SourceLocation(),
+          clang::SourceLocation());
+      return;
+    }
+    if (auto *If = llvm::dyn_cast<clang::IfStmt>(Stmt)) {
+      clang::Stmt *Then = If->getThen();
+      removeDeadLabelsInStmt(Then, Counts);
+      If->setThen(Then);
+      clang::Stmt *Else = If->getElse();
+      if (Else != nullptr) {
+        removeDeadLabelsInStmt(Else, Counts);
+        If->setElse(Else);
+      }
+      return;
+    }
+    if (auto *Switch = llvm::dyn_cast<clang::SwitchStmt>(Stmt)) {
+      clang::Stmt *Body = Switch->getBody();
+      removeDeadLabelsInStmt(Body, Counts);
+      Switch->setBody(Body);
+      return;
+    }
+    if (auto *Case = llvm::dyn_cast<clang::CaseStmt>(Stmt)) {
+      clang::Stmt *Sub = Case->getSubStmt();
+      removeDeadLabelsInStmt(Sub, Counts);
+      Case->setSubStmt(Sub);
+      return;
+    }
+    if (auto *Default = llvm::dyn_cast<clang::DefaultStmt>(Stmt)) {
+      clang::Stmt *Sub = Default->getSubStmt();
+      removeDeadLabelsInStmt(Sub, Counts);
+      Default->setSubStmt(Sub);
+      return;
+    }
+    if (auto *While = llvm::dyn_cast<clang::WhileStmt>(Stmt)) {
+      clang::Stmt *Body = While->getBody();
+      removeDeadLabelsInStmt(Body, Counts);
+      While->setBody(Body);
+      return;
+    }
+    if (auto *Do = llvm::dyn_cast<clang::DoStmt>(Stmt)) {
+      clang::Stmt *Body = Do->getBody();
+      removeDeadLabelsInStmt(Body, Counts);
+      Do->setBody(Body);
+      return;
+    }
+    if (auto *For = llvm::dyn_cast<clang::ForStmt>(Stmt)) {
+      clang::Stmt *Body = For->getBody();
+      removeDeadLabelsInStmt(Body, Counts);
+      For->setBody(Body);
+      return;
+    }
+  }
+
+  void run(std::vector<clang::Stmt *> &Stmts) {
+    std::map<const clang::LabelDecl *, clang::ReturnStmt *> ReturnTargets;
+    collectSafeReturnTargetsInList(Stmts, ReturnTargets);
+    if (!ReturnTargets.empty()) {
+      inlineSafeReturnGotosInList(Stmts, ReturnTargets);
+    }
+
+    while (true) {
+      std::map<const clang::LabelDecl *, unsigned> Counts;
+      countAllGotoRefs(Stmts, Counts);
+      if (!invertForwardSkipInList(Stmts, Counts)) {
+        break;
+      }
+    }
+
+    std::map<const clang::LabelDecl *, unsigned> Counts;
+    countAllGotoRefs(Stmts, Counts);
+    removeDeadLabelsInList(Stmts, Counts);
+  }
+
+};
+
 class StructuringDriverAdapter {
   CFG &Cfg;
   clang::ASTContext &Ctx;
@@ -171,6 +773,13 @@ class StructuringDriverAdapter {
   // A targeted break can be rendered as an early return.  Remember the original
   // terminal block so the later sequence walk does not print that return again.
   std::set<st::BlockId> InlinedTerminalTargets;
+  // A structured subtree may be rendered from more than one place (for
+  // example when a switch default/case pair or a region fallback reuses one
+  // subtree).  Emit each LabelStmt at most once so one function never prints
+  // the same label twice.
+  std::set<clang::LabelStmt *> EmittedLabelStmts;
+  // Blocks that already own an explicit Label node in the structured tree.
+  std::set<st::BlockId> LabelNodeBlocks;
 
   // Some cleanup rules can leave loop-control nodes outside real loops; this
   // tracks where break/continue can be emitted as C syntax.
@@ -198,6 +807,12 @@ public:
         /*SupportsPredecessorRewrite=*/true,
         /*SupportsGroupedPredecessorRewrite=*/true);
     st::StructuredTree Tree = Structurer->structure(SharedCfg);
+    for (const st::StructuredNode &N : Tree.nodes()) {
+      if (N.Kind == st::StructuredNodeKind::Label &&
+          N.Block != st::InvalidBlockId) {
+        LabelNodeBlocks.insert(N.Block);
+      }
+    }
     collectGotoTargets(Tree, Tree.root(), {});
     std::vector<clang::Stmt *> Stmts;
     renderNode(Tree, Tree.root(), Stmts, {});
@@ -209,6 +824,7 @@ public:
     // chunks whose goto may still be created by a parent region, and
     // dead tails after a top-level return must not leak into output.
     dropUnreachableRenderedStmts(Stmts);
+    cleanupRenderedStatements(Ctx, Stmts);
     prependUsedCopiedDephicationDecls(Stmts);
     replaceCFG(std::move(Stmts));
   }
@@ -559,29 +1175,71 @@ private:
     return getOrCreateLabelStmt(Id)->getDecl();
   }
 
+  void emitSyntheticTargetLabel(std::vector<clang::Stmt *> &Stmts,
+                                st::BlockId Block) {
+    if (Block == st::InvalidBlockId || TargetedLabels.count(Block) == 0 ||
+        LabelNodeBlocks.count(Block) != 0) {
+      return;
+    }
+    clang::LabelStmt *LabelStmt = getOrCreateLabelStmt(Block);
+    if (EmittedLabelStmts.insert(LabelStmt).second) {
+      Stmts.push_back(LabelStmt);
+    }
+  }
+
   void collectGotoTargets(const st::StructuredTree &Tree, st::NodeId Id,
                           RenderContext Context) {
     const st::StructuredNode *Node = Tree.getNode(Id);
     if (Node == nullptr) {
       return;
     }
+    auto AddTarget = [&](st::BlockId Target) {
+      if (Target != st::InvalidBlockId) {
+        TargetedLabels.insert(Target);
+        ++TargetedLabelCounts[Target];
+      }
+    };
     if (Node->Kind == st::StructuredNodeKind::Goto &&
         !canInlineTerminalTarget(Node->Target) &&
         Node->Target != st::InvalidBlockId) {
-      TargetedLabels.insert(Node->Target);
-      ++TargetedLabelCounts[Node->Target];
+      AddTarget(Node->Target);
     }
     if (Node->Kind == st::StructuredNodeKind::Break &&
         !canRenderBreak(Context, Node->Target) &&
         !canInlineTerminalTarget(Node->Target) &&
         Node->Target != st::InvalidBlockId) {
-      TargetedLabels.insert(Node->Target);
-      ++TargetedLabelCounts[Node->Target];
+      AddTarget(Node->Target);
     }
     if (Node->Kind == st::StructuredNodeKind::Continue &&
         !Context.Continuable && Node->Target != st::InvalidBlockId) {
-      TargetedLabels.insert(Node->Target);
-      ++TargetedLabelCounts[Node->Target];
+      AddTarget(Node->Target);
+    }
+    // Fallback If/Switch nodes render their branch targets as direct gotos
+    // without creating explicit Goto nodes in the tree. Account for those
+    // targets too, otherwise their Label nodes are never emitted and the
+    // printed goto is undeclared.
+    if (Node->Kind == st::StructuredNodeKind::If &&
+        !(Node->Children.empty() &&
+          (Node->Then != st::InvalidNodeId || Node->Else != st::InvalidNodeId)) &&
+        Node->Block != st::InvalidBlockId) {
+      const st::CFGBlock *Block = SharedCfg.getBlock(Node->Block);
+      if (Block != nullptr && Block->Successors.size() >= 2) {
+        AddTarget(Block->Successors[0]);
+        AddTarget(Block->Successors[1]);
+      }
+    }
+    if (Node->Kind == st::StructuredNodeKind::Switch &&
+        !(Node->Children.empty() &&
+          (!Node->StructuredCases.empty() ||
+           Node->Default != st::InvalidNodeId)) &&
+        Node->Block != st::InvalidBlockId) {
+      const st::CFGBlock *Block = SharedCfg.getBlock(Node->Block);
+      if (Block != nullptr && !Block->Successors.empty()) {
+        AddTarget(Block->Successors.front());
+        for (const st::SwitchCase &Case : Node->Cases) {
+          AddTarget(Case.Target);
+        }
+      }
     }
 
     RenderContext ChildContext = Context;
@@ -729,10 +1387,14 @@ private:
       break;
     case st::StructuredNodeKind::Label:
       if (TargetedLabels.count(Node->Block) != 0) {
-        Stmts.push_back(getOrCreateLabelStmt(Node->Block));
+        clang::LabelStmt *LabelStmt = getOrCreateLabelStmt(Node->Block);
+        if (EmittedLabelStmts.insert(LabelStmt).second) {
+          Stmts.push_back(LabelStmt);
+        }
       }
       break;
     case st::StructuredNodeKind::BasicBlock:
+      emitSyntheticTargetLabel(Stmts, Node->Block);
       if (InlinedTerminalTargets.count(Node->Block) != 0 &&
           TargetedLabels.count(Node->Block) == 0) {
         break;
@@ -742,6 +1404,7 @@ private:
       }
       break;
     case st::StructuredNodeKind::If:
+      emitSyntheticTargetLabel(Stmts, Node->Block);
       if (Node->Children.empty() && (Node->Then != st::InvalidNodeId ||
                                      Node->Else != st::InvalidNodeId)) {
         renderIf(Tree, *Node, Stmts, Context);
@@ -750,6 +1413,7 @@ private:
       }
       break;
     case st::StructuredNodeKind::Switch:
+      emitSyntheticTargetLabel(Stmts, Node->Block);
       if (Node->Children.empty() && (!Node->StructuredCases.empty() ||
                                      Node->Default != st::InvalidNodeId)) {
         Stmts.push_back(renderSwitch(Tree, *Node, Context));
@@ -784,12 +1448,14 @@ private:
       }
       break;
     case st::StructuredNodeKind::While:
+      emitSyntheticTargetLabel(Stmts, Node->Block);
       Stmts.push_back(renderWhile(Tree, *Node));
       break;
     case st::StructuredNodeKind::DoWhile:
       Stmts.push_back(renderDoWhile(Tree, *Node));
       break;
     case st::StructuredNodeKind::InfiniteLoop:
+      emitSyntheticTargetLabel(Stmts, Node->Block);
       Stmts.push_back(renderInfiniteLoop(Tree, *Node));
       break;
     }
@@ -1498,11 +2164,28 @@ private:
                              const st::StructuredNode &Node) {
     RenderContext BodyContext{/*Breakable=*/true, /*Continuable=*/true,
                               Node.BreakTarget};
-    return new (Ctx)
-        clang::DoStmt(renderCompound(Tree, Node.Body, BodyContext),
-                      conditionExpr(Node),
-                      clang::SourceLocation(), clang::SourceLocation(),
-                      clang::SourceLocation());
+    clang::Stmt *Body = renderCompound(Tree, Node.Body, BodyContext);
+    if (Node.Block != st::InvalidBlockId &&
+        TargetedLabels.count(Node.Block) != 0 &&
+        LabelNodeBlocks.count(Node.Block) == 0) {
+      if (auto *BodyCompound = llvm::dyn_cast<clang::CompoundStmt>(Body)) {
+        clang::LabelStmt *LabelStmt = getOrCreateLabelStmt(Node.Block);
+        if (EmittedLabelStmts.insert(LabelStmt).second) {
+          std::vector<clang::Stmt *> BodyStmts(BodyCompound->body_begin(),
+                                               BodyCompound->body_end());
+          // Jumping to a do-while's condition block must evaluate the
+          // condition without re-running the body; place the label at the end
+          // of the body immediately before the closing brace.
+          BodyStmts.push_back(LabelStmt);
+          Body = clang::CompoundStmt::Create(
+              Ctx, BodyStmts, clang::FPOptionsOverride(),
+              clang::SourceLocation(), clang::SourceLocation());
+        }
+      }
+    }
+    return new (Ctx) clang::DoStmt(
+        Body, conditionExpr(Node), clang::SourceLocation(),
+        clang::SourceLocation(), clang::SourceLocation());
   }
 
   clang::Stmt *renderInfiniteLoop(const st::StructuredTree &Tree,
@@ -1536,6 +2219,12 @@ private:
 };
 
 } // namespace
+
+void cleanupRenderedStatements(clang::ASTContext &Ctx,
+                               std::vector<clang::Stmt *> &Stmts) {
+  RenderedStmtCleaner Cleaner(Ctx);
+  Cleaner.run(Stmts);
+}
 
 void StructuringDriver::execute() {
   StructuringDriverAdapter Adapter(*this);

@@ -1191,11 +1191,17 @@ bool mergeIdenticalColdBlocks(llvm::Function &F) {
       Representatives.push_back(B);
       continue;
     }
+    SmallVector<BasicBlock *, 8> Preds;
     SmallPtrSet<BasicBlock *, 8> Redirected;
     for (BasicBlock *Pred : predecessors(B)) {
       if (Redirected.insert(Pred).second) {
-        Pred->getTerminator()->replaceSuccessorWith(B, Match);
+        Preds.push_back(Pred);
       }
+    }
+    // replaceSuccessorWith mutates B's use-list; collect predecessors first
+    // so iterator invalidation cannot leave a stale successor to B.
+    for (BasicBlock *Pred : Preds) {
+      Pred->getTerminator()->replaceSuccessorWith(B, Match);
     }
     B->dropAllReferences();
     B->eraseFromParent();

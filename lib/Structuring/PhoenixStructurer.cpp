@@ -233,12 +233,25 @@ void appendBlockBody(const StructuredCFG &Cfg, BlockId Id,
   const CFGBlock *SyntheticBlock = Cfg.getBlock(Id);
   if (SyntheticBlock != nullptr &&
       SyntheticBlock->Origin == CFGBlockOrigin::Synthetic &&
-      SyntheticBlock->CopyKind == CFGBlockCopyKind::SyntheticGoto &&
-      SyntheticBlock->SyntheticTarget != InvalidBlockId) {
-    StructuredNode Goto;
-    Goto.Kind = StructuredNodeKind::Goto;
-    Goto.Target = SyntheticBlock->SyntheticTarget;
-    Sequence.Children.push_back(Tree.addNode(std::move(Goto)));
+      SyntheticBlock->CopyKind == CFGBlockCopyKind::SyntheticGoto) {
+    // Deoptimization passes can redirect a synthetic goto edge to a copied
+    // block without updating SyntheticTarget. Follow the live successor edge
+    // when present; otherwise fall back to SyntheticTarget. Never emit a goto
+    // to a block that no longer exists in the CFG, since no label node can be
+    // rendered for it.
+    BlockId GotoTarget = SyntheticBlock->SyntheticTarget;
+    if (!SyntheticBlock->Successors.empty()) {
+      BlockId Succ = SyntheticBlock->Successors.front();
+      if (Cfg.getBlock(Succ) != nullptr) {
+        GotoTarget = Succ;
+      }
+    }
+    if (Cfg.getBlock(GotoTarget) != nullptr) {
+      StructuredNode Goto;
+      Goto.Kind = StructuredNodeKind::Goto;
+      Goto.Target = GotoTarget;
+      Sequence.Children.push_back(Tree.addNode(std::move(Goto)));
+    }
   }
 }
 
