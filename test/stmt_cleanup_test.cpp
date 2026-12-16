@@ -274,7 +274,12 @@ std::unique_ptr<llvm::Module> makeDoWhileModule(llvm::LLVMContext &Ctx) {
 std::string decompile(llvm::Module &M, bool FilterUnused,
                       const std::string &Path,
                       const char *Structurer = "structured-phoenix",
-                      bool PreserveIRNames = false) {
+                      bool PreserveIRNames = false,
+                      const std::map<std::string,
+                                     std::map<std::string, std::string>>
+                          *LocalOverrides = nullptr,
+                      std::vector<llvm2c::LocalNameOverrideEvent> *OutEvents =
+                          nullptr) {
   llvm::LoopAnalysisManager LAM;
   llvm::FunctionAnalysisManager FAM;
   llvm::CGSCCAnalysisManager CGAM;
@@ -301,9 +306,21 @@ std::string decompile(llvm::Module &M, bool FilterUnused,
   Opts.structurer = Structurer;
   Opts.filterUnusedDefinitions = FilterUnused;
   Opts.preserve_ir_names = PreserveIRNames;
+  std::shared_ptr<std::vector<llvm2c::LocalNameOverrideEvent>> Events;
+  if (LocalOverrides != nullptr) {
+    Opts.local_name_overrides = *LocalOverrides;
+    if (OutEvents != nullptr) {
+      Events =
+          std::make_shared<std::vector<llvm2c::LocalNameOverrideEvent>>();
+      Opts.local_name_override_events = Events;
+    }
+  }
   llvm2c::decompileModule(M, MAM, Out, std::move(Opts), nullptr);
   Out.flush();
   Out.close();
+  if (Events != nullptr && OutEvents != nullptr) {
+    *OutEvents = *Events;
+  }
 
   std::ifstream In(Path);
   return std::string((std::istreambuf_iterator<char>(In)),
@@ -1070,6 +1087,292 @@ void testPreserveIRNamesPipeline() {
   std::remove(Path.c_str());
 }
 
+using LocalOverrideMap =
+    std::map<std::string, std::map<std::string, std::string>>;
+
+void testIdentifierNamerLocalOverrides() {
+  AstCleanupFixture F;
+  clang::ASTContext &Ctx = F.Ctx();
+  clang::QualType IntPtrTy = Ctx.getPointerType(Ctx.IntTy);
+
+  llvm::LLVMContext LC;
+  llvm::Module M("namer-local-override", LC);
+  auto *I64 = llvm::Type::getInt64Ty(LC);
+  auto *FnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(LC),
+                                       {I64, I64}, false);
+  auto *Fn = llvm::Function::Create(FnTy, llvm::GlobalValue::ExternalLinkage,
+                                    "namer_fn", M);
+  llvm::Argument *Arg0 = Fn->getArg(0);
+  llvm::Argument *Arg1 = Fn->getArg(1);
+  Arg0->setName("RDI.arg");
+  Arg1->setName("RSI.arg");
+
+  auto *Entry = llvm::BasicBlock::Create(LC, "entry", Fn);
+  llvm::IRBuilder<> B(Entry);
+  llvm::Value *VPtr =
+      B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 0), "RBP.coalesced_ssa");
+  llvm::Value *VScalar =
+      B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 1), "unique_df00_1");
+  llvm::Value *VSem =
+      B.CreateAdd(Arg0, llvm::ConstantInt::get(I64, 2), "count");
+  B.CreateRetVoid();
+  (void)VSem;
+
+  {
+    auto Events =
+        std::make_shared<std::vector<llvm2c::LocalNameOverrideEvent>>();
+    LocalOverrideMap Overrides = {
+        {"namer_fn",
+         {{"arg0", "fp"}, {"arg1", "file"}, {"p0", "child"}, {"v0", "cur"}}}};
+    llvm2c::IdentifierNamer N;
+    N.setLocalNameOverrides(Overrides, Events);
+    N.clearFuncCount();
+    N.reserveFunctionNames(*Fn);
+    check("namer override: arg0 -> fp", N.getArgName(*Arg0) == "fp");
+    check("namer override: arg1 -> file", N.getArgName(*Arg1) == "file");
+    check("namer override: p0 -> child",
+          N.getTempName(*VPtr, IntPtrTy) == "child");
+    check("namer override: v0 -> cur",
+          N.getTempName(*VScalar, Ctx.IntTy) == "cur");
+    check("namer override: events recorded", Events->size() == 4);
+    bool AllApplied = true;
+    for (const auto &Event : *Events) {
+      AllApplied = AllApplied && Event.Applied;
+    }
+    check("namer override: all events applied", AllApplied);
+
+    // 模拟函数定义阶段：重新 clear/reserve 后形参仍得到相同覆盖名，事件不重复。
+    N.clearFuncCount();
+    N.reserveFunctionNames(*Fn);
+    check("namer override: definition arg0 stays fp",
+          N.getArgName(*Arg0) == "fp");
+    check("namer override: definition arg1 stays file",
+          N.getArgName(*Arg1) == "file");
+    check("namer override: decl/def events deduped", Events->size() == 4);
+  }
+
+  {
+    auto Events =
+        std::make_shared<std::vector<llvm2c::LocalNameOverrideEvent>>();
+    LocalOverrideMap Overrides = {
+        {"namer_fn", {{"arg0", "same"}, {"arg1", "same"}}}};
+    llvm2c::IdentifierNamer N;
+    N.setLocalNameOverrides(Overrides, Events);
+    N.clearFuncCount();
+    N.reserveFunctionNames(*Fn);
+    check("namer override conflict: first arg gets target",
+          N.getArgName(*Arg0) == "same");
+    check("namer override conflict: second arg keeps default",
+          N.getArgName(*Arg1) == "arg1");
+    check("namer override conflict: two events", Events->size() == 2);
+    bool SawRejected = false;
+    for (const auto &Event : *Events) {
+      if (Event.DefaultName == "arg1" && !Event.Applied &&
+          Event.Reason.find("already targeted") != std::string::npos) {
+        SawRejected = true;
+      }
+    }
+    check("namer override conflict: rejection recorded", SawRejected);
+  }
+
+  {
+    auto Events =
+        std::make_shared<std::vector<llvm2c::LocalNameOverrideEvent>>();
+    LocalOverrideMap Overrides = {{"namer_fn", {{"arg0", "count"}}}};
+    llvm2c::IdentifierNamer N;
+    N.setLocalNameOverrides(Overrides, Events);
+    N.clearFuncCount();
+    N.reserveFunctionNames(*Fn);
+    check("namer override semantic conflict: arg0 keeps default",
+          N.getArgName(*Arg0) == "arg0");
+    check("namer override semantic conflict: event count", Events->size() == 1);
+    check("namer override semantic conflict: reason mentions semantic",
+          !Events->empty() && !(*Events)[0].Applied &&
+              (*Events)[0].Reason.find("semantic") != std::string::npos);
+  }
+
+  {
+    auto Events =
+        std::make_shared<std::vector<llvm2c::LocalNameOverrideEvent>>();
+    LocalOverrideMap Overrides = {
+        {"namer_fn", {{"arg0", "p0"}, {"v0", "cur"}}}};
+    llvm2c::IdentifierNamer N;
+    N.setLocalNameOverrides(Overrides, Events);
+    N.clearFuncCount();
+    N.reserveFunctionNames(*Fn);
+    check("namer override reservation: arg0 -> p0",
+          N.getArgName(*Arg0) == "p0");
+    check("namer override reservation: auto pointer avoids target p0",
+          N.getTempName(*VPtr, IntPtrTy) == "p1");
+    check("namer override reservation: v0 -> cur",
+          N.getTempName(*VScalar, Ctx.IntTy) == "cur");
+  }
+}
+
+constexpr const char *LocalOverridePipelineIr = R"IR(
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+
+define internal i64 @local_override_fn(i64 %RDI.arg, i64 %RSI.arg) {
+entry:
+  %unique_df00_821 = alloca i64, align 8
+  %RBP.coalesced_ssa = alloca i64, align 8
+  store i64 %RDI.arg, ptr %unique_df00_821, align 8
+  store i64 %RSI.arg, ptr %RBP.coalesced_ssa, align 8
+  %unique_de00_1 = load i64, ptr %unique_df00_821, align 8
+  %unique_de00_2 = load i64, ptr %RBP.coalesced_ssa, align 8
+  %unique_de00_3 = add i64 %unique_de00_1, %unique_de00_2
+  ret i64 %unique_de00_3
+}
+)IR";
+
+constexpr const char *SemanticLocalPipelineIr = R"IR(
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+
+define internal i64 @semantic_local_fn(i64 %RDI.arg) {
+entry:
+  %count = alloca i64, align 8
+  %unique_df00_821 = alloca i64, align 8
+  store i64 %RDI.arg, ptr %count, align 8
+  store i64 %RDI.arg, ptr %unique_df00_821, align 8
+  %unique_de00_1 = load i64, ptr %count, align 8
+  %unique_de00_2 = load i64, ptr %unique_df00_821, align 8
+  %unique_de00_3 = add i64 %unique_de00_1, %unique_de00_2
+  ret i64 %unique_de00_3
+}
+)IR";
+
+void testLocalNameOverridePipeline() {
+  {
+    llvm::LLVMContext Ctx;
+    std::unique_ptr<llvm::Module> M =
+        parseIrString(LocalOverridePipelineIr, Ctx);
+    check("local override pipeline: IR parses", M != nullptr);
+    if (M == nullptr) {
+      return;
+    }
+    LocalOverrideMap Overrides = {
+        {"local_override_fn",
+         {{"arg0", "fp"},
+          {"arg1", "file"},
+          {"v0", "cur"},
+          {"v1", "next"}}}};
+    std::vector<llvm2c::LocalNameOverrideEvent> Events;
+    std::string Path = tempPath(".c");
+    std::string C = decompile(*M, false, Path, "structured-phoenix", false,
+                              &Overrides, &Events);
+    check("local override pipeline: output non-empty", !C.empty());
+    check("local override pipeline: decl and def share fp/file",
+          countSignatureWithNames(C, "local_override_fn", "fp", "file") >= 2);
+    check("local override pipeline: old arg names gone",
+          C.find("arg0") == std::string::npos &&
+              C.find("arg1") == std::string::npos);
+    check("local override pipeline: local names applied",
+          C.find("long cur;") != std::string::npos &&
+              C.find("long next;") != std::string::npos &&
+              C.find("long v0;") == std::string::npos &&
+              C.find("long v1;") == std::string::npos);
+    bool AllApplied = Events.size() == 4;
+    for (const auto &Event : Events) {
+      AllApplied = AllApplied && Event.Applied;
+    }
+    check("local override pipeline: four applied events", AllApplied);
+    check("local override pipeline: clang syntax ok",
+          clangSyntaxOk(Path, "local override pipeline"));
+    std::remove(Path.c_str());
+  }
+
+  {
+    llvm::LLVMContext Ctx;
+    std::unique_ptr<llvm::Module> M =
+        parseIrString(LocalOverridePipelineIr, Ctx);
+    if (M == nullptr) {
+      check("local override conflict pipeline: IR parses", false);
+      return;
+    }
+    LocalOverrideMap Overrides = {
+        {"local_override_fn", {{"arg0", "shared"}, {"v0", "shared"}}}};
+    std::vector<llvm2c::LocalNameOverrideEvent> Events;
+    std::string Path = tempPath(".c");
+    std::string C = decompile(*M, false, Path, "structured-phoenix", false,
+                              &Overrides, &Events);
+    check("local override conflict pipeline: first target wins",
+          countSignatureWithNames(C, "local_override_fn", "shared", "arg1") >=
+              2);
+    check("local override conflict pipeline: rejected keeps default",
+          C.find("long v0;") != std::string::npos &&
+              C.find("long shared;") == std::string::npos);
+    bool SawRejected = false;
+    for (const auto &Event : Events) {
+      if (Event.DefaultName == "v0" && !Event.Applied &&
+          Event.Reason.find("already targeted") != std::string::npos) {
+        SawRejected = true;
+      }
+    }
+    check("local override conflict pipeline: rejection event", SawRejected);
+    check("local override conflict pipeline: clang syntax ok",
+          clangSyntaxOk(Path, "local override conflict pipeline"));
+    std::remove(Path.c_str());
+  }
+
+  {
+    llvm::LLVMContext Ctx;
+    std::unique_ptr<llvm::Module> M =
+        parseIrString(SemanticLocalPipelineIr, Ctx);
+    if (M == nullptr) {
+      check("local override semantic pipeline: IR parses", false);
+      return;
+    }
+    LocalOverrideMap Overrides = {
+        {"semantic_local_fn", {{"arg0", "count"}, {"v0", "cur"}}}};
+    std::vector<llvm2c::LocalNameOverrideEvent> Events;
+    std::string Path = tempPath(".c");
+    std::string C = decompile(*M, false, Path, "structured-phoenix", false,
+                              &Overrides, &Events);
+    check("local override semantic pipeline: arg0 keeps default",
+          countOccurrences(C, "semantic_local_fn(long arg0)") == 2);
+    check("local override semantic pipeline: locals applied",
+          C.find("long count;") != std::string::npos &&
+              C.find("long cur;") != std::string::npos);
+    bool SawSemanticReject = false;
+    for (const auto &Event : Events) {
+      if (Event.DefaultName == "arg0" && !Event.Applied &&
+          Event.Reason.find("semantic") != std::string::npos) {
+        SawSemanticReject = true;
+      }
+    }
+    check("local override semantic pipeline: semantic conflict event",
+          SawSemanticReject);
+    check("local override semantic pipeline: clang syntax ok",
+          clangSyntaxOk(Path, "local override semantic pipeline"));
+    std::remove(Path.c_str());
+  }
+
+  {
+    llvm::LLVMContext Ctx;
+    std::unique_ptr<llvm::Module> M =
+        parseIrString(LocalOverridePipelineIr, Ctx);
+    if (M == nullptr) {
+      check("local override reservation pipeline: IR parses", false);
+      return;
+    }
+    LocalOverrideMap Overrides = {{"local_override_fn", {{"arg0", "v0"}}}};
+    std::string Path = tempPath(".c");
+    std::string C = decompile(*M, false, Path, "structured-phoenix", false,
+                              &Overrides, nullptr);
+    check("local override reservation pipeline: arg target wins",
+          countOccurrences(C, "local_override_fn(long v0, long arg1)") >= 2);
+    check("local override reservation pipeline: auto locals avoid target",
+          C.find("long v0;") == std::string::npos &&
+              C.find("long v1;") != std::string::npos &&
+              C.find("long v2;") != std::string::npos);
+    check("local override reservation pipeline: clang syntax ok",
+          clangSyntaxOk(Path, "local override reservation pipeline"));
+    std::remove(Path.c_str());
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1086,6 +1389,8 @@ int main() {
   testIdentifierNamerShortNames();
   testShortNamePipeline();
   testPreserveIRNamesPipeline();
+  testIdentifierNamerLocalOverrides();
+  testLocalNameOverridePipeline();
   llvm::errs() << "stmt-cleanup-test: " << Passed << " checks passed\n";
   return 0;
 }

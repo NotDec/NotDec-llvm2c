@@ -275,6 +275,7 @@ void SAFuncContext::run() {
   // will not run over declaration
   assert(!Func.isDeclaration());
   Ctx.getIdentifierNamer().clearFuncCount();
+  Ctx.getIdentifierNamer().setCurrentFunction(Func.getName());
   Ctx.getIdentifierNamer().reserveFunctionNames(Func);
   auto PrevFD = Ctx.getFunctionDecl(Func);
   assert(PrevFD != nullptr && "SAFuncContext::run: FunctionDecl is null, not "

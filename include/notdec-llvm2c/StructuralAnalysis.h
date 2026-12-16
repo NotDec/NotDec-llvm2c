@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -87,9 +88,30 @@ struct IdentifierNamer {
   bool PreserveIRNames = false;
   // 当前函数内已占用的 C 标识符：语义名 + 已分配的自动短名。
   llvm::StringSet<> UsedNames;
+  // 函数级局部名覆盖：函数名 -> {默认生成 C 名 -> 目标 C 名}。
+  std::map<std::string, std::map<std::string, std::string>>
+      LocalNameOverrides;
+  // 可选事件收集器，记录实际命中的映射（含冲突拒绝原因）。
+  std::shared_ptr<std::vector<LocalNameOverrideEvent>> LocalNameOverrideEvents;
+  // 当前函数上下文。
+  std::string CurrentFunctionName;
+  const std::map<std::string, std::string> *CurrentOverrides = nullptr;
+  // 预登记的目标新名：让其他未覆盖的自动短名避开它们。
+  std::set<std::string> ReservedOverrideTargets;
+  // 当前函数内可被原样使用的 IR 语义名（不含自动短名）。
+  std::set<std::string> SemanticNames;
+  // 已实际输出/占用的 C 名字（含覆盖目标与冲突回退名）。
+  std::set<std::string> ActualUsedNames;
+  // 已被接受的覆盖目标：目标名 -> 拥有它的默认 C 名。
+  std::map<std::string, std::string> ClaimedOverrideTargets;
 
   void setPreserveIRNames(bool Preserve) { PreserveIRNames = Preserve; }
   bool preserveIRNames() const { return PreserveIRNames; }
+  void setLocalNameOverrides(
+      const std::map<std::string, std::map<std::string, std::string>>
+          &Overrides,
+      std::shared_ptr<std::vector<LocalNameOverrideEvent>> Events = nullptr);
+  void setCurrentFunction(llvm::StringRef Name);
 
   llvm::StringRef getBlockName(llvm::BasicBlock &Val, unsigned int id) {
     return getValueName(Val, "block_", id);
@@ -118,6 +140,7 @@ struct IdentifierNamer {
     FloatCount = 0;
     ScalarCount = 0;
     UsedNames.clear();
+    resetFunctionOverrideState();
   }
   // Currently LLVM field has no name
   llvm::StringRef getFieldName(unsigned int id) {
@@ -133,6 +156,10 @@ protected:
   llvm::StringRef getValueName(llvm::Value &Val, const char *prefix,
                                unsigned int &id);
   llvm::StringRef getShortName(const char *Prefix, unsigned int &Counter);
+  void resetFunctionOverrideState();
+  std::string finalizeLocalName(const std::string &DefaultName,
+                                bool FixedName);
+  std::string makeUniqueActualName(const std::string &Base);
   void escapeBuf();
   bool isAllUnderline() {
     for (auto c : Buf) {
@@ -589,9 +616,11 @@ public:
       : M(Mod), MAM(MAM), AM(AM), CT(CT), opts(opts),
         Names(std::make_unique<llvm::StringSet<>>()),
         TB(getASTContext(), VN, *Names, AM, CT, M.getDataLayout()),
-        EB(*this, getASTContext(), TB), Diags(Diags) {
+    EB(*this, getASTContext(), TB), Diags(Diags) {
     TB.setDiagnostics(&this->Diags);
     VN.setPreserveIRNames(this->opts.preserve_ir_names);
+    VN.setLocalNameOverrides(this->opts.local_name_overrides,
+                             this->opts.local_name_override_events);
   }
   CodegenDiagnostics &getDiagnostics() { return Diags; }
   void createDecls();

@@ -3,6 +3,7 @@
 // 从 StructuralAnalysis.cpp 拆出来的，纯字符串逻辑，单独一个 TU 便于测试。
 
 #include <cctype>
+#include <climits>
 
 #include <clang/AST/Type.h>
 #include <llvm/ADT/SmallString.h>
@@ -223,76 +224,252 @@ llvm::StringRef IdentifierNamer::getShortName(const char *Prefix,
   }
 }
 
-llvm::StringRef IdentifierNamer::getArgName(llvm::Value &Val) {
-  if (PreserveIRNames) {
-    return getValueName(Val, "arg_", ArgCount);
-  }
-  if (isUsableRawName(Val.getName()) && !isArgNoiseName(Val.getName())) {
-    llvm::StringRef Name = getValueName(Val, "arg_", ArgCount);
-    UsedNames.insert(Name);
-    return Name;
-  }
-
-  unsigned Index = ArgCount;
-  if (auto *Arg = llvm::dyn_cast<llvm::Argument>(&Val)) {
-    Index = Arg->getArgNo();
-  }
-  ++ArgCount;
-  unsigned Suffix = 0;
-  for (;;) {
-    Buf.clear();
-    llvm::raw_svector_ostream OS(Buf);
-    OS << "arg" << Index;
-    if (Suffix != 0) {
-      OS << "_" << Suffix;
+void IdentifierNamer::resetFunctionOverrideState() {
+  SemanticNames.clear();
+  ActualUsedNames.clear();
+  ClaimedOverrideTargets.clear();
+  ReservedOverrideTargets.clear();
+  CurrentOverrides = nullptr;
+  if (!CurrentFunctionName.empty()) {
+    auto It = LocalNameOverrides.find(CurrentFunctionName);
+    if (It != LocalNameOverrides.end()) {
+      CurrentOverrides = &It->second;
     }
-    llvm::StringRef Candidate = Buf.str();
-    if (!UsedNames.contains(Candidate)) {
-      UsedNames.insert(Candidate);
+  }
+  if (CurrentOverrides != nullptr) {
+    for (const auto &Entry : *CurrentOverrides) {
+      if (!Entry.second.empty()) {
+        ReservedOverrideTargets.insert(Entry.second);
+      }
+    }
+  }
+}
+
+void IdentifierNamer::setLocalNameOverrides(
+    const std::map<std::string, std::map<std::string, std::string>> &Overrides,
+    std::shared_ptr<std::vector<LocalNameOverrideEvent>> Events) {
+  LocalNameOverrides = Overrides;
+  LocalNameOverrideEvents = std::move(Events);
+  resetFunctionOverrideState();
+}
+
+void IdentifierNamer::setCurrentFunction(llvm::StringRef Name) {
+  CurrentFunctionName = Name.str();
+  resetFunctionOverrideState();
+}
+
+std::string IdentifierNamer::makeUniqueActualName(const std::string &Base) {
+  auto IsFree = [&](llvm::StringRef Candidate) {
+    std::string Name = Candidate.str();
+    return !UsedNames.contains(Candidate) &&
+           ActualUsedNames.count(Name) == 0 &&
+           ReservedOverrideTargets.count(Name) == 0 &&
+           SemanticNames.count(Name) == 0;
+  };
+  if (IsFree(Base)) {
+    return Base;
+  }
+  // 自动短名（v0/p0/arg0/arg1_2 等）沿同一前缀探测下一个编号，避免与覆盖
+  // 目标或已占用名冲突；其他名字退回 _1/_2 后缀。
+  std::size_t Pos = Base.size();
+  while (Pos > 0 && isDigitChar(Base[Pos - 1])) {
+    --Pos;
+  }
+  if (Pos > 0 && Pos < Base.size()) {
+    unsigned long long Start = 0;
+    bool Overflow = false;
+    for (std::size_t I = Pos; I < Base.size(); ++I) {
+      unsigned D = static_cast<unsigned>(Base[I] - '0');
+      if (Start > (ULLONG_MAX - D) / 10) {
+        Overflow = true;
+        break;
+      }
+      Start = Start * 10 + D;
+    }
+    if (!Overflow) {
+      for (unsigned long long N = Start + 1; N != 0; ++N) {
+        std::string Candidate = Base.substr(0, Pos) + std::to_string(N);
+        if (IsFree(Candidate)) {
+          return Candidate;
+        }
+      }
+    }
+  }
+  for (unsigned Suffix = 1;; ++Suffix) {
+    std::string Candidate = Base + "_" + std::to_string(Suffix);
+    if (IsFree(Candidate)) {
       return Candidate;
     }
-    ++Suffix;
   }
+}
+
+std::string IdentifierNamer::finalizeLocalName(const std::string &DefaultName,
+                                               bool FixedName) {
+  if (FixedName) {
+    SemanticNames.insert(DefaultName);
+  }
+  if (CurrentOverrides != nullptr) {
+    auto It = CurrentOverrides->find(DefaultName);
+    if (It != CurrentOverrides->end()) {
+      const std::string Target = It->second;
+      bool Applied = true;
+      std::string Reason;
+      if (Target.empty()) {
+        Applied = false;
+        Reason = "target name is empty";
+      } else if (Target != DefaultName &&
+                 SemanticNames.count(Target) != 0) {
+        Applied = false;
+        Reason = "target name '" + Target +
+                 "' collides with an existing semantic name in function '" +
+                 CurrentFunctionName + "'";
+      } else {
+        auto Claim = ClaimedOverrideTargets.find(Target);
+        if (Claim != ClaimedOverrideTargets.end() &&
+            Claim->second != DefaultName) {
+          Applied = false;
+          Reason = "target name '" + Target +
+                   "' is already targeted by the local override for '" +
+                   Claim->second + "'";
+        } else if (ActualUsedNames.count(Target) != 0) {
+          Applied = false;
+          Reason = "target name '" + Target +
+                   "' is already used by another variable in function '" +
+                   CurrentFunctionName + "'";
+        }
+      }
+      if (LocalNameOverrideEvents != nullptr) {
+        bool Recorded = false;
+        for (const LocalNameOverrideEvent &Event : *LocalNameOverrideEvents) {
+          if (Event.Function == CurrentFunctionName &&
+              Event.DefaultName == DefaultName) {
+            Recorded = true;
+            break;
+          }
+        }
+        if (!Recorded) {
+          LocalNameOverrideEvents->push_back(LocalNameOverrideEvent{
+              CurrentFunctionName, DefaultName, Target, Applied, Reason});
+        }
+      }
+      if (Applied) {
+        ActualUsedNames.insert(Target);
+        ClaimedOverrideTargets[Target] = DefaultName;
+        return Target;
+      }
+      // 冲突拒绝这次覆盖，保留默认名；若默认名本身已被其他覆盖目标/变量占用，
+      // 再退到同前缀的下一个可用名，保证不产生重定义。
+      std::string Actual = DefaultName;
+      if (ActualUsedNames.count(Actual) != 0 ||
+          (!FixedName && ReservedOverrideTargets.count(Actual) != 0)) {
+        Actual = makeUniqueActualName(DefaultName);
+      }
+      ActualUsedNames.insert(Actual);
+      return Actual;
+    }
+  }
+  std::string Actual = DefaultName;
+  if (ActualUsedNames.count(Actual) != 0 ||
+      (!FixedName && ReservedOverrideTargets.count(Actual) != 0)) {
+    Actual = makeUniqueActualName(DefaultName);
+  }
+  ActualUsedNames.insert(Actual);
+  return Actual;
+}
+
+llvm::StringRef IdentifierNamer::getArgName(llvm::Value &Val) {
+  std::string Default;
+  bool FixedName = false;
+  if (PreserveIRNames) {
+    Default = getValueName(Val, "arg_", ArgCount).str();
+    FixedName = true;
+  } else if (isUsableRawName(Val.getName()) &&
+             !isArgNoiseName(Val.getName())) {
+    Default = getValueName(Val, "arg_", ArgCount).str();
+    UsedNames.insert(Default);
+    FixedName = true;
+  } else {
+    unsigned Index = ArgCount;
+    if (auto *Arg = llvm::dyn_cast<llvm::Argument>(&Val)) {
+      Index = Arg->getArgNo();
+    }
+    ++ArgCount;
+    unsigned Suffix = 0;
+    for (;;) {
+      llvm::SmallString<128> CandidateBuf;
+      llvm::raw_svector_ostream OS(CandidateBuf);
+      OS << "arg" << Index;
+      if (Suffix != 0) {
+        OS << "_" << Suffix;
+      }
+      llvm::StringRef Candidate = OS.str();
+      if (!UsedNames.contains(Candidate)) {
+        UsedNames.insert(Candidate);
+        Default = Candidate.str();
+        break;
+      }
+      ++Suffix;
+    }
+  }
+  std::string Actual = finalizeLocalName(Default, FixedName);
+  Buf.clear();
+  Buf.append(Actual);
+  return Buf.str();
 }
 
 llvm::StringRef IdentifierNamer::getTempName(llvm::Value &Val,
                                              clang::QualType Ty) {
+  std::string Default;
+  bool FixedName = false;
   if (PreserveIRNames) {
-    return getValueName(Val, "temp_", TempCount);
-  }
-  if (isUsableRawName(Val.getName()) && !isTempNoiseName(Val.getName())) {
-    llvm::StringRef Name = getValueName(Val, "temp_", TempCount);
-    UsedNames.insert(Name);
-    return Name;
-  }
-
-  const char *Prefix = "v";
-  unsigned int *Counter = &ScalarCount;
-  if (!Ty.isNull()) {
-    clang::QualType Canon = Ty->getCanonicalTypeInternal();
-    const clang::Type *CT = Canon.getTypePtr();
-    if (CT->isArrayType() || CT->isRecordType()) {
-      Prefix = "buf";
-      Counter = &BufCount;
-    } else if (CT->isPointerType()) {
-      if (isCharBuiltinType(CT->getPointeeType())) {
-        Prefix = "s";
-        Counter = &CharPtrCount;
-      } else {
-        Prefix = "p";
-        Counter = &PtrCount;
+    Default = getValueName(Val, "temp_", TempCount).str();
+    FixedName = true;
+  } else if (isUsableRawName(Val.getName()) &&
+             !isTempNoiseName(Val.getName())) {
+    Default = getValueName(Val, "temp_", TempCount).str();
+    UsedNames.insert(Default);
+    FixedName = true;
+  } else {
+    const char *Prefix = "v";
+    unsigned int *Counter = &ScalarCount;
+    if (!Ty.isNull()) {
+      clang::QualType Canon = Ty->getCanonicalTypeInternal();
+      const clang::Type *CT = Canon.getTypePtr();
+      if (CT->isArrayType() || CT->isRecordType()) {
+        Prefix = "buf";
+        Counter = &BufCount;
+      } else if (CT->isPointerType()) {
+        if (isCharBuiltinType(CT->getPointeeType())) {
+          Prefix = "s";
+          Counter = &CharPtrCount;
+        } else {
+          Prefix = "p";
+          Counter = &PtrCount;
+        }
+      } else if (CT->isFloatingType()) {
+        Prefix = "f";
+        Counter = &FloatCount;
       }
-    } else if (CT->isFloatingType()) {
-      Prefix = "f";
-      Counter = &FloatCount;
     }
+    Default = getShortName(Prefix, *Counter).str();
   }
-  return getShortName(Prefix, *Counter);
+  std::string Actual = finalizeLocalName(Default, FixedName);
+  Buf.clear();
+  Buf.append(Actual);
+  return Buf.str();
 }
 
 void IdentifierNamer::reserveFunctionNames(llvm::Function &F) {
+  setCurrentFunction(F.getName());
   auto Reserve = [&](llvm::Value &Val, bool IsArg) {
     llvm::StringRef Raw = Val.getName();
+    if (PreserveIRNames) {
+      llvm::SmallString<128> Escaped;
+      if (formatIRName(Raw, Escaped)) {
+        SemanticNames.insert(Escaped.str().str());
+      }
+      return;
+    }
     if (!isUsableRawName(Raw)) {
       return;
     }
@@ -302,6 +479,7 @@ void IdentifierNamer::reserveFunctionNames(llvm::Function &F) {
     llvm::SmallString<128> Escaped;
     if (formatIRName(Raw, Escaped)) {
       UsedNames.insert(Escaped);
+      SemanticNames.insert(Escaped.str().str());
     }
   };
   for (llvm::Argument &Arg : F.args()) {

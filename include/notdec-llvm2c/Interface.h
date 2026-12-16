@@ -4,7 +4,9 @@
 #define _NOTDEC_BACKEND_INTERFACE_H_
 
 #include <memory>
+#include <map>
 #include <string>
+#include <vector>
 
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
@@ -32,6 +34,17 @@ normalizeSAILRDefaultRewriteMode(bool UseSyntheticForwarder,
                                : SelectedMode;
 }
 
+// 一次函数级局部名覆盖的解析结果。llvm2c 在每次命中映射键时记录一条（声明
+// 与定义对同一默认名的重复命中由上层或本结构去重）；上层据此把成功项写入
+// names-applied.json 的 applied，把冲突拒绝/未命中项写成诊断。
+struct LocalNameOverrideEvent {
+  std::string Function;
+  std::string DefaultName;
+  std::string TargetName;
+  bool Applied = false;
+  std::string Reason;
+};
+
 struct Options {
   bool noDemoteSSA = false;
   bool enableColor = false;
@@ -52,6 +65,13 @@ struct Options {
   bool strict = false;
   // 调试开关：保留 IR 原始变量/参数名，关闭短名规范化。
   bool preserve_ir_names = false;
+  // 函数作用域 C 局部变量/形参重命名：函数名 -> {默认生成 C 名 -> 目标 C 名}。
+  // 空 map 时行为与未引入本功能前完全一致。
+  std::map<std::string, std::map<std::string, std::string>>
+      local_name_overrides;
+  // 可选收集器：为空时不记录；非空时由 decompileModule 填充实际命中的结果。
+  std::shared_ptr<std::vector<LocalNameOverrideEvent>>
+      local_name_override_events;
 };
 
 // 后端输入。把 IR、恢复类型和选项打包成一个显式请求，替代"参数列表 + 全局

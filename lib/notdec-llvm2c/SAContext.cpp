@@ -451,6 +451,7 @@ void SAContext::createDecls() {
       continue;
     }
     getIdentifierNamer().clearFuncCount();
+    getIdentifierNamer().setCurrentFunction(F.getName());
     getIdentifierNamer().reserveFunctionNames(F);
     // llvm::errs() << "SAContext: Declare Function: " << F.getName() << "\n";
 
