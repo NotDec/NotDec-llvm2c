@@ -36,6 +36,7 @@ add_executable(structuring-analysis-test
   cases/overlay.cpp
   cases/phoenix.cpp
   cases/pipeline.cpp
+  cases/regression.cpp
   cases/refine_cyclic.cpp
   cases/region.cpp
   cases/return.cpp

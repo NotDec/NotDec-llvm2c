@@ -101,6 +101,15 @@ StructuredNode makeControlTransfer(BlockId Target, VirtualEdgeKind Kind) {
   return Node;
 }
 
+// Tag a synthetic Goto exit produced by edge virtualization so cleanup can
+// drop it when its target renders immediately after the enclosing node.
+StructuredNode makeSyntheticExitTransfer(BlockId Target,
+                                         VirtualEdgeKind Kind) {
+  StructuredNode Node = makeControlTransfer(Target, Kind);
+  Node.IsSyntheticExitTransfer = Kind == VirtualEdgeKind::Goto;
+  return Node;
+}
+
 StructuredNode makeBreak() {
   StructuredNode Node;
   Node.Kind = StructuredNodeKind::Break;
@@ -127,8 +136,15 @@ void syncVirtualEdgesToOverlay(const MutableRegionGraph &Graph,
                                RegionOverlay &Overlay);
 bool nodeTreeContainsKind(const StructuredTree &Tree, NodeId Id,
                           StructuredNodeKind Kind);
+void appendSourceBody(const StructuredCFG &Cfg, const MutableRegionNode &Source,
+                      StructuredNode &Sequence, StructuredTree &Tree);
+bool nodeTreeRendersBranchAt(const StructuredTree &Tree, NodeId Id,
+                             BlockId Block);
+bool nodeTreeContainsBlock(const StructuredTree &Tree, NodeId Id, BlockId Block);
 bool sourceContainsStructuredSwitch(const MutableRegionNode &Source,
                                     const StructuredTree &Tree);
+bool structuredSwitchRendersTarget(const StructuredTree &Tree, NodeId Id,
+                                   BlockId TailId, BlockId Target);
 bool isStructuredLoopKind(StructuredNodeKind Kind);
 NodeId rewriteStructuredSourceTargetTransfer(StructuredTree &Tree,
                                              NodeId SourceRoot,
@@ -458,6 +474,10 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
         Tail->Successors.size() != 2) {
       continue;
     }
+    if (Header->StructuredRoot != InvalidNodeId &&
+        nodeTreeRendersBranchAt(Tree, Header->StructuredRoot, Tail->Id)) {
+      continue;
+    }
 
     GraphNodeId TrueId = Graph.getNodeForBlock(Tail->Successors[0]);
     GraphNodeId FalseId = Graph.getNodeForBlock(Tail->Successors[1]);
@@ -549,10 +569,7 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
 
     StructuredNode Sequence;
     Sequence.Kind = StructuredNodeKind::Sequence;
-    for (BlockId Block : Header->Blocks) {
-      appendBlockLabel(Block, Sequence, Tree);
-      appendBlockBody(Cfg, Block, Sequence, Tree);
-    }
+    appendSourceBody(Cfg, *Header, Sequence, Tree);
 
     StructuredNode IfNode;
     IfNode.Kind = StructuredNodeKind::If;
@@ -639,6 +656,10 @@ bool reduceSwitchOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     const CFGBlock *Tail = Cfg.getBlock(Header->Blocks.back());
     if (Tail == nullptr || Tail->Terminator != TerminatorKind::Switch ||
         Tail->Successors.empty()) {
+      continue;
+    }
+    if (Header->StructuredRoot != InvalidNodeId &&
+        nodeTreeRendersBranchAt(Tree, Header->StructuredRoot, Tail->Id)) {
       continue;
     }
 
@@ -738,10 +759,7 @@ bool reduceSwitchOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
 
     StructuredNode Sequence;
     Sequence.Kind = StructuredNodeKind::Sequence;
-    for (BlockId Block : Header->Blocks) {
-      appendBlockLabel(Block, Sequence, Tree);
-      appendBlockBody(Cfg, Block, Sequence, Tree);
-    }
+    appendSourceBody(Cfg, *Header, Sequence, Tree);
 
     StructuredNode SwitchNode;
     SwitchNode.Kind = StructuredNodeKind::Switch;
@@ -1672,47 +1690,103 @@ bool nodeTreeRendersBranchAt(const StructuredTree &Tree, NodeId Id,
          nodeTreeRendersBranchAt(Tree, Node->Default, Block);
 }
 
+VirtualEdgeKind virtualEdgeRenderKind(const StructuredCFG &Cfg,
+                                      const Region &R,
+                                      const VirtualEdge &Edge,
+                                      BlockId Target) {
+  return Edge.Kind == VirtualEdgeKind::Goto
+             ? classifyNaturalLoopExit(Cfg, R, Target)
+             : Edge.Kind;
+}
+
+bool isStructuredLoopRoot(const StructuredTree &Tree, NodeId Root) {
+  return Root != InvalidNodeId &&
+         (nodeTreeContainsKind(Tree, Root, StructuredNodeKind::While) ||
+          nodeTreeContainsKind(Tree, Root, StructuredNodeKind::DoWhile) ||
+          nodeTreeContainsKind(Tree, Root, StructuredNodeKind::InfiniteLoop));
+}
+
+bool isOnlyRemainingSourceExit(const MutableRegionGraph &Graph,
+                               const StructuredTree &Tree,
+                               const MutableRegionNode &Source,
+                               const VirtualEdge &Edge) {
+  if (Source.StructuredRoot == InvalidNodeId ||
+      std::find(Source.Succs.begin(), Source.Succs.end(), Edge.To) ==
+          Source.Succs.end()) return false;
+  if (Source.Succs.size() == 1) return true;
+  for (GraphNodeId SuccId : Source.Succs) {
+    if (SuccId == Edge.To) continue;
+    const MutableRegionNode *Succ = Graph.getNode(SuccId);
+    if (Succ == nullptr || Succ->Blocks.empty() ||
+        !nodeTreeContainsBlock(Tree, Source.StructuredRoot,
+                               Succ->Blocks.front())) return false;
+  }
+  return true;
+}
+
+NodeId appendStructuredSourceExit(const MutableRegionGraph &Graph,
+                                  const MutableRegionNode &Source,
+                                  const VirtualEdge &Edge,
+                                  VirtualEdgeKind RenderKind,
+                                  StructuredTree &Tree) {
+  if (Source.StructuredRoot == InvalidNodeId ||
+      !isOnlyRemainingSourceExit(Graph, Tree, Source, Edge))
+    return InvalidNodeId;
+  StructuredNode Sequence;
+  Sequence.Kind = StructuredNodeKind::Sequence;
+  Sequence.Children.push_back(Source.StructuredRoot);
+  VirtualEdgeKind ExitKind =
+      isStructuredLoopRoot(Tree, Source.StructuredRoot) ? VirtualEdgeKind::Goto
+                                                        : RenderKind;
+  Sequence.Children.push_back(
+      Tree.addNode(makeSyntheticExitTransfer(Edge.ToBlock, ExitKind)));
+  return Tree.addNode(std::move(Sequence));
+}
+
+NodeId prepareStructuredVirtualizedSource(
+    const StructuredCFG &Cfg, const Region &R,
+    const MutableRegionNode &Source, const VirtualEdge &Edge, BlockId TailId,
+    VirtualEdgeKind RenderKind, const MutableRegionGraph &Graph,
+    StructuredTree &Tree, bool &Handled) {
+  Handled = false;
+  if (Source.StructuredRoot == InvalidNodeId) return InvalidNodeId;
+  if (nodeTreeContainsBlock(Tree, Source.StructuredRoot, Edge.ToBlock) ||
+      structuredSwitchRendersTarget(Tree, Source.StructuredRoot, TailId,
+                                    Edge.ToBlock)) {
+    Handled = true; return Source.StructuredRoot;
+  }
+  NodeId Rewritten = rewriteStructuredSourceTargetTransfer(
+      Tree, Source.StructuredRoot, Edge.ToBlock, RenderKind);
+  if (Rewritten != InvalidNodeId) { Handled = true; return Rewritten; }
+  if (isStructuredLoopRoot(Tree, Source.StructuredRoot) ||
+      nodeTreeRendersBranchAt(Tree, Source.StructuredRoot, TailId)) {
+    Handled = true;
+    return appendStructuredSourceExit(Graph, Source, Edge, RenderKind, Tree);
+  }
+  return InvalidNodeId;
+}
+
 NodeId buildVirtualizedBranchSource(const CFGBlock &Tail,
                                     const MutableRegionNode &Source,
                                     const VirtualEdge &Edge, const Region &R,
                                     const StructuredCFG &Cfg,
+                                    const MutableRegionGraph &Graph,
                                     StructuredTree &Tree) {
+  VirtualEdgeKind RenderKind =
+      virtualEdgeRenderKind(Cfg, R, Edge, Edge.ToBlock);
+
+  bool Handled = false;
+  NodeId Prepared = prepareStructuredVirtualizedSource(
+      Cfg, R, Source, Edge, Tail.Id, RenderKind, Graph, Tree, Handled);
+  if (Handled) return Prepared;
+
   bool RemovedTrue = Tail.Successors[0] == Edge.ToBlock;
   bool RemovedFalse = Tail.Successors[1] == Edge.ToBlock;
   if (!RemovedTrue && !RemovedFalse) {
     return InvalidNodeId;
   }
-  if (Source.StructuredRoot != InvalidNodeId &&
-      (nodeTreeContainsKind(Tree, Source.StructuredRoot,
-                            StructuredNodeKind::While) ||
-       nodeTreeContainsKind(Tree, Source.StructuredRoot,
-                            StructuredNodeKind::DoWhile) ||
-       nodeTreeContainsKind(Tree, Source.StructuredRoot,
-                            StructuredNodeKind::InfiniteLoop))) {
-    return InvalidNodeId;
-  }
 
   BlockId KeptTarget = RemovedTrue ? Tail.Successors[1] : Tail.Successors[0];
-  VirtualEdgeKind RenderKind =
-      Edge.Kind == VirtualEdgeKind::Goto
-          ? classifyNaturalLoopExit(Cfg, R, Edge.ToBlock)
-          : Edge.Kind;
-
-  if (Source.StructuredRoot != InvalidNodeId) {
-    NodeId Rewritten = rewriteStructuredSourceTargetTransfer(
-        Tree, Source.StructuredRoot, Edge.ToBlock, RenderKind);
-    if (Rewritten != InvalidNodeId) {
-      return Rewritten;
-    }
-    // A terminal-arm fold already renders this branch as an If; the arm this
-    // edge virtualizes is its implicit fallthrough.  Rebuilding the branch
-    // would emit the same guard twice, so keep the root (the fallback
-    // assembly keeps the continuation when the tail still names the target).
-    if (nodeTreeRendersBranchAt(Tree, Source.StructuredRoot, Tail.Id)) {
-      return InvalidNodeId;
-    }
-  }
-
   StructuredNode Sequence;
   Sequence.Kind = StructuredNodeKind::Sequence;
   appendSourceBody(Cfg, Source, Sequence, Tree);
@@ -1773,14 +1847,72 @@ NodeId buildVirtualizedSwitchSource(const CFGBlock &Tail,
                                     const MutableRegionNode &Source,
                                     const VirtualEdge &Edge, const Region &R,
                                     const StructuredCFG &Cfg,
+                                    const MutableRegionGraph &Graph,
                                     StructuredTree &Tree) {
-  if (Source.StructuredRoot != InvalidNodeId &&
-      (nodeTreeContainsKind(Tree, Source.StructuredRoot,
-                            StructuredNodeKind::While) ||
-       nodeTreeContainsKind(Tree, Source.StructuredRoot,
-                            StructuredNodeKind::DoWhile) ||
-       nodeTreeContainsKind(Tree, Source.StructuredRoot,
-                            StructuredNodeKind::InfiniteLoop))) {
+  VirtualEdgeKind EdgeRenderKind =
+      virtualEdgeRenderKind(Cfg, R, Edge, Edge.ToBlock);
+  bool Handled = false;
+  NodeId Prepared = prepareStructuredVirtualizedSource(
+      Cfg, R, Source, Edge, Tail.Id, EdgeRenderKind, Graph, Tree, Handled);
+  if (Handled) return Prepared;
+
+  if (R.Kind == RegionKind::NaturalLoop) {
+    if (Source.StructuredRoot != InvalidNodeId &&
+        sourceContainsStructuredSwitch(Source, Tree)) {
+      return InvalidNodeId;
+    }
+
+    bool Matched = false;
+    if (!Tail.Successors.empty() && Tail.Successors[0] == Edge.ToBlock) {
+      Matched = true;
+    }
+    for (const SwitchCase &Case : Tail.Cases) {
+      Matched |= Case.Target == Edge.ToBlock;
+    }
+    if (!Matched) {
+      return InvalidNodeId;
+    }
+
+    StructuredNode Sequence;
+    Sequence.Kind = StructuredNodeKind::Sequence;
+    appendSourceBody(Cfg, Source, Sequence, Tree);
+
+    StructuredNode SwitchNode;
+    SwitchNode.Kind = StructuredNodeKind::Switch;
+    SwitchNode.Block = Tail.Id;
+    SwitchNode.Condition = Tail.Condition;
+
+    auto TransferKindFor = [&](BlockId Target) {
+      if (Target == Edge.ToBlock) {
+        return EdgeRenderKind;
+      }
+      return classifyNaturalLoopExit(Cfg, R, Target);
+    };
+
+    if (!Tail.Successors.empty()) {
+      SwitchNode.DefaultTarget = Tail.Successors[0];
+      SwitchNode.Default =
+          buildSwitchTargetBody(Cfg, R, Tail.Successors[0],
+                                TransferKindFor(Tail.Successors[0]), Tree);
+    }
+    for (const SwitchCase &Case : Tail.Cases) {
+      NodeId CaseBody = buildSwitchTargetBody(
+          Cfg, R, Case.Target, TransferKindFor(Case.Target), Tree);
+      SwitchNode.StructuredCases.push_back({Case.Value, Case.Target, CaseBody});
+    }
+
+    Sequence.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+    return Tree.addNode(std::move(Sequence));
+  }
+
+  bool Matched = false;
+  if (!Tail.Successors.empty() && Tail.Successors[0] == Edge.ToBlock) {
+    Matched = true;
+  }
+  for (const SwitchCase &Case : Tail.Cases) {
+    Matched |= Case.Target == Edge.ToBlock;
+  }
+  if (!Matched) {
     return InvalidNodeId;
   }
 
@@ -1792,69 +1924,19 @@ NodeId buildVirtualizedSwitchSource(const CFGBlock &Tail,
   SwitchNode.Kind = StructuredNodeKind::Switch;
   SwitchNode.Block = Tail.Id;
   SwitchNode.Condition = Tail.Condition;
-  if (!Tail.Successors.empty()) {
-    SwitchNode.DefaultTarget = Tail.Successors.front();
-  }
-
-  if (R.Kind == RegionKind::NaturalLoop) {
-    if (Source.StructuredRoot != InvalidNodeId &&
-        sourceContainsStructuredSwitch(Source, Tree)) {
-      return InvalidNodeId;
-    }
-
-    auto TransferKindFor = [&](BlockId Target) {
-      if (Target == Edge.ToBlock && Edge.Kind != VirtualEdgeKind::Goto) {
-        return Edge.Kind;
-      }
-      return classifyNaturalLoopExit(Cfg, R, Target);
-    };
-
-    bool Matched = false;
-    if (!Tail.Successors.empty()) {
-      SwitchNode.DefaultTarget = Tail.Successors[0];
-      SwitchNode.Default =
-          buildSwitchTargetBody(Cfg, R, Tail.Successors[0],
-                                TransferKindFor(Tail.Successors[0]), Tree);
-      Matched = Tail.Successors[0] == Edge.ToBlock;
-    }
-    for (const SwitchCase &Case : Tail.Cases) {
-      NodeId CaseBody = buildSwitchTargetBody(
-          Cfg, R, Case.Target, TransferKindFor(Case.Target), Tree);
-      SwitchNode.StructuredCases.push_back({Case.Value, Case.Target, CaseBody});
-      Matched |= Case.Target == Edge.ToBlock;
-    }
-    if (!Matched) {
-      return InvalidNodeId;
-    }
-
-    Sequence.Children.push_back(Tree.addNode(std::move(SwitchNode)));
-    return Tree.addNode(std::move(Sequence));
-  }
-
   SwitchNode.Cases = Tail.Cases;
-
-  bool Matched = false;
   if (!Tail.Successors.empty() && Tail.Successors[0] == Edge.ToBlock) {
     SwitchNode.DefaultTarget = Tail.Successors[0];
-    SwitchNode.Default = Tree.addNode(makeControlTransfer(
-        Edge.ToBlock, Edge.Kind == VirtualEdgeKind::Goto
-                          ? classifyNaturalLoopExit(Cfg, R, Edge.ToBlock)
-                          : Edge.Kind));
-    Matched = true;
+    SwitchNode.Default =
+        Tree.addNode(makeControlTransfer(Edge.ToBlock, EdgeRenderKind));
   }
   for (const SwitchCase &Case : Tail.Cases) {
     if (Case.Target != Edge.ToBlock) {
       continue;
     }
-    NodeId CaseBody = Tree.addNode(makeControlTransfer(
-        Edge.ToBlock, Edge.Kind == VirtualEdgeKind::Goto
-                          ? classifyNaturalLoopExit(Cfg, R, Edge.ToBlock)
-                          : Edge.Kind));
+    NodeId CaseBody =
+        Tree.addNode(makeControlTransfer(Edge.ToBlock, EdgeRenderKind));
     SwitchNode.StructuredCases.push_back({Case.Value, Case.Target, CaseBody});
-    Matched = true;
-  }
-  if (!Matched) {
-    return InvalidNodeId;
   }
 
   Sequence.Children.push_back(Tree.addNode(std::move(SwitchNode)));
@@ -1872,7 +1954,15 @@ NodeId buildVirtualizedFallthroughSource(const CFGBlock &Tail,
                                          const VirtualEdge &Edge,
                                          const Region &R,
                                          const StructuredCFG &Cfg,
+                                         const MutableRegionGraph &Graph,
                                          StructuredTree &Tree) {
+  VirtualEdgeKind RenderKind =
+      virtualEdgeRenderKind(Cfg, R, Edge, Edge.ToBlock);
+  bool Handled = false;
+  NodeId Prepared = prepareStructuredVirtualizedSource(
+      Cfg, R, Source, Edge, Tail.Id, RenderKind, Graph, Tree, Handled);
+  if (Handled) return Prepared;
+
   if (!hasSuccessorTarget(Tail, Edge.ToBlock)) {
     return InvalidNodeId;
   }
@@ -1880,16 +1970,15 @@ NodeId buildVirtualizedFallthroughSource(const CFGBlock &Tail,
   StructuredNode Sequence;
   Sequence.Kind = StructuredNodeKind::Sequence;
   appendSourceBody(Cfg, Source, Sequence, Tree);
-  Sequence.Children.push_back(Tree.addNode(makeControlTransfer(
-      Edge.ToBlock, Edge.Kind == VirtualEdgeKind::Goto
-                        ? classifyNaturalLoopExit(Cfg, R, Edge.ToBlock)
-                        : Edge.Kind)));
+  Sequence.Children.push_back(
+      Tree.addNode(makeSyntheticExitTransfer(Edge.ToBlock, RenderKind)));
   return Tree.addNode(std::move(Sequence));
 }
 
 NodeId buildVirtualizedSource(const StructuredCFG &Cfg,
                               const MutableRegionNode &Source,
                               const VirtualEdge &Edge, const Region &R,
+                              const MutableRegionGraph &Graph,
                               StructuredTree &Tree) {
   if (Source.Blocks.empty()) {
     return InvalidNodeId;
@@ -1904,11 +1993,14 @@ NodeId buildVirtualizedSource(const StructuredCFG &Cfg,
     if (Tail->Successors.size() != 2) {
       return InvalidNodeId;
     }
-    return buildVirtualizedBranchSource(*Tail, Source, Edge, R, Cfg, Tree);
+    return buildVirtualizedBranchSource(*Tail, Source, Edge, R, Cfg, Graph,
+                                        Tree);
   case TerminatorKind::Switch:
-    return buildVirtualizedSwitchSource(*Tail, Source, Edge, R, Cfg, Tree);
+    return buildVirtualizedSwitchSource(*Tail, Source, Edge, R, Cfg, Graph,
+                                        Tree);
   case TerminatorKind::Fallthrough:
-    return buildVirtualizedFallthroughSource(*Tail, Source, Edge, R, Cfg, Tree);
+    return buildVirtualizedFallthroughSource(*Tail, Source, Edge, R, Cfg, Graph,
+                                             Tree);
   case TerminatorKind::Return:
   case TerminatorKind::Unreachable:
     return InvalidNodeId;
@@ -1971,11 +2063,17 @@ bool installVirtualizedEdge(const StructuredCFG &Cfg, const Region &R,
       overlayNodesForGraphNode(Target, Edge.ToBlock);
 
   NodeId Replacement = InvalidNodeId;
-  if (RewriteSource && Source != nullptr) {
-    Replacement = buildVirtualizedSource(Cfg, *Source, Edge, R, Tree);
-    if (Replacement != InvalidNodeId) {
-      Graph.setStructuredRoot(Edge.From, Replacement);
+  if (RewriteSource) {
+    if (Source == nullptr) {
+      return false;
     }
+    Replacement = buildVirtualizedSource(Cfg, *Source, Edge, R, Graph, Tree);
+    if (Replacement == InvalidNodeId) {
+      // Never delete the graph edge without a replacement that renders the
+      // control transfer explicitly.
+      return false;
+    }
+    Graph.setStructuredRoot(Edge.From, Replacement);
   }
 
   // Angr detaches the graph edge before replace_nodes_both(). This lets the
@@ -2038,7 +2136,7 @@ bool rewriteLoopSuccessorExits(const StructuredCFG &Cfg,
         VirtualEdge Edge{SourceId, SuccId, Source->TailBlock, FollowBlock,
                          VirtualEdgeKind::Break};
         Replacement = buildVirtualizedSource(Cfg, *Source, Edge, LoopRegion,
-                                             Tree);
+                                             Graph, Tree);
       }
 
       if (Replacement != InvalidNodeId && !FromNodes.empty()) {
@@ -2081,17 +2179,47 @@ bool nodeTreeContainsKind(const StructuredTree &Tree, NodeId Id,
          nodeTreeContainsKind(Tree, Node->Default, Kind);
 }
 
-bool nodeTreeContainsStructuredControl(const StructuredTree &Tree, NodeId Id) {
-  return nodeTreeContainsKind(Tree, Id, StructuredNodeKind::Switch) ||
-         nodeTreeContainsKind(Tree, Id, StructuredNodeKind::While) ||
-         nodeTreeContainsKind(Tree, Id, StructuredNodeKind::DoWhile) ||
-         nodeTreeContainsKind(Tree, Id, StructuredNodeKind::InfiniteLoop);
+template <typename Predicate>
+bool nodeTreeFindMatch(const StructuredTree &Tree, NodeId Id, Predicate Match) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) return false;
+  if (Match(*Node)) return true;
+  for (NodeId Child : Node->Children)
+    if (nodeTreeFindMatch(Tree, Child, Match)) return true;
+  for (const StructuredSwitchCase &Case : Node->StructuredCases)
+    if (nodeTreeFindMatch(Tree, Case.Body, Match)) return true;
+  return nodeTreeFindMatch(Tree, Node->Then, Match) ||
+         nodeTreeFindMatch(Tree, Node->Else, Match) ||
+         nodeTreeFindMatch(Tree, Node->Body, Match) ||
+         nodeTreeFindMatch(Tree, Node->Default, Match);
 }
 
-bool nodeTreeContainsControlTransfer(const StructuredTree &Tree, NodeId Id) {
-  return nodeTreeContainsKind(Tree, Id, StructuredNodeKind::Goto) ||
-         nodeTreeContainsKind(Tree, Id, StructuredNodeKind::Break) ||
-         nodeTreeContainsKind(Tree, Id, StructuredNodeKind::Continue);
+bool nodeTreeContainsBlock(const StructuredTree &Tree, NodeId Id, BlockId Block) {
+  return Block != InvalidBlockId &&
+         nodeTreeFindMatch(Tree, Id, [&](const StructuredNode &Node) {
+           return Node.Kind == StructuredNodeKind::BasicBlock &&
+                  Node.Block == Block;
+         });
+}
+
+bool nodeTreeContainsControlAtBlock(const StructuredTree &Tree, NodeId Id,
+                                    BlockId Block) {
+  return nodeTreeFindMatch(Tree, Id, [&](const StructuredNode &Node) {
+    return Node.Block == Block && (Node.Kind == StructuredNodeKind::If ||
+                                   Node.Kind == StructuredNodeKind::Switch ||
+                                   Node.Kind == StructuredNodeKind::While ||
+                                   Node.Kind == StructuredNodeKind::DoWhile ||
+                                   Node.Kind == StructuredNodeKind::InfiniteLoop);
+  });
+}
+
+bool nodeTreeTransfersToBlock(const StructuredTree &Tree, NodeId Id, BlockId Block) {
+  return nodeTreeFindMatch(Tree, Id, [&](const StructuredNode &Node) {
+    return (Node.Kind == StructuredNodeKind::Goto ||
+            Node.Kind == StructuredNodeKind::Break ||
+            Node.Kind == StructuredNodeKind::Continue) &&
+           Node.Target == Block;
+  });
 }
 
 bool isTargetedControlTransfer(const StructuredNode &Node, BlockId Target) {
@@ -2111,6 +2239,16 @@ NodeId copyReplacingTargetTransfer(StructuredTree &Tree, NodeId Id,
 
   if (isTargetedControlTransfer(*Node, Target)) {
     Changed = true;
+    StructuredNodeKind ExpectedKind =
+        Kind == VirtualEdgeKind::Goto
+            ? StructuredNodeKind::Goto
+            : (Kind == VirtualEdgeKind::Break
+                   ? StructuredNodeKind::Break
+                   : StructuredNodeKind::Continue);
+    if (Node->Kind == ExpectedKind) {
+      // Already an explicit transfer of the requested kind; no rewrite needed.
+      return Id;
+    }
     return Tree.addNode(makeControlTransfer(Target, Kind));
   }
 
@@ -2178,6 +2316,47 @@ bool sourceContainsStructuredSwitch(const MutableRegionNode &Source,
                               StructuredNodeKind::Switch);
 }
 
+bool switchArmRendersTarget(const StructuredTree &Tree, NodeId Id, BlockId Target) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  // An unrelated nested switch must not claim that this arm renders Target.
+  if (Node == nullptr || Node->Kind == StructuredNodeKind::Switch) return false;
+  if (((Node->Kind == StructuredNodeKind::Goto ||
+        Node->Kind == StructuredNodeKind::Break ||
+        Node->Kind == StructuredNodeKind::Continue) && Node->Target == Target) ||
+      (Node->Kind == StructuredNodeKind::BasicBlock && Node->Block == Target))
+    return true;
+  for (NodeId Child : Node->Children)
+    if (switchArmRendersTarget(Tree, Child, Target)) return true;
+  for (const StructuredSwitchCase &Case : Node->StructuredCases)
+    if (switchArmRendersTarget(Tree, Case.Body, Target)) return true;
+  return switchArmRendersTarget(Tree, Node->Then, Target) ||
+         switchArmRendersTarget(Tree, Node->Else, Target) ||
+         switchArmRendersTarget(Tree, Node->Body, Target) ||
+         switchArmRendersTarget(Tree, Node->Default, Target);
+}
+
+bool structuredSwitchRendersTarget(const StructuredTree &Tree, NodeId Id,
+                                   BlockId TailId, BlockId Target) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) return false;
+  if (Node->Kind == StructuredNodeKind::Switch) {
+    if (Node->Block != TailId) return false;
+    if (Node->Default != InvalidNodeId &&
+        switchArmRendersTarget(Tree, Node->Default, Target)) return true;
+    for (const StructuredSwitchCase &Case : Node->StructuredCases)
+      if (switchArmRendersTarget(Tree, Case.Body, Target)) return true;
+    return false;
+  }
+  for (NodeId Child : Node->Children)
+    if (structuredSwitchRendersTarget(Tree, Child, TailId, Target)) return true;
+  for (const StructuredSwitchCase &Case : Node->StructuredCases)
+    if (structuredSwitchRendersTarget(Tree, Case.Body, TailId, Target)) return true;
+  return structuredSwitchRendersTarget(Tree, Node->Then, TailId, Target) ||
+         structuredSwitchRendersTarget(Tree, Node->Else, TailId, Target) ||
+         structuredSwitchRendersTarget(Tree, Node->Body, TailId, Target) ||
+         structuredSwitchRendersTarget(Tree, Node->Default, TailId, Target);
+}
+
 // Collapsed nodes may keep an older TailBlock after an edge is virtualized.
 // If that tail's CFG successor is already one of the collapsed blocks, rendering
 // it again would create a fake re-entry goto into the node we just emitted.
@@ -2195,39 +2374,81 @@ bool shouldAppendVirtualFallbackTransfer(const StructuredCFG &Cfg,
          !nodeHasSuccessorTarget(Cfg, Node, Target);
 }
 
-void appendFallbackNode(const StructuredCFG &Cfg, const MutableRegionNode &Node,
+void appendFallbackNode(const StructuredCFG &Cfg,
+                        const MutableRegionGraph &Graph,
+                        const MutableRegionNode &Node,
                         const std::vector<VirtualEdge> &VirtualEdges,
                         const Region &R, StructuredNode &Root,
                         StructuredTree &Tree,
                         bool SuppressTailBranch = false) {
+  BlockId TailBlock = Node.TailBlock;
+  if (TailBlock == InvalidBlockId && !Node.Blocks.empty()) {
+    TailBlock = Node.Blocks.back();
+  }
+  auto TargetBlockOf = [&](GraphNodeId Id) -> BlockId {
+    const MutableRegionNode *Target = Graph.getNode(Id);
+    return Target == nullptr || Target->Blocks.empty() ? InvalidBlockId
+                                                       : Target->Blocks.front();
+  };
+  auto RendersTarget = [&](BlockId Target) {
+    return Target != InvalidBlockId &&
+           (nodeTreeContainsBlock(Tree, Node.StructuredRoot, Target) ||
+            nodeTreeTransfersToBlock(Tree, Node.StructuredRoot, Target));
+  };
+  auto AppendUnrendered = [&]() {
+    std::set<BlockId> Seen;
+    for (GraphNodeId SuccId : Node.Succs) {
+      BlockId Target = TargetBlockOf(SuccId);
+      if (Target != InvalidBlockId && !RendersTarget(Target) &&
+          Seen.insert(Target).second) {
+        appendControlTransfer(Root, Tree, Target,
+                              classifyNaturalLoopExit(Cfg, R, Target));
+      }
+    }
+    for (const VirtualEdge &Edge : VirtualEdges) {
+      if (Edge.ToBlock != InvalidBlockId && !RendersTarget(Edge.ToBlock) &&
+          Seen.insert(Edge.ToBlock).second &&
+          shouldAppendVirtualFallbackTransfer(Cfg, Node, Edge.ToBlock)) {
+        appendControlTransfer(
+            Root, Tree, Edge.ToBlock,
+            Edge.Kind == VirtualEdgeKind::Goto
+                ? classifyNaturalLoopExit(Cfg, R, Edge.ToBlock)
+                : Edge.Kind);
+      }
+    }
+  };
   if (Node.StructuredRoot != InvalidNodeId) {
     Root.Children.push_back(Node.StructuredRoot);
-    if (Node.Blocks.empty()) {
+    const CFGBlock *Tail = Cfg.getBlock(TailBlock);
+    if (Node.Blocks.empty() || Tail == nullptr || SuppressTailBranch) {
       return;
     }
-    const CFGBlock *Tail = Cfg.getBlock(Node.TailBlock);
-    if (Tail == nullptr) {
-      return;
-    }
-    if (SuppressTailBranch) {
-      return;
-    }
-    // The root may already render the tail's branch as an If (a terminal-arm
-    // fold keeps the arm's implicit fallthrough instead of a transfer), so
-    // re-rendering the tail here would emit the same guard twice.
-    if (nodeTreeContainsStructuredControl(Tree, Node.StructuredRoot) ||
-        nodeTreeContainsControlTransfer(Tree, Node.StructuredRoot) ||
-        nodeTreeRendersBranchAt(Tree, Node.StructuredRoot, Tail->Id)) {
-      for (const VirtualEdge &Edge : VirtualEdges) {
-        if (shouldAppendVirtualFallbackTransfer(Cfg, Node, Edge.ToBlock)) {
-          appendControlTransfer(Root, Tree, Edge.ToBlock,
-                                Edge.Kind == VirtualEdgeKind::Goto
-                                    ? classifyNaturalLoopExit(Cfg, R,
-                                                              Edge.ToBlock)
-                                    : Edge.Kind);
-        }
+    bool TailRendered =
+        nodeTreeRendersBranchAt(Tree, Node.StructuredRoot, Tail->Id);
+    bool HasUnrendered = false;
+    for (GraphNodeId SuccId : Node.Succs) {
+      BlockId Target = TargetBlockOf(SuccId);
+      if (Target != InvalidBlockId && hasSuccessorTarget(*Tail, Target) &&
+          !RendersTarget(Target)) {
+        HasUnrendered = true;
+        break;
       }
-      return;
+    }
+    for (const VirtualEdge &Edge : VirtualEdges) {
+      if (!HasUnrendered && hasSuccessorTarget(*Tail, Edge.ToBlock) &&
+          !RendersTarget(Edge.ToBlock)) {
+        HasUnrendered = true;
+      }
+    }
+    if (!(Tail->Terminator == TerminatorKind::Branch &&
+          Tail->Successors.size() == 2 && !TailRendered && HasUnrendered)) {
+      if (TailRendered ||
+          nodeTreeContainsControlAtBlock(Tree, Node.StructuredRoot, Tail->Id) ||
+          endsWithUnconditionalRenderedTransfer(Tree, Node.StructuredRoot) ||
+          (Tail->Terminator == TerminatorKind::Branch && !HasUnrendered)) {
+        AppendUnrendered();
+        return;
+      }
     }
   } else {
     for (BlockId Block : Node.Blocks) {
@@ -2239,7 +2460,7 @@ void appendFallbackNode(const StructuredCFG &Cfg, const MutableRegionNode &Node,
   if (Node.Blocks.empty()) {
     return;
   }
-  const CFGBlock *Tail = Cfg.getBlock(Node.TailBlock);
+  const CFGBlock *Tail = Cfg.getBlock(TailBlock);
   if (Tail == nullptr) {
     return;
   }
@@ -2614,6 +2835,47 @@ void dropUnreachableAfterRenderedTransfer(
   Node.Children = std::move(Filtered);
 }
 
+NodeId dropTrailingSyntheticExitToTarget(StructuredTree &Tree, NodeId Id,
+                                         BlockId Target, bool &Changed) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) return Id;
+  if (Node->Kind == StructuredNodeKind::Goto &&
+      Node->IsSyntheticExitTransfer && Node->Target == Target) {
+    Changed = true;
+    return InvalidNodeId;
+  }
+  if (Node->Kind == StructuredNodeKind::Sequence) {
+    if (Node->Children.empty()) return Id;
+    StructuredNode Copy = *Node;
+    bool ChildChanged = false;
+    NodeId NewLast = dropTrailingSyntheticExitToTarget(
+        Tree, Copy.Children.back(), Target, ChildChanged);
+    if (!ChildChanged) return Id;
+    if (NewLast == InvalidNodeId) Copy.Children.pop_back();
+    else Copy.Children.back() = NewLast;
+    Changed = true;
+    return Tree.addNode(std::move(Copy));
+  }
+  if (Node->Kind == StructuredNodeKind::If) {
+    StructuredNode Copy = *Node;
+    bool LocalChanged = false;
+    for (NodeId *Branch : {&Copy.Then, &Copy.Else}) {
+      if (*Branch == InvalidNodeId) continue;
+      bool BranchChanged = false;
+      NodeId NewBranch = dropTrailingSyntheticExitToTarget(
+          Tree, *Branch, Target, BranchChanged);
+      if (BranchChanged && NewBranch != InvalidNodeId) {
+        *Branch = NewBranch;
+        LocalChanged = true;
+      }
+    }
+    if (!LocalChanged) return Id;
+    Changed = true;
+    return Tree.addNode(std::move(Copy));
+  }
+  return Id;
+}
+
 void dropGotoIntoFollowingNode(StructuredNode &Node, StructuredTree &Tree) {
   if (Node.Kind != StructuredNodeKind::Sequence || Node.Children.size() < 2) {
     return;
@@ -2623,10 +2885,7 @@ void dropGotoIntoFollowingNode(StructuredNode &Node, StructuredTree &Tree) {
   Filtered.reserve(Node.Children.size());
   for (unsigned Index = 0; Index < Node.Children.size(); ++Index) {
     const StructuredNode *Current = Tree.getNode(Node.Children[Index]);
-    const StructuredNode *Next = nullptr;
-    if (Index + 1 < Node.Children.size()) {
-      Next = Tree.getNode(Node.Children[Index + 1]);
-    }
+    bool HasNext = Index + 1 < Node.Children.size();
 
     BlockId NextEntry =
         Index + 1 < Node.Children.size()
@@ -2646,8 +2905,19 @@ void dropGotoIntoFollowingNode(StructuredNode &Node, StructuredTree &Tree) {
         Current = Tree.getNode(Node.Children[Index]);
       }
     }
+    if (Current != nullptr && NextEntry != InvalidBlockId &&
+        (Current->Kind == StructuredNodeKind::Sequence ||
+         Current->Kind == StructuredNodeKind::If)) {
+      bool TransferChanged = false;
+      NodeId NewCurrent = dropTrailingSyntheticExitToTarget(
+          Tree, Node.Children[Index], NextEntry, TransferChanged);
+      if (TransferChanged && NewCurrent != InvalidNodeId) {
+        Node.Children[Index] = NewCurrent;
+        Current = Tree.getNode(NewCurrent);
+      }
+    }
 
-    if (Current != nullptr && Next != nullptr &&
+    if (Current != nullptr && HasNext &&
         Current->Kind == StructuredNodeKind::Goto &&
         Current->Target == NextEntry) {
       continue;
@@ -3212,6 +3482,354 @@ void cleanupStructuredGotos(const StructuredCFG &Cfg, StructuredTree &Tree,
     }
   }
   cleanupStructuredGotosImpl(Cfg, Tree, Id, GlobalTargetedLabels);
+}
+
+// Merge "do-while latch / nested infinite loop / switch" into one infinite
+// loop by expanding switch arms through label tails; unsupported shapes roll back.
+void flattenSequenceLeaves(const StructuredTree &Tree, NodeId Id,
+                           std::vector<NodeId> &Leaves) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) return;
+  if (Node->Kind != StructuredNodeKind::Sequence) { Leaves.push_back(Id); return; }
+  for (NodeId Child : Node->Children)
+    flattenSequenceLeaves(Tree, Child, Leaves);
+}
+
+bool isTerminalLatchArm(const StructuredTree &Tree, NodeId Id) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) return false;
+  if (Node->Kind == StructuredNodeKind::Sequence) {
+    for (NodeId Child : Node->Children)
+      if (!isTerminalLatchArm(Tree, Child)) return false;
+    return true;
+  }
+  return Node->Kind == StructuredNodeKind::Label ||
+         Node->Kind == StructuredNodeKind::BasicBlock ||
+         Node->Kind == StructuredNodeKind::Return ||
+         Node->Kind == StructuredNodeKind::Unreachable;
+}
+
+void collectControlTransferTargetsExcluding(
+    const StructuredTree &Tree, NodeId Id, NodeId ExcludedId,
+    std::set<NodeId> &Visited, std::set<BlockId> &Targets) {
+  if (Id == InvalidNodeId || Id == ExcludedId) return;
+  if (!Visited.insert(Id).second) return;
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) return;
+  if ((Node->Kind == StructuredNodeKind::Goto ||
+       Node->Kind == StructuredNodeKind::Break ||
+       Node->Kind == StructuredNodeKind::Continue) &&
+      Node->Target != InvalidBlockId) {
+    Targets.insert(Node->Target);
+  }
+  for (NodeId Child : Node->Children) {
+    collectControlTransferTargetsExcluding(Tree, Child, ExcludedId, Visited,
+                                           Targets);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    collectControlTransferTargetsExcluding(Tree, Case.Body, ExcludedId,
+                                           Visited, Targets);
+  }
+  collectControlTransferTargetsExcluding(Tree, Node->Then, ExcludedId, Visited,
+                                         Targets);
+  collectControlTransferTargetsExcluding(Tree, Node->Else, ExcludedId, Visited,
+                                         Targets);
+  collectControlTransferTargetsExcluding(Tree, Node->Body, ExcludedId, Visited,
+                                         Targets);
+  collectControlTransferTargetsExcluding(Tree, Node->Default, ExcludedId,
+                                         Visited, Targets);
+}
+
+std::set<BlockId>
+collectExternalControlTransferTargets(const StructuredTree &Tree,
+                                      NodeId RootId, NodeId ExcludedId) {
+  std::set<NodeId> Visited;
+  std::set<BlockId> Targets;
+  collectControlTransferTargetsExcluding(Tree, RootId, ExcludedId, Visited,
+                                         Targets);
+  return Targets;
+}
+
+bool tryMergeLoopSwitchLatch(const StructuredCFG &Cfg, StructuredTree &Tree,
+                             NodeId LoopId, NodeId &Replacement,
+                             const std::set<BlockId> &ExternalTargets,
+                             bool AllowOuterPrefixHoist) {
+  const StructuredNode *LoopPtr = Tree.getNode(LoopId);
+  if (LoopPtr == nullptr || LoopPtr->Kind != StructuredNodeKind::DoWhile ||
+      LoopPtr->Body == InvalidNodeId || !LoopPtr->Condition.isValid() ||
+      !isTerminalBlock(Cfg, LoopPtr->BreakTarget)) return false;
+  StructuredNode Outer = *LoopPtr;
+  std::vector<NodeId> OuterLeaves;
+  flattenSequenceLeaves(Tree, Outer.Body, OuterLeaves);
+  std::size_t InnerIndex = OuterLeaves.size();
+  bool HasOuterPrefixStatements = false;
+  std::set<BlockId> OuterPrefixLabels;
+  for (std::size_t I = 0; I < OuterLeaves.size(); ++I) {
+    const StructuredNode *Leaf = Tree.getNode(OuterLeaves[I]);
+    if (Leaf == nullptr) return false;
+    if (Leaf->Kind == StructuredNodeKind::InfiniteLoop) {
+      if (InnerIndex != OuterLeaves.size()) return false;
+      InnerIndex = I;
+    } else if (I < InnerIndex) {
+      if (Leaf->Kind == StructuredNodeKind::Label) {
+        if (Leaf->Block != InvalidBlockId) OuterPrefixLabels.insert(Leaf->Block);
+      } else if (Leaf->Kind == StructuredNodeKind::BasicBlock) {
+        if (!Leaf->Children.empty()) return false;
+        if (!Leaf->Statements.empty()) HasOuterPrefixStatements = true;
+      } else {
+        return false;
+      }
+    } else if (Leaf->Kind != StructuredNodeKind::Label &&
+               Leaf->Kind != StructuredNodeKind::BasicBlock &&
+               Leaf->Kind != StructuredNodeKind::Goto) return false;
+  }
+  // Moving executable outer-prefix blocks into the merged infinite loop would
+  // re-run them on every inner continue.  Direct region callers reject that
+  // shape; the overlay pipeline can hoist the prefix outside the loop and
+  // replay it only on outer-loop re-entry.
+  if (HasOuterPrefixStatements && !AllowOuterPrefixHoist) return false;
+  if (InnerIndex >= OuterLeaves.size()) return false;
+  StructuredNode Inner = *Tree.getNode(OuterLeaves[InnerIndex]);
+  if (Inner.Body == InvalidNodeId) return false;
+  std::vector<NodeId> InnerLeaves;
+  flattenSequenceLeaves(Tree, Inner.Body, InnerLeaves);
+  std::size_t SwitchIndex = InnerLeaves.size();
+  for (std::size_t I = 0; I < InnerLeaves.size(); ++I) {
+    const StructuredNode *Leaf = Tree.getNode(InnerLeaves[I]);
+    if (Leaf == nullptr) return false;
+    if (Leaf->Kind == StructuredNodeKind::Switch) {
+      if (SwitchIndex != InnerLeaves.size()) return false;
+      SwitchIndex = I;
+    } else if (I < SwitchIndex &&
+               Leaf->Kind != StructuredNodeKind::Label &&
+               Leaf->Kind != StructuredNodeKind::BasicBlock) return false;
+  }
+  if (SwitchIndex + 5 != InnerLeaves.size()) return false;
+  const StructuredNode *TailLabelPtr =
+      Tree.getNode(InnerLeaves[SwitchIndex + 1]);
+  const StructuredNode *TailBodyPtr =
+      Tree.getNode(InnerLeaves[SwitchIndex + 2]);
+  const StructuredNode *TailIfPtr = Tree.getNode(InnerLeaves[SwitchIndex + 3]);
+  const StructuredNode *TailContinuePtr =
+      Tree.getNode(InnerLeaves[SwitchIndex + 4]);
+  const StructuredNode *TailExitPtr =
+      TailIfPtr == nullptr ? nullptr : Tree.getNode(TailIfPtr->Then);
+  if (!TailLabelPtr || TailLabelPtr->Kind != StructuredNodeKind::Label ||
+      !TailBodyPtr || TailBodyPtr->Kind != StructuredNodeKind::BasicBlock ||
+      !TailIfPtr || TailIfPtr->Kind != StructuredNodeKind::If ||
+      TailIfPtr->Else != InvalidNodeId || !TailExitPtr ||
+      TailExitPtr->Kind != StructuredNodeKind::Goto ||
+      !isTerminalBlock(Cfg, TailExitPtr->Target) || !TailContinuePtr ||
+      TailContinuePtr->Kind != StructuredNodeKind::Continue ||
+      TailContinuePtr->Target != Inner.Block) return false;
+  StructuredNode TailLabel = *TailLabelPtr;
+  StructuredNode TailBody = *TailBodyPtr;
+  StructuredNode TailIf = *TailIfPtr;
+  StructuredNode TailContinue = *TailContinuePtr;
+  StructuredNode TailExit = *TailExitPtr;
+  const StructuredNode *SwitchPtr = Tree.getNode(InnerLeaves[SwitchIndex]);
+  if (SwitchPtr == nullptr || SwitchPtr->Kind != StructuredNodeKind::Switch ||
+      SwitchPtr->Default == InvalidNodeId) return false;
+  StructuredNode Switch = *SwitchPtr;
+  std::map<BlockId, std::size_t> OuterLabels;
+  for (std::size_t I = InnerIndex + 1; I < OuterLeaves.size(); ++I) {
+    const StructuredNode *Leaf = Tree.getNode(OuterLeaves[I]);
+    if (Leaf == nullptr) return false;
+    if (Leaf->Kind == StructuredNodeKind::Label && Leaf->Block != InvalidBlockId)
+      OuterLabels.emplace(Leaf->Block, I);
+  }
+  if (OuterLabels.empty()) return false;
+  std::set<BlockId> DeletedTargets;
+  if (TailLabel.Block != InvalidBlockId) {
+    DeletedTargets.insert(TailLabel.Block);
+  }
+  for (const auto &Entry : OuterLabels) {
+    DeletedTargets.insert(Entry.first);
+  }
+  for (BlockId Target : DeletedTargets) {
+    if (ExternalTargets.count(Target) != 0) return false;
+  }
+  // The outer tail and switch arms are expanded/consumed below; only the
+  // preserved prefix subtrees can keep a control transfer into a deleted
+  // label alive inside this loop.
+  std::set<BlockId> PreservedTargets;
+  for (std::size_t I = 0; I < InnerIndex; ++I)
+    collectGotoTargets(Tree, OuterLeaves[I], PreservedTargets);
+  for (std::size_t I = 0; I < SwitchIndex; ++I)
+    collectGotoTargets(Tree, InnerLeaves[I], PreservedTargets);
+  for (BlockId Target : DeletedTargets) {
+    if (PreservedTargets.count(Target) != 0) return false;
+  }
+  bool HoistOuterPrefix = HasOuterPrefixStatements;
+  if (HoistOuterPrefix) {
+    for (BlockId Target : OuterPrefixLabels) {
+      if (ExternalTargets.count(Target) != 0 ||
+          countControlTransferTargetRefs(Tree, LoopId, Target) != 0) {
+        return false;
+      }
+    }
+  }
+  auto Terminal = [&](BlockId Target) {
+    return buildTerminalBlockBody(Cfg, Target, Tree);
+  };
+  std::size_t Saved = Tree.nodes().size();
+  bool Ok = true;
+  auto MakeInnerTail = [&]() {
+    StructuredNode BodyCopy = TailBody, IfCopy = TailIf;
+    IfCopy.Then = Terminal(TailExit.Target);
+    StructuredNode ContinueCopy = TailContinue, Seq;
+    Seq.Kind = StructuredNodeKind::Sequence;
+    Seq.Children = {Tree.addNode(std::move(BodyCopy)),
+                    Tree.addNode(std::move(IfCopy)),
+                    Tree.addNode(std::move(ContinueCopy))};
+    return Tree.addNode(std::move(Seq));
+  };
+  auto HoistedPrefixBranch = [&](NodeId ContinueId) -> NodeId {
+    if (!HoistOuterPrefix) return ContinueId;
+    StructuredNode Seq;
+    Seq.Kind = StructuredNodeKind::Sequence;
+    for (std::size_t I = 0; I < InnerIndex; ++I) {
+      const StructuredNode *LeafPtr = Tree.getNode(OuterLeaves[I]);
+      if (LeafPtr == nullptr) { Ok = false; return ContinueId; }
+      if (LeafPtr->Kind != StructuredNodeKind::BasicBlock ||
+          LeafPtr->Statements.empty()) continue;
+      StructuredNode Copy = *LeafPtr;
+      Seq.Children.push_back(Tree.addNode(std::move(Copy)));
+    }
+    Seq.Children.push_back(ContinueId);
+    return Tree.addNode(std::move(Seq));
+  };
+  auto ExpandOuter = [&](BlockId Start) -> NodeId {
+    std::vector<NodeId> Stmts;
+    std::size_t Index = OuterLabels.at(Start), Budget = OuterLeaves.size() + 8;
+    while (true) {
+      if (Index >= OuterLeaves.size()) {
+        StructuredNode IfNode, ContinueNode;
+        IfNode.Kind = StructuredNodeKind::If; IfNode.Block = Outer.Block;
+        IfNode.Condition = Outer.Condition;
+        IfNode.ConditionNegated = Outer.ConditionNegated;
+        ContinueNode.Kind = StructuredNodeKind::Continue;
+        ContinueNode.Target = Inner.Block;
+        NodeId ContinueId = Tree.addNode(std::move(ContinueNode));
+        IfNode.Then = HoistedPrefixBranch(ContinueId);
+        IfNode.Else = Terminal(Outer.BreakTarget);
+        Stmts.push_back(Tree.addNode(std::move(IfNode)));
+        break;
+      }
+      if (--Budget == 0) { Ok = false; return InvalidNodeId; }
+      const StructuredNode *LeafPtr = Tree.getNode(OuterLeaves[Index]);
+      if (LeafPtr == nullptr) { Ok = false; return InvalidNodeId; }
+      StructuredNode Leaf = *LeafPtr;
+      if (Leaf.Kind == StructuredNodeKind::Label) { ++Index; continue; }
+      if (Leaf.Kind == StructuredNodeKind::BasicBlock) {
+        Stmts.push_back(Tree.addNode(std::move(Leaf))); ++Index; continue;
+      }
+      if (Leaf.Kind == StructuredNodeKind::Goto) {
+        if (OuterLabels.count(Leaf.Target) != 0) {
+          Index = OuterLabels.at(Leaf.Target); continue;
+        }
+        if (Leaf.Target == TailLabel.Block) {
+          Stmts.push_back(MakeInnerTail()); break;
+        }
+        if (isTerminalBlock(Cfg, Leaf.Target)) {
+          Stmts.push_back(Terminal(Leaf.Target)); break;
+        }
+      }
+      Ok = false; return InvalidNodeId;
+    }
+    StructuredNode Body;
+    Body.Kind = StructuredNodeKind::Sequence;
+    Body.Children = std::move(Stmts);
+    return Tree.addNode(std::move(Body));
+  };
+  auto MaterializeArm = [&](NodeId Arm) -> NodeId {
+    if (!Ok) return InvalidNodeId;
+    BlockId Target = InvalidBlockId;
+    if (!gotoTargetDeep(Tree, Arm, Target)) {
+      if (Arm != InvalidNodeId && isTerminalLatchArm(Tree, Arm) &&
+          endsWithUnconditionalRenderedTransfer(Tree, Arm)) return Arm;
+      Ok = false; return InvalidNodeId;
+    }
+    if (Target == TailLabel.Block) return MakeInnerTail();
+    if (OuterLabels.count(Target) != 0) return ExpandOuter(Target);
+    if (isTerminalBlock(Cfg, Target)) return Terminal(Target);
+    Ok = false; return InvalidNodeId;
+  };
+  StructuredNode NewSwitch = Switch;
+  NewSwitch.Default = MaterializeArm(NewSwitch.Default);
+  for (StructuredSwitchCase &Case : NewSwitch.StructuredCases)
+    Case.Body = MaterializeArm(Case.Body);
+  if (!Ok || NewSwitch.Default == InvalidNodeId) {
+    Tree.nodes().resize(Saved); return false;
+  }
+  NodeId NewSwitchId = Tree.addNode(std::move(NewSwitch));
+  StructuredNode Body, NewLoop;
+  Body.Kind = StructuredNodeKind::Sequence;
+  if (!HoistOuterPrefix) {
+    for (std::size_t I = 0; I < InnerIndex; ++I)
+      Body.Children.push_back(OuterLeaves[I]);
+  }
+  for (std::size_t I = 0; I < SwitchIndex; ++I)
+    Body.Children.push_back(InnerLeaves[I]);
+  Body.Children.push_back(NewSwitchId);
+  NewLoop.Kind = StructuredNodeKind::InfiniteLoop; NewLoop.Block = Inner.Block;
+  NewLoop.BreakTarget = Outer.BreakTarget;
+  NewLoop.Body = Tree.addNode(std::move(Body));
+  NodeId NewLoopId = Tree.addNode(std::move(NewLoop));
+  if (HoistOuterPrefix) {
+    StructuredNode Wrapper;
+    Wrapper.Kind = StructuredNodeKind::Sequence;
+    for (std::size_t I = 0; I < InnerIndex; ++I)
+      Wrapper.Children.push_back(OuterLeaves[I]);
+    Wrapper.Children.push_back(NewLoopId);
+    Replacement = Tree.addNode(std::move(Wrapper));
+  } else {
+    Replacement = NewLoopId;
+  }
+  return true;
+}
+
+NodeId finalizeRootLoopSwitchLatch(const StructuredCFG &Cfg,
+                                    StructuredTree &Tree, NodeId RootId,
+                                    bool AllowOuterPrefixHoist) {
+  bool Changed = false;
+  std::map<NodeId, NodeId> Memo;
+  auto Merge = [&](auto &Self, NodeId Id) -> NodeId {
+    auto MemoIt = Memo.find(Id);
+    if (MemoIt != Memo.end()) return MemoIt->second;
+    const StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr) {
+      Memo[Id] = Id;
+      return Id;
+    }
+    StructuredNode Copy = *Node;
+    bool LocalChanged = false;
+    auto Recurse = [&](NodeId &Child) {
+      if (Child == InvalidNodeId) return;
+      NodeId NewChild = Self(Self, Child);
+      if (NewChild != Child) { Child = NewChild; LocalChanged = true; }
+    };
+    for (NodeId &Child : Copy.Children) Recurse(Child);
+    for (StructuredSwitchCase &Case : Copy.StructuredCases) Recurse(Case.Body);
+    Recurse(Copy.Then); Recurse(Copy.Else);
+    Recurse(Copy.Body); Recurse(Copy.Default);
+    NodeId Current = LocalChanged ? Tree.addNode(std::move(Copy)) : Id;
+    NodeId Replacement = InvalidNodeId;
+    std::set<BlockId> ExternalTargets =
+        collectExternalControlTransferTargets(Tree, RootId, Id);
+    if (tryMergeLoopSwitchLatch(Cfg, Tree, Current, Replacement,
+                                ExternalTargets, AllowOuterPrefixHoist)) {
+      Changed = true;
+      Memo[Id] = Replacement;
+      return Replacement;
+    }
+    Memo[Id] = Current;
+    return Current;
+  };
+  NodeId NewRoot = Merge(Merge, RootId);
+  if (!Changed) return RootId;
+  cleanupStructuredGotos(Cfg, Tree, NewRoot);
+  return NewRoot;
 }
 
 bool nodeIntersectsRegion(const MutableRegionNode &Node, const Region &R) {
@@ -3943,8 +4561,8 @@ bool makeGraphWhileLoop(const StructuredCFG &Cfg,
     }
     const MutableRegionNode *Node = Graph.getNode(Id);
     if (Node != nullptr) {
-      appendFallbackNode(Cfg, *Node, EmptyVirtualEdges, LoopRegion, Body,
-                         Tree);
+      appendFallbackNode(Cfg, Graph, *Node, EmptyVirtualEdges, LoopRegion,
+                         Body, Tree);
     }
   }
 
@@ -4001,8 +4619,8 @@ bool makeGraphDoWhileLoop(const StructuredCFG &Cfg,
       // The latch branch is rendered as the do-while condition; omitting its
       // fallback If avoids emitting a duplicate `if (cond) break; else
       // continue;` at the end of the loop body.
-      appendFallbackNode(Cfg, *Node, EmptyVirtualEdges, LoopRegion, Body,
-                         Tree, Id == LatchId);
+      appendFallbackNode(Cfg, Graph, *Node, EmptyVirtualEdges, LoopRegion,
+                         Body, Tree, Id == LatchId);
     }
   }
 
@@ -4027,7 +4645,8 @@ StructuredNode makeGraphInfiniteLoop(const StructuredCFG &Cfg,
   for (GraphNodeId Id : Members) {
     const MutableRegionNode *Node = Graph.getNode(Id);
     if (Node != nullptr) {
-      appendFallbackNode(Cfg, *Node, EmptyVirtualEdges, LoopRegion, Body, Tree);
+      appendFallbackNode(Cfg, Graph, *Node, EmptyVirtualEdges, LoopRegion,
+                         Body, Tree);
     }
   }
 
@@ -4229,7 +4848,8 @@ bool reduceNaturalLoopFallbackOnce(const StructuredCFG &Cfg,
     for (GraphNodeId Id : Members) {
       const MutableRegionNode *Node = Graph.getNode(Id);
       if (Node != nullptr) {
-        appendFallbackNode(Cfg, *Node, EmptyVirtualEdges, *Loop, Body, Tree);
+        appendFallbackNode(Cfg, Graph, *Node, EmptyVirtualEdges, *Loop, Body,
+                           Tree);
       }
     }
 
@@ -4399,8 +5019,11 @@ bool PhoenixStructurer::virtualizeOneEdge(const StructuredCFG &Cfg,
   applyOverlayNodeOrder(Graph, Overlay, Analysis);
   for (const VirtualEdge &Hint :
        edgeVirtualizationHints(Cfg, Graph, Analysis)) {
-    if (Graph.hasEdge(Hint.From, Hint.To)) {
-      return installVirtualizedEdge(Cfg, R, Graph, Tree, Overlay, Hint);
+    if (!Graph.hasEdge(Hint.From, Hint.To)) {
+      continue;
+    }
+    if (installVirtualizedEdge(Cfg, R, Graph, Tree, Overlay, Hint)) {
+      return true;
     }
   }
 
@@ -4417,14 +5040,18 @@ bool PhoenixStructurer::virtualizeOneEdge(const StructuredCFG &Cfg,
     return false;
   }
 
-  const VirtualEdge &Edge = Edges.front();
-  if (structDebugEnabled()) {
-    llvm::errs() << "[struct-virt] edge " << blockListText(Graph, Edge.From)
-                 << " -> " << blockListText(Graph, Edge.To)
-                 << " (kind=" << static_cast<int>(Edge.Kind) << ")"
-                 << " candidates=" << Edges.size() << "\n";
+  for (const VirtualEdge &Edge : Edges) {
+    if (structDebugEnabled()) {
+      llvm::errs() << "[struct-virt] edge " << blockListText(Graph, Edge.From)
+                   << " -> " << blockListText(Graph, Edge.To)
+                   << " (kind=" << static_cast<int>(Edge.Kind) << ")"
+                   << " candidates=" << Edges.size() << "\n";
+    }
+    if (installVirtualizedEdge(Cfg, R, Graph, Tree, Overlay, Edge)) {
+      return true;
+    }
   }
-  return installVirtualizedEdge(Cfg, R, Graph, Tree, Overlay, Edge);
+  return false;
 }
 
 StructuredTree PhoenixStructurer::structure(const StructuredCFG &Cfg) {
@@ -4481,6 +5108,10 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
     if (Node != nullptr && Node->StructuredRoot != InvalidNodeId) {
       NodeId RootId = wrapNaturalLoopFallback(R, Node->StructuredRoot, Tree);
       cleanupStructuredGotos(Cfg, Tree, RootId);
+      if (R.Kind == RegionKind::Root) {
+        RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
+                                             /*AllowOuterPrefixHoist=*/false);
+      }
       return RootId;
     }
   }
@@ -4508,7 +5139,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
     if (Node != nullptr && !Node->ExternalPlaceholder) {
       auto It = VirtualEdgesBySource.find(Id);
       static const std::vector<VirtualEdge> EmptyVirtualEdges;
-      appendFallbackNode(Cfg, *Node,
+      appendFallbackNode(Cfg, Graph, *Node,
                          It == VirtualEdgesBySource.end() ? EmptyVirtualEdges
                                                           : It->second,
                          R, Root, Tree);
@@ -4519,6 +5150,10 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
   NodeId RootId = Tree.addNode(std::move(Root));
   RootId = wrapNaturalLoopFallback(R, RootId, Tree);
   cleanupStructuredGotos(Cfg, Tree, RootId);
+  if (R.Kind == RegionKind::Root) {
+    RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
+                                         /*AllowOuterPrefixHoist=*/false);
+  }
   return RootId;
 }
 
@@ -4581,6 +5216,10 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
         }
       }
       cleanupStructuredGotos(Cfg, Tree, RootId);
+      if (R->Kind == RegionKind::Root) {
+        RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
+                                             /*AllowOuterPrefixHoist=*/true);
+      }
       return RootId;
     }
   }
@@ -4608,7 +5247,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
     if (Node != nullptr && !Node->ExternalPlaceholder) {
       auto It = VirtualEdgesBySource.find(Id);
       static const std::vector<VirtualEdge> EmptyVirtualEdges;
-      appendFallbackNode(Cfg, *Node,
+      appendFallbackNode(Cfg, Graph, *Node,
                          It == VirtualEdgesBySource.end() ? EmptyVirtualEdges
                                                           : It->second,
                          *R, Root, Tree);
@@ -4649,6 +5288,10 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
     }
   } else {
     cleanupStructuredGotos(Cfg, Tree, RootId);
+  }
+  if (R->Kind == RegionKind::Root) {
+    RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
+                                         /*AllowOuterPrefixHoist=*/true);
   }
   return RootId;
 }

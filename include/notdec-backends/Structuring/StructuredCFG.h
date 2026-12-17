@@ -410,6 +410,10 @@ struct StructuredNode {
   PayloadRef Condition;
   bool ConditionNegated = false;
   std::vector<PayloadRef> Statements;
+  // Marks control transfers synthesized by edge virtualization so cleanup can
+  // drop a redundant trailing goto when its target renders immediately after
+  // the enclosing node. Do not reuse ContinueTarget for this bookkeeping.
+  bool IsSyntheticExitTransfer = false;
 
   // Angr-style semantic children. Sequence still uses Children. Older fallback
   // nodes may also keep using Children until the corresponding reducer is
