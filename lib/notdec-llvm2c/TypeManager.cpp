@@ -1485,6 +1485,11 @@ void ClangTypeResult::createMemoryDecls() {
       auto &FS = MDecl->getFields();
       for (size_t i = 0; i < FS.size(); i++) {
         auto &Field = FS[i];
+        // Padding fields have no concrete global; emitting an 8KB char array
+        // for them would only bloat the C output.
+        if (Field.isPadding || Field.R.Size == 0) {
+          continue;
+        }
         auto Name = Field.Name;
         if (startswith(Name, "field_")) {
           Name = Name.substr(strlen("field_"));
@@ -1492,6 +1497,7 @@ void ClangTypeResult::createMemoryDecls() {
         }
         clang::IdentifierInfo *II = &Ctx.Idents.get(Name);
         auto CType = toLValueType(Ctx, convertType(Field.Type));
+        CType = fitFieldType(CType, Field.R.Size, Name, MDecl->getName());
         clang::VarDecl *VD = clang::VarDecl::Create(
             Ctx, TUD, clang::SourceLocation(), clang::SourceLocation(), II,
             CType, nullptr, clang::SC_None);
@@ -1503,6 +1509,9 @@ void ClangTypeResult::createMemoryDecls() {
       // handle initializer later, may depend on undeclared global.
       for (size_t i = 0; i < FS.size(); i++) {
         auto &Field = FS[i];
+        if (Field.ASTDecl == nullptr) {
+          continue;
+        }
         auto *VD = getClangDecl<clang::VarDecl>(Field.ASTDecl);
         if (MDecl->getBytesManager()) {
           auto EndRange = std::numeric_limits<int64_t>::max();
@@ -1519,6 +1528,9 @@ void ClangTypeResult::createMemoryDecls() {
       DeclarationCounterVisitor DCV;
       for (size_t i = 0; i < FS.size(); i++) {
         auto &Field = FS[i];
+        if (Field.ASTDecl == nullptr) {
+          continue;
+        }
         auto *VD = getClangDecl<clang::VarDecl>(Field.ASTDecl);
         if (VD->hasInit()) {
           DCV.TraverseDecl(VD);
@@ -2026,7 +2038,7 @@ clang::Expr *ClangTypeResult::getGlobal(int64_t Offset) {
     if (MemASTDecl) {
       Target = MemASTDecl->getFieldAt(Offset);
     }
-    if (Target != nullptr) {
+    if (Target != nullptr && Target->ASTDecl != nullptr) {
       auto RemainingOffset = Offset - Target->R.Start;
       auto *Var = getClangDecl<clang::VarDecl>(Target->ASTDecl);
       if (RemainingOffset == 0) {
@@ -2037,12 +2049,11 @@ clang::Expr *ClangTypeResult::getGlobal(int64_t Offset) {
                                 Ctx, llvm::APInt(32, RemainingOffset, false),
                                 Ctx.IntTy, clang::SourceLocation()));
       }
-    } else {
-      // failed to get the global.
-      llvm::errs() << "Error: failed to get global at offset: " << Offset
-                   << "\n";
-      return nullptr;
     }
+    // Not covered by a concrete global (e.g. .rodata string address, padding
+    // field, or offset outside MemoryDecl): callers fall back to a raw integer
+    // cast.
+    return nullptr;
   }
 }
 } // namespace notdec::llvm2c

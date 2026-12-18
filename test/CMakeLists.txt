@@ -127,6 +127,17 @@ add_test(NAME ptr-float-cast
   COMMAND ptr-float-cast-test
 )
 
+add_executable(memory-decl-globals-test
+  memory_decl_globals_test.cpp
+)
+target_link_libraries(memory-decl-globals-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME memory-decl-globals
+  COMMAND memory-decl-globals-test
+)
+
 add_test(NAME cgen-syntax-regressions
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/cgen_syntax_regressions.py
           --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
