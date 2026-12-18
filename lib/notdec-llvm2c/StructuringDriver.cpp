@@ -147,6 +147,107 @@ clang::FunctionDecl *directZeroArgCallee(clang::CallExpr *Call) {
   return llvm::dyn_cast_or_null<clang::FunctionDecl>(DeclRef->getDecl());
 }
 
+clang::Expr *stripParenExprs(clang::Expr *Expr) {
+  while (auto *Paren = llvm::dyn_cast_or_null<clang::ParenExpr>(Expr)) {
+    Expr = Paren->getSubExpr();
+  }
+  return Expr;
+}
+
+bool isFloatingPointExpr(const clang::Expr *Expr) {
+  if (Expr == nullptr) {
+    return false;
+  }
+  clang::QualType Type = Expr->getType();
+  return !Type.isNull() && Type->isFloatingType();
+}
+
+bool isBooleanConditionExpr(const clang::Expr *Expr) {
+  if (Expr == nullptr) {
+    return false;
+  }
+  clang::QualType Type = Expr->getType();
+  if (!Type.isNull() && Type->isBooleanType()) {
+    return true;
+  }
+  if (const auto *BO = llvm::dyn_cast<clang::BinaryOperator>(Expr)) {
+    switch (BO->getOpcode()) {
+    case clang::BO_EQ:
+    case clang::BO_NE:
+    case clang::BO_LT:
+    case clang::BO_LE:
+    case clang::BO_GT:
+    case clang::BO_GE:
+    case clang::BO_LAnd:
+    case clang::BO_LOr:
+      return true;
+    default:
+      return false;
+    }
+  }
+  if (const auto *Unary = llvm::dyn_cast<clang::UnaryOperator>(Expr)) {
+    return Unary->getOpcode() == clang::UO_LNot;
+  }
+  return false;
+}
+
+clang::Expr *invertConditionExpr(clang::ASTContext &Ctx, clang::Expr *Cond,
+                                 bool InBooleanContext) {
+  if (!Cond) {
+    return nullptr;
+  }
+  Cond = stripParenExprs(Cond);
+  if (auto *Unary = llvm::dyn_cast_or_null<clang::UnaryOperator>(Cond);
+      Unary != nullptr && Unary->getOpcode() == clang::UO_LNot) {
+    clang::Expr *Inner = stripParenExprs(Unary->getSubExpr());
+    if (InBooleanContext || isBooleanConditionExpr(Inner)) {
+      // In an If/While/Do-while condition, testing Inner is equivalent to
+      // testing !(!Inner), so drop the redundant second logical negation.
+      return Inner;
+    }
+  }
+  if (auto *BO = llvm::dyn_cast_or_null<clang::BinaryOperator>(Cond)) {
+    clang::BinaryOperatorKind Opcode = BO->getOpcode();
+    bool IsRelational = Opcode == clang::BO_LT || Opcode == clang::BO_LE ||
+                        Opcode == clang::BO_GT || Opcode == clang::BO_GE;
+    if (IsRelational && (isFloatingPointExpr(BO->getLHS()) ||
+                         isFloatingPointExpr(BO->getRHS()))) {
+      // Relational inversion is not NaN-safe for floating-point operands:
+      // !(a < b) differs from a >= b when either operand is NaN.
+      return createUnaryOperator(Ctx, Cond, clang::UO_LNot, Ctx.IntTy,
+                                 clang::VK_PRValue);
+    }
+    clang::BinaryOperatorKind Inverted;
+    switch (Opcode) {
+    case clang::BO_EQ:
+      Inverted = clang::BO_NE;
+      break;
+    case clang::BO_NE:
+      Inverted = clang::BO_EQ;
+      break;
+    case clang::BO_LT:
+      Inverted = clang::BO_GE;
+      break;
+    case clang::BO_GT:
+      Inverted = clang::BO_LE;
+      break;
+    case clang::BO_LE:
+      Inverted = clang::BO_GT;
+      break;
+    case clang::BO_GE:
+      Inverted = clang::BO_LT;
+      break;
+    default:
+      return createUnaryOperator(Ctx, Cond, clang::UO_LNot, Ctx.IntTy,
+                                 clang::VK_PRValue);
+    }
+    return createBinaryOperator(Ctx, BO->getLHS(), BO->getRHS(), Inverted,
+                                BO->getType(), BO->getValueKind());
+  }
+  return createUnaryOperator(Ctx, Cond, clang::UO_LNot, Ctx.IntTy,
+                             clang::VK_PRValue);
+}
+
 class RenderedStmtCleaner {
   clang::ASTContext &Ctx;
 
@@ -179,37 +280,23 @@ public:
     return false;
   }
 
-  clang::Expr *invertCond(clang::Expr *Cond) {
-    if (auto *BO = llvm::dyn_cast<clang::BinaryOperator>(Cond)) {
-      clang::BinaryOperatorKind Inverted;
-      switch (BO->getOpcode()) {
-      case clang::BO_EQ:
-        Inverted = clang::BO_NE;
-        break;
-      case clang::BO_NE:
-        Inverted = clang::BO_EQ;
-        break;
-      case clang::BO_LT:
-        Inverted = clang::BO_GE;
-        break;
-      case clang::BO_GT:
-        Inverted = clang::BO_LE;
-        break;
-      case clang::BO_LE:
-        Inverted = clang::BO_GT;
-        break;
-      case clang::BO_GE:
-        Inverted = clang::BO_LT;
-        break;
-      default:
-        return createUnaryOperator(Ctx, Cond, clang::UO_LNot, Ctx.IntTy,
-                                   clang::VK_PRValue);
-      }
-      return createBinaryOperator(Ctx, BO->getLHS(), BO->getRHS(), Inverted,
-                                  BO->getType(), BO->getValueKind());
+  static bool stmtContainsJumpTarget(const clang::Stmt *Stmt) {
+    if (Stmt == nullptr) {
+      return false;
     }
-    return createUnaryOperator(Ctx, Cond, clang::UO_LNot, Ctx.IntTy,
-                               clang::VK_PRValue);
+    if (llvm::isa<clang::LabelStmt, clang::SwitchCase>(Stmt)) {
+      return true;
+    }
+    for (const clang::Stmt *Child : Stmt->children()) {
+      if (stmtContainsJumpTarget(Child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  clang::Expr *invertCond(clang::Expr *Cond) {
+    return invertConditionExpr(Ctx, Cond, /*InBooleanContext=*/true);
   }
 
   static bool isSideEffectFreeLiteralExpr(const clang::Expr *Expr) {
@@ -742,6 +829,141 @@ public:
     std::map<const clang::LabelDecl *, unsigned> Counts;
     countAllGotoRefs(Stmts, Counts);
     removeDeadLabelsInList(Stmts, Counts);
+
+    removeRedundantReturnsInList(Stmts);
+    for (clang::Stmt *&Stmt : Stmts) {
+      removeRedundantReturnsInStmt(Stmt);
+    }
+  }
+
+  static bool isUnconditionalTerminator(const clang::Stmt *Stmt) {
+    return llvm::isa_and_nonnull<clang::ReturnStmt>(Stmt) ||
+           llvm::isa_and_nonnull<clang::GotoStmt>(Stmt) ||
+           llvm::isa_and_nonnull<clang::BreakStmt>(Stmt) ||
+           llvm::isa_and_nonnull<clang::ContinueStmt>(Stmt);
+  }
+
+  static bool stmtEndsWithUnconditionalTerminator(const clang::Stmt *Stmt) {
+    if (Stmt == nullptr) {
+      return false;
+    }
+    if (isUnconditionalTerminator(Stmt)) {
+      return true;
+    }
+    if (const auto *Compound = llvm::dyn_cast<clang::CompoundStmt>(Stmt)) {
+      const clang::Stmt *Last = nullptr;
+      for (const clang::Stmt *Child : Compound->body()) {
+        if (Child != nullptr) {
+          Last = Child;
+        }
+      }
+      return stmtEndsWithUnconditionalTerminator(Last);
+    }
+    if (const auto *Case = llvm::dyn_cast<clang::CaseStmt>(Stmt)) {
+      return stmtEndsWithUnconditionalTerminator(Case->getSubStmt());
+    }
+    if (const auto *Default = llvm::dyn_cast<clang::DefaultStmt>(Stmt)) {
+      return stmtEndsWithUnconditionalTerminator(Default->getSubStmt());
+    }
+    if (const auto *Label = llvm::dyn_cast<clang::LabelStmt>(Stmt)) {
+      return stmtEndsWithUnconditionalTerminator(Label->getSubStmt());
+    }
+    return false;
+  }
+
+  void removeRedundantReturnsInList(std::vector<clang::Stmt *> &List) {
+    std::vector<clang::Stmt *> Filtered;
+    Filtered.reserve(List.size());
+    bool AfterTerminator = false;
+    for (clang::Stmt *Stmt : List) {
+      if (Stmt == nullptr) {
+        continue;
+      }
+      // After an unconditional terminator, an unlabeled sibling return is
+      // unreachable dead code. Labeled returns are kept because a goto may
+      // still enter at the label.
+      if (AfterTerminator && llvm::isa<clang::ReturnStmt>(Stmt) &&
+          !stmtContainsJumpTarget(Stmt)) {
+        continue;
+      }
+      Filtered.push_back(Stmt);
+      if (stmtContainsJumpTarget(Stmt)) {
+        AfterTerminator = stmtEndsWithUnconditionalTerminator(Stmt);
+      } else if (isUnconditionalTerminator(Stmt)) {
+        AfterTerminator = true;
+      }
+    }
+    List = std::move(Filtered);
+  }
+
+  void removeRedundantReturnsInStmt(clang::Stmt *&Stmt) {
+    if (Stmt == nullptr) {
+      return;
+    }
+    if (auto *Compound = llvm::dyn_cast<clang::CompoundStmt>(Stmt)) {
+      std::vector<clang::Stmt *> Body(Compound->body_begin(),
+                                      Compound->body_end());
+      removeRedundantReturnsInList(Body);
+      for (clang::Stmt *&Child : Body) {
+        removeRedundantReturnsInStmt(Child);
+      }
+      Stmt = clang::CompoundStmt::Create(
+          Ctx, Body, clang::FPOptionsOverride(), clang::SourceLocation(),
+          clang::SourceLocation());
+      return;
+    }
+    if (auto *If = llvm::dyn_cast<clang::IfStmt>(Stmt)) {
+      clang::Stmt *Then = If->getThen();
+      removeRedundantReturnsInStmt(Then);
+      If->setThen(Then);
+      clang::Stmt *Else = If->getElse();
+      if (Else != nullptr) {
+        removeRedundantReturnsInStmt(Else);
+        If->setElse(Else);
+      }
+      return;
+    }
+    if (auto *Switch = llvm::dyn_cast<clang::SwitchStmt>(Stmt)) {
+      clang::Stmt *Body = Switch->getBody();
+      removeRedundantReturnsInStmt(Body);
+      Switch->setBody(Body);
+      return;
+    }
+    if (auto *Case = llvm::dyn_cast<clang::CaseStmt>(Stmt)) {
+      clang::Stmt *Sub = Case->getSubStmt();
+      removeRedundantReturnsInStmt(Sub);
+      Case->setSubStmt(Sub);
+      return;
+    }
+    if (auto *Default = llvm::dyn_cast<clang::DefaultStmt>(Stmt)) {
+      clang::Stmt *Sub = Default->getSubStmt();
+      removeRedundantReturnsInStmt(Sub);
+      Default->setSubStmt(Sub);
+      return;
+    }
+    if (auto *While = llvm::dyn_cast<clang::WhileStmt>(Stmt)) {
+      clang::Stmt *Body = While->getBody();
+      removeRedundantReturnsInStmt(Body);
+      While->setBody(Body);
+      return;
+    }
+    if (auto *Do = llvm::dyn_cast<clang::DoStmt>(Stmt)) {
+      clang::Stmt *Body = Do->getBody();
+      removeRedundantReturnsInStmt(Body);
+      Do->setBody(Body);
+      return;
+    }
+    if (auto *For = llvm::dyn_cast<clang::ForStmt>(Stmt)) {
+      clang::Stmt *Body = For->getBody();
+      removeRedundantReturnsInStmt(Body);
+      For->setBody(Body);
+      return;
+    }
+    if (auto *Label = llvm::dyn_cast<clang::LabelStmt>(Stmt)) {
+      clang::Stmt *Sub = Label->getSubStmt();
+      removeRedundantReturnsInStmt(Sub);
+      Label->setSubStmt(Sub);
+    }
   }
 
 };
@@ -1960,36 +2182,7 @@ private:
   }
 
   clang::Expr *invertCond(clang::Expr *Cond) {
-    if (auto *BO = llvm::dyn_cast<clang::BinaryOperator>(Cond)) {
-      clang::BinaryOperatorKind Inverted;
-      switch (BO->getOpcode()) {
-      case clang::BO_EQ:
-        Inverted = clang::BO_NE;
-        break;
-      case clang::BO_NE:
-        Inverted = clang::BO_EQ;
-        break;
-      case clang::BO_LT:
-        Inverted = clang::BO_GE;
-        break;
-      case clang::BO_GT:
-        Inverted = clang::BO_LE;
-        break;
-      case clang::BO_LE:
-        Inverted = clang::BO_GT;
-        break;
-      case clang::BO_GE:
-        Inverted = clang::BO_LT;
-        break;
-      default:
-        return createUnaryOperator(Ctx, Cond, clang::UO_LNot, Ctx.IntTy,
-                                   clang::VK_PRValue);
-      }
-      return createBinaryOperator(Ctx, BO->getLHS(), BO->getRHS(), Inverted,
-                                  BO->getType(), BO->getValueKind());
-    }
-    return createUnaryOperator(Ctx, Cond, clang::UO_LNot, Ctx.IntTy,
-                               clang::VK_PRValue);
+    return invertConditionExpr(Ctx, Cond, /*InBooleanContext=*/true);
   }
 
   clang::Expr *conditionExpr(const st::StructuredNode &Node) {

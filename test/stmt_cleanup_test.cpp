@@ -520,7 +520,9 @@ void testKeepaliveCleanup(bool FilterUnused) {
 struct AstCleanupFixture {
   std::unique_ptr<clang::ASTUnit> AST{
       clang::tooling::buildASTFromCodeWithArgs(
-          "int a; int b; int c;\nvoid f(void);\n",
+          "int a; int b; int c;\n"
+          "float fa; float fb; double da; double db;\n"
+          "void f(void);\n",
           {"-target", "x86_64-unknown-linux-gnu"}, "stmt-cleanup-ast.c")};
 
   clang::ASTContext &Ctx() { return AST->getASTContext(); }
@@ -616,6 +618,51 @@ clang::Stmt *makeReturn(AstCleanupFixture &F, clang::Expr *Value = nullptr) {
                                    nullptr);
 }
 
+clang::Expr *makeComparison(AstCleanupFixture &F, clang::BinaryOperatorKind Op,
+                            const char *Lhs, int Rhs) {
+  return clang::BinaryOperator::Create(
+      F.Ctx(), makeVarRef(F, Lhs), makeIntLiteral(F, Rhs), Op, F.Ctx().IntTy,
+      clang::VK_PRValue, clang::OK_Ordinary, clang::SourceLocation(),
+      clang::FPOptionsOverride());
+}
+
+clang::Expr *makeVarComparison(AstCleanupFixture &F,
+                               clang::BinaryOperatorKind Op,
+                               const char *Lhs, const char *Rhs) {
+  return clang::BinaryOperator::Create(
+      F.Ctx(), makeVarRef(F, Lhs), makeVarRef(F, Rhs), Op, F.Ctx().IntTy,
+      clang::VK_PRValue, clang::OK_Ordinary, clang::SourceLocation(),
+      clang::FPOptionsOverride());
+}
+
+clang::Expr *makeLogicalAnd(AstCleanupFixture &F, clang::Expr *Lhs,
+                            clang::Expr *Rhs) {
+  return clang::BinaryOperator::Create(
+      F.Ctx(), Lhs, Rhs, clang::BO_LAnd, F.Ctx().IntTy, clang::VK_PRValue,
+      clang::OK_Ordinary, clang::SourceLocation(),
+      clang::FPOptionsOverride());
+}
+
+clang::Expr *makeParenExpr(AstCleanupFixture &F, clang::Expr *Sub) {
+  return new (F.Ctx()) clang::ParenExpr(clang::SourceLocation(),
+                                        clang::SourceLocation(), Sub);
+}
+
+clang::Expr *makeNotExpr(AstCleanupFixture &F, clang::Expr *Sub) {
+  return clang::UnaryOperator::Create(
+      F.Ctx(), Sub, clang::UO_LNot, F.Ctx().IntTy, clang::VK_PRValue,
+      clang::OK_Ordinary, clang::SourceLocation(), false,
+      clang::FPOptionsOverride());
+}
+
+clang::Stmt *makeLabelReturnStmt(AstCleanupFixture &F,
+                                 clang::LabelDecl *Label,
+                                 clang::Expr *Value = nullptr) {
+  return new (F.Ctx())
+      clang::LabelStmt(clang::SourceLocation(), Label,
+                       makeReturn(F, Value));
+}
+
 std::string printStmtList(AstCleanupFixture &F,
                           const std::vector<clang::Stmt *> &Stmts) {
   std::string Out;
@@ -629,11 +676,11 @@ std::string printStmtList(AstCleanupFixture &F,
   return Out;
 }
 
-bool astStmtListSyntaxOk(AstCleanupFixture &F,
-                         const std::vector<clang::Stmt *> &Stmts,
-                         const char *RetType, const char *Label) {
-  std::string Code = std::string(RetType) +
-                     " f(int c, int a, int b) {\n" +
+bool astStmtListSyntaxOkWithParams(AstCleanupFixture &F,
+                                   const std::vector<clang::Stmt *> &Stmts,
+                                   const char *RetType, const char *Params,
+                                   const char *Label) {
+  std::string Code = std::string(RetType) + " f(" + Params + ") {\n" +
                      printStmtList(F, Stmts) + "}\n";
   std::string Path = tempPath(".c");
   {
@@ -646,6 +693,13 @@ bool astStmtListSyntaxOk(AstCleanupFixture &F,
   }
   std::remove(Path.c_str());
   return Ok;
+}
+
+bool astStmtListSyntaxOk(AstCleanupFixture &F,
+                         const std::vector<clang::Stmt *> &Stmts,
+                         const char *RetType, const char *Label) {
+  return astStmtListSyntaxOkWithParams(F, Stmts, RetType,
+                                       "int c, int a, int b", Label);
 }
 
 bool checkStructuredLabelsUniqueAndDefined(const std::string &C) {
@@ -760,6 +814,165 @@ void testForwardSkipGotoInversion() {
         Out.find("a = b;") != std::string::npos);
   check("forward-skip: clang syntax ok",
         astStmtListSyntaxOk(F, Stmts, "void", "forward-skip AST"));
+}
+
+void testDoubleNegationInversionCleanup() {
+  AstCleanupFixture F;
+  clang::Expr *Conjunction =
+      makeLogicalAnd(F, makeComparison(F, clang::BO_NE, "a", 100),
+                     makeComparison(F, clang::BO_EQ, "b", 0));
+  clang::Expr *Cond =
+      makeParenExpr(F, makeNotExpr(F, makeParenExpr(F, Conjunction)));
+  auto *L = makeLabel(F, "L_double_not");
+  std::vector<clang::Stmt *> Stmts = {
+      makeIf(F, Cond, makeCompound(F, {makeGoto(F, L)})),
+      makeAssignStmt(F, "a", "b"),
+      makeLabelStmt(F, L),
+  };
+  llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+  std::string Out = printStmtList(F, Stmts);
+  check("double-not: condition folds to a != 100 && b == 0",
+        Out.find("if (a != 100 && b == 0)") != std::string::npos);
+  check("double-not: double negation removed",
+        Out.find("!!") == std::string::npos);
+  check("double-not: clang syntax ok",
+        astStmtListSyntaxOk(F, Stmts, "void", "double-not AST"));
+}
+
+void testRedundantReturnCleanup() {
+  {
+    AstCleanupFixture F;
+    std::vector<clang::Stmt *> Stmts = {
+        makeReturn(F),
+        makeReturn(F),
+    };
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    check("dup-return: consecutive unlabeled return removed",
+          countOccurrences(Out, "return;") == 1);
+    check("dup-return: plain list clang syntax ok",
+          astStmtListSyntaxOk(F, Stmts, "void", "dup-return plain AST"));
+  }
+
+  {
+    AstCleanupFixture F;
+    auto *L = makeLabel(F, "L_keep");
+    auto *Case = clang::CaseStmt::Create(
+        F.Ctx(), makeIntLiteral(F, 0), nullptr, clang::SourceLocation(),
+        clang::SourceLocation(), clang::SourceLocation());
+    Case->setSubStmt(makeLabelReturnStmt(F, L));
+    auto *Switch = clang::SwitchStmt::Create(
+        F.Ctx(), nullptr, nullptr, makeVarRef(F, "c"),
+        clang::SourceLocation(), clang::SourceLocation());
+    Switch->setBody(makeCompound(F, {Case}));
+    std::vector<clang::Stmt *> Stmts = {
+        Switch,
+        makeReturn(F),
+        makeReturn(F),
+        makeGoto(F, L),
+    };
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    check("dup-return: next unlabeled return after return removed",
+          countOccurrences(Out, "return;") == 2);
+    check("dup-return: labeled return kept",
+          Out.find("L_keep:") != std::string::npos &&
+              Out.find("goto L_keep;") != std::string::npos);
+    check("dup-return: no adjacent duplicate returns",
+          Out.find("return;\nreturn;") == std::string::npos);
+    check("dup-return: labeled list clang syntax ok",
+          astStmtListSyntaxOk(F, Stmts, "void", "dup-return labeled AST"));
+  }
+}
+
+void testSwitchCaseReturnCleanup() {
+  AstCleanupFixture F;
+  auto *Case0 = clang::CaseStmt::Create(
+      F.Ctx(), makeIntLiteral(F, 0), nullptr, clang::SourceLocation(),
+      clang::SourceLocation(), clang::SourceLocation());
+  Case0->setSubStmt(makeAssignStmt(F, "a", "b"));
+  auto *Case1 = clang::CaseStmt::Create(
+      F.Ctx(), makeIntLiteral(F, 1), nullptr, clang::SourceLocation(),
+      clang::SourceLocation(), clang::SourceLocation());
+  Case1->setSubStmt(makeAssignStmt(F, "b", "a"));
+  auto *Switch = clang::SwitchStmt::Create(
+      F.Ctx(), nullptr, nullptr, makeVarRef(F, "c"),
+      clang::SourceLocation(), clang::SourceLocation());
+  Switch->setBody(makeCompound(
+      F, {Case0,
+          new (F.Ctx()) clang::BreakStmt(clang::SourceLocation()),
+          Case1, makeReturn(F, makeIntLiteral(F, 1)),
+          makeReturn(F, makeIntLiteral(F, 2))}));
+  std::vector<clang::Stmt *> Stmts = {Switch};
+  llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+  std::string Out = printStmtList(F, Stmts);
+  check("switch-case: reachable return after next case preserved",
+        Out.find("return 1;") != std::string::npos);
+  check("switch-case: unreachable return after return removed",
+        Out.find("return 2;") == std::string::npos);
+  check("switch-case: clang syntax ok",
+        astStmtListSyntaxOk(F, Stmts, "int", "switch-case AST"));
+}
+
+void testFloatingPointConditionInversion() {
+  {
+    AstCleanupFixture F;
+    auto *L = makeLabel(F, "L_fp_float");
+    std::vector<clang::Stmt *> Stmts = {
+        makeIf(F, makeVarComparison(F, clang::BO_LT, "fa", "fb"),
+               makeCompound(F, {makeGoto(F, L)})),
+        makeAssignStmt(F, "a", "b"),
+        makeLabelStmt(F, L),
+    };
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    check("float-invert: !(fa < fb) preserved",
+          Out.find("!(fa < fb)") != std::string::npos);
+    check("float-invert: fa >= fb not emitted",
+          Out.find("fa >= fb") == std::string::npos);
+    check("float-invert: clang syntax ok",
+          astStmtListSyntaxOkWithParams(
+              F, Stmts, "void",
+              "int c, int a, int b, float fa, float fb, double da, double db",
+              "float-invert AST"));
+  }
+  {
+    AstCleanupFixture F;
+    auto *L = makeLabel(F, "L_fp_double");
+    std::vector<clang::Stmt *> Stmts = {
+        makeIf(F, makeVarComparison(F, clang::BO_LT, "da", "db"),
+               makeCompound(F, {makeGoto(F, L)})),
+        makeAssignStmt(F, "a", "b"),
+        makeLabelStmt(F, L),
+    };
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    check("double-invert: !(da < db) preserved",
+          Out.find("!(da < db)") != std::string::npos);
+    check("double-invert: da >= db not emitted",
+          Out.find("da >= db") == std::string::npos);
+    check("double-invert: clang syntax ok",
+          astStmtListSyntaxOkWithParams(
+              F, Stmts, "void",
+              "int c, int a, int b, float fa, float fb, double da, double db",
+              "double-invert AST"));
+  }
+  {
+    AstCleanupFixture F;
+    auto *L = makeLabel(F, "L_int_invert");
+    std::vector<clang::Stmt *> Stmts = {
+        makeIf(F, makeVarComparison(F, clang::BO_LT, "a", "b"),
+               makeCompound(F, {makeGoto(F, L)})),
+        makeAssignStmt(F, "a", "b"),
+        makeLabelStmt(F, L),
+    };
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    check("int-invert: a < b becomes a >= b",
+          Out.find("if (a >= b)") != std::string::npos);
+    check("int-invert: clang syntax ok",
+          astStmtListSyntaxOk(F, Stmts, "void", "int-invert AST"));
+  }
 }
 
 void testDeadLabelCleanupCountsGotos() {
@@ -1414,6 +1627,10 @@ int main() {
   testDoWhileTailIfCleanup();
   testReturnGotoInlineCleanup();
   testForwardSkipGotoInversion();
+  testDoubleNegationInversionCleanup();
+  testRedundantReturnCleanup();
+  testSwitchCaseReturnCleanup();
+  testFloatingPointConditionInversion();
   testDeadLabelCleanupCountsGotos();
   testPwdLabelRegression();
   testMvDuplicateLabelRegression();
