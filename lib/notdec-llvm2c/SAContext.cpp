@@ -539,11 +539,27 @@ void SAContext::createDecls() {
           StorageTy->isArrayType() && !RecoveredTy->isArrayType();
       if (KeepArrayStorage) {
         // 保持 PTy（即 IR 存储类型），不走恢复类型覆盖。
-      } else if (TB.isTypeCompatible(RecoveredTy, PTy)) {
-        PTy = RecoveredTy;
       } else {
+        // 恢复类型描述的是全局对象地址的类型（LLVM GlobalVariable 的值就是
+        // 对象地址），即 RecoveredTy 通常是指向对象存储类型的指针。声明
+        // VarDecl 时需要去掉这层指针，否则 `@stderr = external global i64`
+        // 恢复出的 `void **` 会被声明成 `extern void **stderr;`，而加载处
+        // `&stderr` 解引用后会多套一层指针。只有 pointee 是合法的完整 C
+        // 对象类型时才解包；`void *`、函数指针和不完整结构体指针都不解包，
+        // 走后续兼容性/回退分支（兼容性判断也会对不完整类型调用 getTypeSize，
+        // 因此同样只对完整对象类型尝试解包）。
         QualType RecoveredPointeeTy = RecoveredTy->getPointeeType();
-        if (!RecoveredPointeeTy.isNull() &&
+        if (RecoveredTy->isPointerType() && !RecoveredPointeeTy.isNull() &&
+            !RecoveredPointeeTy->isVoidType() &&
+            !RecoveredPointeeTy->isFunctionType() &&
+            !RecoveredPointeeTy->isIncompleteType()) {
+          PTy = RecoveredPointeeTy;
+        } else if (TB.isTypeCompatible(RecoveredTy, PTy)) {
+          PTy = RecoveredTy;
+        } else if (!RecoveredPointeeTy.isNull() &&
+            !RecoveredPointeeTy->isVoidType() &&
+            !RecoveredPointeeTy->isFunctionType() &&
+            !RecoveredPointeeTy->isIncompleteType() &&
             TB.isTypeCompatible(RecoveredPointeeTy, PTy)) {
           PTy = RecoveredPointeeTy;
         } else {

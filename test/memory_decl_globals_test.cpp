@@ -12,6 +12,7 @@
 //    &global_*（含 int* -> char* 的指针强转），未命中偏移仍安全回退整数强转。
 
 #include "notdec-llvm2c/Interface.h"
+#include "notdec-llvm2c/StructuralAnalysis.h"
 #include "notdec-llvm2c/TypeManager.h"
 #include "notdec-llvm2c/Utils.h"
 
@@ -31,9 +32,11 @@
 #include <clang/AST/Expr.h>
 #include <clang/AST/PrettyPrinter.h>
 #include <clang/AST/Type.h>
+#include <clang/Frontend/ASTUnit.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -373,12 +376,263 @@ void testCallConstantIntPointerArgResolvesGlobals() {
   std::remove(Path.c_str());
 }
 
+void testGlobalVariableDeclUnwrapsStoragePointer() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-external-globals-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *I8 = llvm::Type::getInt8Ty(Ctx);
+  auto *I32 = llvm::Type::getInt32Ty(Ctx);
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+
+  // 与 fortune 的冻结 stage-A IR 一致：外部全局在提升 IR 里都是 external
+  // global i64，恢复类型则描述"对象地址"（指向真实存储类型的指针）。
+  auto *GVStderr = new llvm::GlobalVariable(
+      M, I64, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+      nullptr, "stderr");
+  auto *GVOptind = new llvm::GlobalVariable(
+      M, I64, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+      nullptr, "optind");
+
+  auto *StrTy = llvm::ArrayType::get(I8, 4);
+  auto *StrInit = llvm::ConstantDataArray::getString(Ctx, "dat");
+  auto *GVStr = new llvm::GlobalVariable(
+      M, StrTy, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+      StrInit, ".str");
+
+  auto *GVG = new llvm::GlobalVariable(
+      M, I32, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+      llvm::ConstantInt::get(I32, 42), "g");
+
+  auto *ReadOptindFnTy =
+      llvm::FunctionType::get(I32, {}, /*isVarArg=*/false);
+  auto *ReadOptind = llvm::Function::Create(
+      ReadOptindFnTy, llvm::GlobalValue::ExternalLinkage, "read_optind", M);
+  auto *ReadOptindEntry =
+      llvm::BasicBlock::Create(Ctx, "entry", ReadOptind);
+  {
+    llvm::IRBuilder<> Builder(ReadOptindEntry);
+    auto *V = Builder.CreateLoad(I32, GVOptind, "v");
+    Builder.CreateRet(V);
+  }
+
+  auto *ReadStderrFnTy =
+      llvm::FunctionType::get(PtrTy, {}, /*isVarArg=*/false);
+  auto *ReadStderr = llvm::Function::Create(
+      ReadStderrFnTy, llvm::GlobalValue::ExternalLinkage, "read_stderr", M);
+  auto *ReadStderrEntry =
+      llvm::BasicBlock::Create(Ctx, "entry", ReadStderr);
+  {
+    llvm::IRBuilder<> Builder(ReadStderrEntry);
+    auto *V = Builder.CreateLoad(I64, GVStderr, "v");
+    auto *P = Builder.CreateIntToPtr(V, PtrTy, "p");
+    Builder.CreateRet(P);
+  }
+
+  std::unique_ptr<llvm2c::HTypeResult> Result = makeMemoryResult();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *VoidPtr = HTCtx->getPointerType(false, 64, nullptr);
+  auto *VoidPtrPtr = HTCtx->getPointerType(false, 64, VoidPtr);
+  auto *IntTy = HTCtx->getIntegerType(false, 32, /*IsUnsigned=*/false);
+  auto *IntPtr = HTCtx->getPointerType(false, 64, IntTy);
+  auto *CharPtr = HTCtx->getPointerType(false, 64, HTCtx->getChar());
+  auto SetBoth = [&](llvm::Value *V, notdec::ast::HType *Ty) {
+    Result->ValueTypesLower[V] = Ty;
+    Result->ValueTypesUpper[V] = Ty;
+  };
+  SetBoth(GVStderr, VoidPtrPtr);
+  SetBoth(GVOptind, IntPtr);
+  SetBoth(GVStr, CharPtr);
+  SetBoth(GVG, IntPtr);
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  std::string Path = "/tmp/notdec-memory-decl-external-globals-test-" +
+                     std::to_string(::getpid()) + ".c";
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::decompileModule(M, MAM, Out, std::move(Opts), std::move(Result));
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("external-globals decompiled output is non-empty", !C.empty());
+  check("void** recovered type declares void *stderr",
+        contains(C, "extern void *stderr;") &&
+            !contains(C, "extern void **stderr;"));
+  check("int* recovered type declares int optind",
+        contains(C, "extern int optind;") &&
+            !contains(C, "extern int *optind;"));
+  check("load i64 from @stderr folds to stderr",
+        contains(C, "return stderr;") && !contains(C, "(void *)stderr"));
+  check("load i32 from @optind folds to optind",
+        contains(C, "return optind;") &&
+            !contains(C, "(int *)&optind") &&
+            !contains(C, "*(int *)&optind"));
+  check("constant string array keeps array storage declaration",
+        contains(C, "const char _str[4] = \"dat\\000\";") &&
+            !contains(C, "const char *_str"));
+  check("initialized i32 global unwraps to int g = 42",
+        contains(C, "int g = 42;") && !contains(C, "int *g = 42"));
+  check("external-globals generated C passes LLVM 22 clang -fsyntax-only",
+        clangSyntaxOk(Path));
+  std::remove(Path.c_str());
+}
+
+void testGlobalVariableDeclRecoveredTypeBoundaryGuards() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-global-type-guards-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  auto *GVFnPtr = new llvm::GlobalVariable(
+      M, I64, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+      nullptr, "gv_fnptr");
+  auto *GVVoidPtr = new llvm::GlobalVariable(
+      M, I64, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+      nullptr, "gv_voidptr");
+  auto *GVFwdPtr = new llvm::GlobalVariable(
+      M, I64, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+      nullptr, "gv_fwdptr");
+
+  std::shared_ptr<llvm2c::HTypeResult> Result = makeMemoryResult();
+  auto *HTCtx = Result->HTCtx.get();
+  // 直接函数指针 void (*)()：pointee 是函数类型，不能解包成函数原型。
+  auto *FnTy = HTCtx->getFunctionType(false, {}, {});
+  auto *FnPtr = HTCtx->getPointerType(false, 64, FnTy);
+  // void *：pointee 为 void，不能解包成 void 变量。
+  auto *VoidPtr = HTCtx->getPointerType(false, 64, nullptr);
+  // struct fwd *：fwd 只有前向声明，没有完整定义，不能解包成结构体变量。
+  auto *FwdDecl = RecordDecl::Create(*HTCtx, "fwd");
+  auto *FwdPtr =
+      HTCtx->getPointerType(false, 64, HTCtx->getRecordType(false, FwdDecl));
+
+  auto SetBoth = [&](llvm::Value *V, notdec::ast::HType *Ty) {
+    Result->ValueTypesLower[V] = Ty;
+    Result->ValueTypesUpper[V] = Ty;
+  };
+  SetBoth(GVFnPtr, FnPtr);
+  SetBoth(GVVoidPtr, VoidPtr);
+  SetBoth(GVFwdPtr, FwdPtr);
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  std::shared_ptr<clang::ASTUnit> AST{
+      llvm2c::buildAST("memory-decl-global-type-guards-test.c",
+                       "x86_64-unknown-linux-gnu")
+          .release()};
+  llvm::raw_fd_ostream Dummy{"/dev/null", EC};
+  auto AM = std::make_shared<llvm2c::ASTManager>(Dummy, AST);
+  auto CTR = std::make_shared<llvm2c::ClangTypeResult>(Result, AM);
+
+  // 只声明 fwd 的前向标签、不调用 defineDecls，使 recovered pointee 保持
+  // clang 意义上的不完整结构体类型，覆盖 isIncompleteType() 边界。
+  CTR->declareDecls();
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  std::string Path = "/tmp/notdec-memory-decl-global-type-guards-test-" +
+                     std::to_string(::getpid()) + ".c";
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::CodegenDiagnostics Diags;
+  llvm2c::SAContext SCtx(M, MAM, AM, Opts, CTR, Diags);
+  SCtx.createDecls();
+
+  llvm2c::DeclPrinter DP(Out, AM->getASTContext().getPrintingPolicy(),
+                         AM->getASTContext(), 0, llvm2c::MyPrintingPolicy(),
+                         CTR);
+  AM->print(DP, /*FilterUnusedDefinitions=*/true);
+  Out.flush();
+  Out.close();
+
+  std::map<std::string, const clang::VarDecl *> Globals;
+  for (const clang::Decl *D : AM->getGlobalDefinitions()->decls()) {
+    if (const auto *VD = llvm::dyn_cast<clang::VarDecl>(D)) {
+      Globals[VD->getNameAsString()] = VD;
+    }
+  }
+  check("boundary-guards: function pointer global emitted",
+        Globals.count("gv_fnptr") != 0);
+  check("boundary-guards: function pointer stays pointer-to-function",
+        Globals["gv_fnptr"] != nullptr &&
+            Globals["gv_fnptr"]->getType()->isFunctionPointerType() &&
+            !Globals["gv_fnptr"]->getType()->isFunctionType());
+  check("boundary-guards: void pointer global emitted",
+        Globals.count("gv_voidptr") != 0);
+  check("boundary-guards: void pointer stays void *",
+        Globals["gv_voidptr"] != nullptr &&
+            Globals["gv_voidptr"]->getType()->isVoidPointerType());
+  check("boundary-guards: forward-struct pointer global emitted",
+        Globals.count("gv_fwdptr") != 0);
+  check("boundary-guards: forward-struct pointer stays pointer to incomplete "
+        "struct",
+        Globals["gv_fwdptr"] != nullptr &&
+            Globals["gv_fwdptr"]->getType()->isPointerType() &&
+            Globals["gv_fwdptr"]->getType()->getPointeeType()
+                ->isIncompleteType());
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("boundary-guards generated C is non-empty", !C.empty());
+  check("function pointer declares pointer variable, not function prototype",
+        contains(C, "void (*gv_fnptr)(") &&
+            !contains(C, "void gv_fnptr("));
+  check("void * does not become illegal void variable",
+        contains(C, "extern void *gv_voidptr;") &&
+            !contains(C, "void gv_voidptr;"));
+  check("incomplete struct pointer does not unpack into incomplete variable",
+        contains(C, "struct fwd *gv_fwdptr;") &&
+            !contains(C, "struct fwd gv_fwdptr;"));
+  check("boundary-guards generated C passes LLVM 22 clang -fsyntax-only",
+        clangSyntaxOk(Path));
+  std::remove(Path.c_str());
+}
+
 } // namespace
 
 int main() {
   testCreateMemoryDeclsAndGetGlobal();
   testDecompileIntToPtrFoldsToGlobals();
   testCallConstantIntPointerArgResolvesGlobals();
+  testGlobalVariableDeclUnwrapsStoragePointer();
+  testGlobalVariableDeclRecoveredTypeBoundaryGuards();
   llvm::errs() << "memory-decl-globals-test: " << Passed
                << " checks passed\n";
   return 0;
