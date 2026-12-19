@@ -30,6 +30,31 @@ private:
   mutable bool Seeded = false;
 };
 
+class PreVirtualizedEdgeStructurer : public PhoenixStructurer {
+public:
+  PreVirtualizedEdgeStructurer(BlockId FromBlock, BlockId ToBlock)
+      : FromBlock(FromBlock), ToBlock(ToBlock) {}
+
+protected:
+  bool preprocessRegionGraph(const StructuredCFG &Cfg, const Region &R,
+                             MutableRegionGraph &Graph) const override {
+    (void)Cfg;
+    (void)R;
+    GraphNodeId FromId = Graph.getNodeForBlock(FromBlock);
+    GraphNodeId ToId = Graph.getNodeForBlock(ToBlock);
+    if (FromId != InvalidGraphNodeId && ToId != InvalidGraphNodeId &&
+        Graph.hasEdge(FromId, ToId)) {
+      Graph.virtualizeEdge(FromId, ToId, VirtualEdgeKind::Goto);
+      return true;
+    }
+    return false;
+  }
+
+private:
+  BlockId FromBlock;
+  BlockId ToBlock;
+};
+
 NodeId makeLoopRoot(StructuredTree &Tree, BlockId Block = 0) {
   StructuredNode Body;
   Body.Kind = StructuredNodeKind::Sequence;
@@ -1086,4 +1111,172 @@ void testGotoStructurerOverlayFallthroughSyntheticAndChildBlocks() {
   assert(treeGotoTargetCount(Tree, Tree.root(), 4) == 1);
   assert(treeContainsGotoTarget(Tree, Tree.root(), 3));
   assert(!treeContainsGotoTarget(Tree, Tree.root(), 5));
+}
+
+void testSAILRKeepsCollapsedTailBranchAfterNestedLoop() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  Cfg.addBlock(branchBlock(1, {12, 2}));
+  Cfg.addBlock(branchBlock(2, {8, 3}));
+  Cfg.addBlock(branchBlock(3, {6, 4}));
+  Cfg.addBlock(branchBlock(4, {6, 5}));
+  Cfg.addBlock(block(5, {6}));
+  Cfg.addBlock(branchBlock(6, {7, 12}));
+  Cfg.addBlock(branchBlock(7, {12, 8}));
+  Cfg.addBlock(branchBlock(8, {9, 10}));
+  Cfg.addBlock(block(9, {10}));
+  Cfg.addBlock(branchBlock(10, {12, 11}));
+  Cfg.addBlock(branchBlock(11, {12, 11}));
+  Cfg.addBlock(branchBlock(12, {35, 13}));
+  Cfg.addBlock(branchBlock(13, {20, 14}));
+  Cfg.addBlock(branchBlock(14, {18, 15}));
+  Cfg.addBlock(branchBlock(15, {16, 17}));
+  Cfg.addBlock(branchBlock(16, {17, 20}));
+  Cfg.addBlock(block(17, {16}));
+  Cfg.addBlock(branchBlock(18, {20, 19}));
+  Cfg.addBlock(branchBlock(19, {20, 19}));
+  Cfg.addBlock(branchBlock(20, {34, 21}));
+  Cfg.addBlock(branchBlock(21, {22, 23}));
+  Cfg.addBlock(block(22, {23}));
+  Cfg.addBlock(branchBlock(23, {26, 24}));
+  Cfg.addBlock(branchBlock(24, {26, 36}));
+  Cfg.addBlock(branchBlock(26, {33, 27}));
+  Cfg.addBlock(branchBlock(27, {33, 28}));
+  Cfg.addBlock(branchBlock(28, {30, 29}));
+  Cfg.addBlock(branchBlock(29, {1, 30}));
+  Cfg.addBlock(branchBlock(30, {32, 31}));
+  Cfg.addBlock(branchBlock(31, {32, 1}));
+  for (BlockId Id : {32, 33, 34, 35, 36}) {
+    CFGBlock Exit = block(Id, {});
+    Exit.Terminator = TerminatorKind::Return;
+    Cfg.addBlock(std::move(Exit));
+  }
+
+  StructuredTree Tree = SAILRStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  for (BlockId Id = 0; Id <= 36; ++Id) {
+    if (Id == 25) continue;
+    assert(treeBlockCount(Tree, Tree.root(), Id) <= 1);
+    assert(treeLabelCount(Tree, Tree.root(), Id) <= 1);
+  }
+  // Every block that is emitted as a basic block must appear exactly once;
+  // a bare <=1 bound above would accept dropping the whole post-loop tail.
+  for (BlockId Id : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u,
+                     13u, 14u, 15u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u,
+                     26u, 27u, 28u, 29u, 30u, 31u, 32u, 33u}) {
+    assert(treeBlockCount(Tree, Tree.root(), Id) == 1);
+    assert(treeLabelCount(Tree, Tree.root(), Id) == 1);
+  }
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::If, 12));
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::If, 20));
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::While,
+                               16));
+  assert(treeBlockCount(Tree, Tree.root(), 32) == 1);
+  assert(treeLabelCount(Tree, Tree.root(), 32) == 1);
+}
+
+void testCollapseNodesFiltersStaleExternalSuccs() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+  CFGBlock Return1 = block(1, {});
+  Return1.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return1));
+  CFGBlock Return2 = block(2, {});
+  Return2.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return2));
+
+  Region Root;
+  Root.Kind = RegionKind::Root;
+  Root.Head = 0;
+  Root.Blocks = {0, 1, 2};
+
+  MutableRegionGraph Graph = MutableRegionGraph::build(Cfg, Root);
+  GraphNodeId BranchId = Graph.getNodeForBlock(0);
+  GraphNodeId ReturnId = Graph.getNodeForBlock(1);
+  assert(BranchId != InvalidGraphNodeId &&
+         ReturnId != InvalidGraphNodeId);
+
+  // Simulate a finalized child snapshot that still lists a block now absorbed
+  // by this collapse, plus a duplicate entry for the real external target.
+  MutableRegionNode *BranchNode = Graph.getNode(BranchId);
+  assert(BranchNode != nullptr);
+  BranchNode->ExternalSuccs = {1, 2, 2};
+
+  GraphNodeId Collapsed =
+      Graph.collapseNodes({BranchId, ReturnId}, 0, InvalidNodeId);
+  const MutableRegionNode *Merged = Graph.getNode(Collapsed);
+  assert(Merged != nullptr);
+  assert((Merged->Blocks == std::vector<BlockId>{0, 1}));
+  assert((Merged->ExternalSuccs == std::vector<BlockId>{2}));
+  assert(Merged->TailBlock == 0);
+
+  // When every stale ExternalSucc target is internal, the absorbed branch
+  // member must not overwrite the later Return member's tail.
+  StructuredCFG SingleSuccCfg;
+  SingleSuccCfg.addBlock(branchBlock(0, {1}));
+  CFGBlock Return = block(1, {});
+  Return.Terminator = TerminatorKind::Return;
+  SingleSuccCfg.addBlock(std::move(Return));
+
+  Region SingleSuccRoot;
+  SingleSuccRoot.Kind = RegionKind::Root;
+  SingleSuccRoot.Head = 0;
+  SingleSuccRoot.Blocks = {0, 1};
+
+  MutableRegionGraph SingleSuccGraph =
+      MutableRegionGraph::build(SingleSuccCfg, SingleSuccRoot);
+  GraphNodeId SingleBranchId = SingleSuccGraph.getNodeForBlock(0);
+  GraphNodeId SingleReturnId = SingleSuccGraph.getNodeForBlock(1);
+  MutableRegionNode *SingleBranchNode = SingleSuccGraph.getNode(SingleBranchId);
+  assert(SingleBranchId != InvalidGraphNodeId &&
+         SingleReturnId != InvalidGraphNodeId && SingleBranchNode != nullptr);
+  SingleBranchNode->ExternalSuccs = {1};
+
+  GraphNodeId SingleCollapsed = SingleSuccGraph.collapseNodes(
+      {SingleBranchId, SingleReturnId}, 0, InvalidNodeId);
+  const MutableRegionNode *SingleMerged =
+      SingleSuccGraph.getNode(SingleCollapsed);
+  assert(SingleMerged != nullptr);
+  assert(SingleMerged->ExternalSuccs.empty());
+  assert(SingleMerged->TailBlock == 1);
+}
+
+void testCollapsePreservesReturnTailAfterVirtualizedBranchEdge() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+  CFGBlock Return1 = block(1, {});
+  Return1.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return1));
+  CFGBlock Return2 = block(2, {});
+  Return2.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return2));
+
+  Region Root;
+  Root.Kind = RegionKind::Root;
+  Root.Head = 0;
+  Root.Blocks = {0, 1, 2};
+
+  MutableRegionGraph Graph = MutableRegionGraph::build(Cfg, Root);
+  GraphNodeId BranchId = Graph.getNodeForBlock(0);
+  GraphNodeId ReturnId = Graph.getNodeForBlock(1);
+  GraphNodeId ExitId = Graph.getNodeForBlock(2);
+  assert(BranchId != InvalidGraphNodeId && ReturnId != InvalidGraphNodeId &&
+         ExitId != InvalidGraphNodeId);
+  Graph.virtualizeEdge(BranchId, ExitId, VirtualEdgeKind::Goto);
+
+  GraphNodeId Collapsed =
+      Graph.collapseNodes({BranchId, ReturnId}, 0, InvalidNodeId);
+  const MutableRegionNode *Merged = Graph.getNode(Collapsed);
+  assert(Merged != nullptr);
+  assert((Merged->Blocks == std::vector<BlockId>{0, 1}));
+  assert(Merged->TailBlock == 1);
+
+  StructuredTree Tree = PreVirtualizedEdgeStructurer(0, 2).structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeBlockCount(Tree, Tree.root(), 0) == 1);
+  assert(treeBlockCount(Tree, Tree.root(), 1) == 1);
+  assert(treeBlockCount(Tree, Tree.root(), 2) == 1);
+  assert(treeLabelCount(Tree, Tree.root(), 1) == 1);
+  assert(!treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::If, 0));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Return) == 2);
 }

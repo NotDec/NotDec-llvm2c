@@ -4,6 +4,7 @@
 #include "notdec-backends/Structuring/RecursiveStructurer.h"
 #include "notdec-backends/Structuring/RegionIdentifier.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -150,7 +151,8 @@ NodeId rewriteStructuredSourceTargetTransfer(StructuredTree &Tree,
                                              NodeId SourceRoot,
                                              BlockId Target,
                                              VirtualEdgeKind Kind);
-GraphNodeId collapseNodesAndSyncOverlay(MutableRegionGraph &Graph,
+GraphNodeId collapseNodesAndSyncOverlay(const StructuredCFG &Cfg,
+                                        MutableRegionGraph &Graph,
                                         RegionOverlay *Overlay,
                                         const std::vector<GraphNodeId> &Members,
                                         BlockId RepresentativeBlock,
@@ -450,8 +452,8 @@ bool reduceSequenceOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     std::vector<BlockId> Blocks = From->Blocks;
     Blocks.insert(Blocks.end(), To->Blocks.begin(), To->Blocks.end());
     NodeId Root = buildSequenceNode(Cfg, {From, To}, Tree);
-    collapseNodesAndSyncOverlay(Graph, Overlay, {FromId, ToId}, From->Block,
-                                Root);
+    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, {FromId, ToId},
+                                From->Block, Root);
     return true;
   }
   return false;
@@ -608,7 +610,8 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
                            : blockListText(Graph, FollowId))
                    << " negate=" << NegateCondition << "\n";
     }
-    collapseNodesAndSyncOverlay(Graph, Overlay, Members, Header->Block, Root);
+    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, Members, Header->Block,
+                                Root);
     return true;
   }
   return false;
@@ -793,7 +796,8 @@ bool reduceSwitchOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     }
     Sequence.Children.push_back(Tree.addNode(std::move(SwitchNode)));
 
-    collapseNodesAndSyncOverlay(Graph, Overlay, MemberList, Header->Block,
+    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, MemberList,
+                                Header->Block,
                                 Tree.addNode(std::move(Sequence)));
     return true;
   }
@@ -1065,7 +1069,7 @@ bool reduceLinearWhileOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     std::vector<GraphNodeId> Members;
     Members.push_back(HeaderId);
     Members.insert(Members.end(), BodyIds.begin(), BodyIds.end());
-    collapseNodesAndSyncOverlay(Graph, Overlay, Members, Header->Block,
+    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, Members, Header->Block,
                                 Tree.addNode(std::move(WhileNode)),
                                 /*SelfLoop=*/true,
                                 /*DropRefinementMarks=*/true);
@@ -1137,7 +1141,7 @@ bool reduceLinearWhileWithBreakOnce(const StructuredCFG &Cfg,
         BreakSite.ExitNode != InvalidGraphNodeId) {
       Members.push_back(BreakSite.ExitNode);
     }
-    collapseNodesAndSyncOverlay(Graph, Overlay, Members, Header->Block,
+    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, Members, Header->Block,
                                 Tree.addNode(std::move(WhileNode)),
                                 /*SelfLoop=*/true,
                                 /*DropRefinementMarks=*/true);
@@ -1249,7 +1253,7 @@ bool reduceLinearDoWhileOnce(const StructuredCFG &Cfg,
     DoWhileNode.Condition = Tail->Condition;
     DoWhileNode.ConditionNegated = NegateCondition;
     DoWhileNode.Body = buildSequenceNode(Cfg, BodyNodes, Tree);
-    collapseNodesAndSyncOverlay(Graph, Overlay, BodyIds, Entry->Block,
+    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, BodyIds, Entry->Block,
                                 Tree.addNode(std::move(DoWhileNode)),
                                 /*SelfLoop=*/true,
                                 /*DropRefinementMarks=*/true);
@@ -1303,7 +1307,7 @@ bool reduceSelfLoopOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     }
 
     foldTrailingContinueBreakIfToDoWhile(LoopNode, Tree);
-    collapseNodesAndSyncOverlay(Graph, Overlay, {HeaderId}, Header->Block,
+    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, {HeaderId}, Header->Block,
                                 Tree.addNode(std::move(LoopNode)),
                                 /*SelfLoop=*/true,
                                 /*DropRefinementMarks=*/true);
@@ -1536,7 +1540,8 @@ bool isSameStructuredSource(const std::vector<OverlayNodeKey> &SourceNodes,
          SourceNodes.front() == OverlayNodeKey::structured(Root, Region);
 }
 
-GraphNodeId collapseNodesAndSyncOverlay(MutableRegionGraph &Graph,
+GraphNodeId collapseNodesAndSyncOverlay(const StructuredCFG &Cfg,
+                                        MutableRegionGraph &Graph,
                                         RegionOverlay *Overlay,
                                         const std::vector<GraphNodeId> &Members,
                                         BlockId RepresentativeBlock,
@@ -1550,6 +1555,68 @@ GraphNodeId collapseNodesAndSyncOverlay(MutableRegionGraph &Graph,
                          : collectSourceNodesForCollapse(Graph, Members);
   GraphNodeId Collapsed =
       Graph.collapseNodes(Members, RepresentativeBlock, StructuredRoot);
+  if (Collapsed != InvalidGraphNodeId) {
+    if (MutableRegionNode *CollapsedNode = Graph.getNode(Collapsed)) {
+      // collapseNodes selects a tail from the mutable graph edges, but a
+      // member's TailBlock can still refer to a block whose only physical CFG
+      // successors were virtualized away or absorbed into the merged node.
+      // Validate only against the collapsed node's live outgoing targets.
+      llvm::SmallDenseSet<BlockId> BlockSet;
+      for (BlockId Block : CollapsedNode->Blocks) {
+        BlockSet.insert(Block);
+      }
+      llvm::SmallDenseSet<BlockId> ActiveOutgoingTargets;
+      for (GraphNodeId SuccId : CollapsedNode->Succs) {
+        const MutableRegionNode *Succ = Graph.getNode(SuccId);
+        if (Succ == nullptr || Succ->Blocks.empty()) {
+          continue;
+        }
+        BlockId Target = Succ->Blocks.front();
+        if (BlockSet.count(Target) == 0) {
+          ActiveOutgoingTargets.insert(Target);
+        }
+      }
+      for (BlockId Target : CollapsedNode->ExternalSuccs) {
+        if (BlockSet.count(Target) == 0) {
+          ActiveOutgoingTargets.insert(Target);
+        }
+      }
+      auto IsTerminalBlock = [&](BlockId Block) {
+        const CFGBlock *CfgBlock = Cfg.getBlock(Block);
+        return CfgBlock != nullptr &&
+               (CfgBlock->Terminator == TerminatorKind::Return ||
+                CfgBlock->Terminator == TerminatorKind::Unreachable);
+      };
+      auto MatchesActiveOutgoingTarget = [&](BlockId Block) {
+        const CFGBlock *CfgBlock = Cfg.getBlock(Block);
+        if (CfgBlock == nullptr) {
+          return false;
+        }
+        for (BlockId Succ : CfgBlock->Successors) {
+          if (ActiveOutgoingTargets.count(Succ) != 0) {
+            return true;
+          }
+        }
+        return false;
+      };
+      auto IsValidTail = [&](BlockId Block) {
+        if (Block == InvalidBlockId || BlockSet.count(Block) == 0) {
+          return false;
+        }
+        return IsTerminalBlock(Block) || MatchesActiveOutgoingTarget(Block);
+      };
+      if (!CollapsedNode->Blocks.empty() &&
+          !IsValidTail(CollapsedNode->TailBlock)) {
+        for (auto It = CollapsedNode->Blocks.rbegin();
+             It != CollapsedNode->Blocks.rend(); ++It) {
+          if (IsValidTail(*It)) {
+            CollapsedNode->TailBlock = *It;
+            break;
+          }
+        }
+      }
+    }
+  }
   if (Overlay == nullptr || Collapsed == InvalidGraphNodeId ||
       StructuredRoot == InvalidNodeId || SourceNodes.empty()) {
     return Collapsed;
@@ -4329,7 +4396,7 @@ bool reduceLoopHeaderSwitchSharedLatchArms(
 
   std::vector<GraphNodeId> Members = {HeadId};
   Members.insert(Members.end(), CollapsedArms.begin(), CollapsedArms.end());
-  collapseNodesAndSyncOverlay(Graph, Overlay, Members, LoopRegion.Head,
+  collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, Members, LoopRegion.Head,
                               Tree.addNode(std::move(Sequence)),
                               /*SelfLoop=*/true,
                               /*DropRefinementMarks=*/false);
@@ -4414,7 +4481,7 @@ bool reduceLoopHeaderSwitchContinueArms(
 
   std::vector<GraphNodeId> Members = {HeadId};
   Members.insert(Members.end(), CollapsedArms.begin(), CollapsedArms.end());
-  collapseNodesAndSyncOverlay(Graph, Overlay, Members, LoopRegion.Head,
+  collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, Members, LoopRegion.Head,
                               Tree.addNode(std::move(Sequence)),
                               /*SelfLoop=*/true,
                               /*DropRefinementMarks=*/false);
@@ -4788,7 +4855,7 @@ bool reduceGraphNaturalLoopOnce(const StructuredCFG &Cfg, const Region &R,
     } else {
       LoopNode = makeGraphInfiniteLoop(Cfg, Graph, Members, LoopRegion, Tree);
     }
-    collapseNodesAndSyncOverlay(Graph, Overlay, Members, LoopRegion.Head,
+    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, Members, LoopRegion.Head,
                                 Tree.addNode(std::move(LoopNode)),
                                 /*SelfLoop=*/true,
                                 /*DropRefinementMarks=*/true);
@@ -4860,7 +4927,7 @@ bool reduceNaturalLoopFallbackOnce(const StructuredCFG &Cfg,
       LoopNode.BreakTarget = Loop->Successors.front();
     }
     LoopNode.Body = Tree.addNode(std::move(Body));
-    collapseNodesAndSyncOverlay(Graph, Overlay, Members, Loop->Head,
+    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, Members, Loop->Head,
                                 Tree.addNode(std::move(LoopNode)),
                                 /*SelfLoop=*/true,
                                 /*DropRefinementMarks=*/true);

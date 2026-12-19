@@ -1,5 +1,6 @@
 #include "notdec-backends/Structuring/MutableRegionGraph.h"
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/GraphTraits.h>
 #include <llvm/Support/GenericDomTree.h>
 #include <llvm/Support/GenericDomTreeConstruction.h>
@@ -810,11 +811,13 @@ MutableRegionGraph::collapseNodes(const std::vector<GraphNodeId> &Members,
   std::set<GraphNodeId> Preds;
   std::set<GraphNodeId> Succs;
   std::vector<BlockId> ExternalSuccs;
+  llvm::SmallDenseSet<BlockId> MergedExternalSuccSet;
   std::vector<BlockId> Blocks;
   std::vector<OverlayNodeKey> SourceNodes;
   BlockId TailBlock = InvalidBlockId;
   bool FoundOutgoingTail = false;
   bool FoundBackedgeTail = false;
+  bool FoundTerminalTail = false;
   auto AppendMemberBlocks = [&](GraphNodeId Id) {
     const MutableRegionNode *Node = getNode(Id);
     if (Node != nullptr) {
@@ -825,14 +828,25 @@ MutableRegionGraph::collapseNodes(const std::vector<GraphNodeId> &Members,
     AppendMemberBlocks(EntryMember);
   }
   for (GraphNodeId Id : MemberSet) {
-    const MutableRegionNode *Node = getNode(Id);
     if (Id != EntryMember) {
       AppendMemberBlocks(Id);
     }
+  }
+  // A member can still list a successor block in ExternalSuccs after that
+  // block has been absorbed into the merged node.  Decide liveness of those
+  // entries against the complete merged block set rather than trusting the
+  // stale per-member edge lists.
+  llvm::SmallDenseSet<BlockId> BlockSet;
+  for (BlockId Block : Blocks) {
+    BlockSet.insert(Block);
+  }
+  for (GraphNodeId Id : MemberSet) {
+    const MutableRegionNode *Node = getNode(Id);
     for (const OverlayNodeKey &Key : Node->SourceNodes) {
       appendUniqueNodeKey(SourceNodes, Key);
     }
-    if (!FoundOutgoingTail && Node->TailBlock != InvalidBlockId) {
+    if (!FoundOutgoingTail && !FoundBackedgeTail && !FoundTerminalTail &&
+        Node->TailBlock != InvalidBlockId) {
       TailBlock = Node->TailBlock;
     }
     for (GraphNodeId Pred : Node->Preds) {
@@ -840,27 +854,49 @@ MutableRegionGraph::collapseNodes(const std::vector<GraphNodeId> &Members,
         Preds.insert(Pred);
       }
     }
+    bool HasBackedge = false;
+    bool HasOutgoingSucc = false;
     for (GraphNodeId Succ : Node->Succs) {
-      if (!FoundBackedgeTail && MemberSet.count(Succ) &&
+      if (MemberSet.count(Succ) &&
           !Node->Blocks.empty() && Node->Blocks.front() != RepresentativeBlock &&
           Node->TailBlock != InvalidBlockId) {
-        TailBlock = Node->TailBlock;
-        FoundBackedgeTail = true;
+        HasBackedge = true;
       }
       if (!MemberSet.count(Succ) && isActive(Succ)) {
         Succs.insert(Succ);
-        if (!FoundBackedgeTail && Node->TailBlock != InvalidBlockId) {
-          TailBlock = Node->TailBlock;
-          FoundOutgoingTail = true;
-        }
+        HasOutgoingSucc = true;
       }
     }
+    bool HasOutgoingExternalSucc = false;
     for (BlockId ExternalSucc : Node->ExternalSuccs) {
-      appendUniqueBlock(ExternalSuccs, ExternalSucc);
-      if (!FoundBackedgeTail && Node->TailBlock != InvalidBlockId) {
-        TailBlock = Node->TailBlock;
-        FoundOutgoingTail = true;
+      if (BlockSet.count(ExternalSucc) != 0) {
+        continue;
       }
+      HasOutgoingExternalSucc = true;
+      if (MergedExternalSuccSet.insert(ExternalSucc).second) {
+        ExternalSuccs.push_back(ExternalSucc);
+      }
+    }
+    if (HasBackedge && !FoundBackedgeTail && Node->TailBlock != InvalidBlockId) {
+      TailBlock = Node->TailBlock;
+      FoundBackedgeTail = true;
+    }
+    bool HasRealOutgoing = HasOutgoingSucc || HasOutgoingExternalSucc;
+    if (HasRealOutgoing && !FoundBackedgeTail &&
+        Node->TailBlock != InvalidBlockId) {
+      TailBlock = Node->TailBlock;
+      FoundOutgoingTail = true;
+    }
+    // Only a member that actually has no graph/external edges is a terminal
+    // tail candidate.  An absorbed internal member (its successors all point
+    // inside the merged node, or its stale ExternalSuccs were filtered) must
+    // not overwrite a real outgoing or terminal tail.
+    bool IsNoOutgoingMember =
+        Node->Succs.empty() && Node->ExternalSuccs.empty();
+    if (IsNoOutgoingMember && !FoundOutgoingTail && !FoundBackedgeTail &&
+        Node->TailBlock != InvalidBlockId) {
+      TailBlock = Node->TailBlock;
+      FoundTerminalTail = true;
     }
   }
 
