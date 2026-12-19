@@ -7,7 +7,9 @@
 // 2) getGlobal(offset) 能解析非 padding 字段偏移，对 padding 偏移与
 //    MemoryDecl 覆盖范围外的 .rodata 地址安全返回 nullptr；
 // 3) decompileModule 将 inttoptr (i64 offset to ptr) 折叠为具名 global_*
-//    全局变量，且生成 C 通过 LLVM 22 clang -fsyntax-only。
+//    全局变量，且生成 C 通过 LLVM 22 clang -fsyntax-only；
+// 4) 已知 callee 的指针形参收到 i64 常量实参时，MemoryDecl 命中的偏移解析为
+//    &global_*（含 int* -> char* 的指针强转），未命中偏移仍安全回退整数强转。
 
 #include "notdec-llvm2c/Interface.h"
 #include "notdec-llvm2c/TypeManager.h"
@@ -272,11 +274,111 @@ void testDecompileIntToPtrFoldsToGlobals() {
   std::remove(Path.c_str());
 }
 
+void testCallConstantIntPointerArgResolvesGlobals() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-call-globals-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  // 与 fortune 的冻结 stage-A IR 一致：原生提升后参数暂为 i64，指针形参
+  // 由 HType 恢复结果（Argument 的 CharPtr 类型）在声明侧恢复。
+  auto *ReadTy = llvm::FunctionType::get(I64, {I64, I64, I64},
+                                         /*isVarArg=*/false);
+  auto *Read = llvm::Function::Create(
+      ReadTy, llvm::GlobalValue::ExternalLinkage, "read_globals", M);
+  auto *CallerTy = llvm::FunctionType::get(I64, {}, /*isVarArg=*/false);
+  auto *Caller = llvm::Function::Create(
+      CallerTy, llvm::GlobalValue::ExternalLinkage, "call_read_globals", M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Caller);
+  llvm::IRBuilder<> Builder(Entry);
+  auto MakeCall = [&](uint64_t Offset) {
+    return Builder.CreateCall(
+        Read, {Builder.getInt64(0), Builder.getInt64(Offset),
+               Builder.getInt64(4)});
+  };
+  auto *Call0 = MakeCall(41024);
+  auto *Call1 = MakeCall(41032);
+  auto *Call2 = MakeCall(41040);
+  auto *Call3 = MakeCall(1000);
+  auto *Sum01 = Builder.CreateAdd(Call0, Call1);
+  auto *Sum23 = Builder.CreateAdd(Call2, Call3);
+  Builder.CreateRet(Builder.CreateAdd(Sum01, Sum23));
+
+  std::unique_ptr<llvm2c::HTypeResult> Result = makeMemoryResult();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *CharPtr = HTCtx->getPointerType(false, 64, HTCtx->getChar());
+  auto *IntTy = HTCtx->getIntegerType(false, 32, /*IsUnsigned=*/false);
+  auto *UIntTy = HTCtx->getIntegerType(false, 32, /*IsUnsigned=*/true);
+  auto SetBoth = [&](llvm::Value *V, notdec::ast::HType *Ty) {
+    Result->ValueTypesLower[V] = Ty;
+    Result->ValueTypesUpper[V] = Ty;
+  };
+  SetBoth(Read->getArg(0), IntTy);
+  SetBoth(Read->getArg(1), CharPtr);
+  SetBoth(Read->getArg(2), UIntTy);
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  std::string Path = "/tmp/notdec-memory-decl-call-globals-test-" +
+                     std::to_string(::getpid()) + ".c";
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::decompileModule(M, MAM, Out, std::move(Opts), std::move(Result));
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("call-globals decompiled output is non-empty", !C.empty());
+  const std::string FunctionMarker = "// ====== Function Definitions ======";
+  std::size_t FunctionPos = C.find(FunctionMarker);
+  check("call-globals output has function definitions section",
+        FunctionPos != std::string::npos);
+  std::string FunctionBody =
+      FunctionPos == std::string::npos ? std::string() : C.substr(FunctionPos);
+  check("read_globals keeps char * pointer parameter",
+        contains(C, "read_globals(int arg0, char *arg1, unsigned int arg2)"));
+  check("constant pointer arg 41024 resolves to global_0",
+        contains(FunctionBody, "(char *)&global_0"));
+  check("constant pointer arg 41032 resolves to global_1 with cast",
+        contains(FunctionBody, "(char *)&global_1"));
+  check("constant pointer arg 41040 resolves to global_2",
+        contains(FunctionBody, "(char *)&global_2"));
+  check("non-MemoryDecl offset 1000 safely falls back to integer cast",
+        contains(FunctionBody, "(char *)1000L"));
+  check("MemoryDecl offsets are not emitted as raw integer casts",
+        !contains(FunctionBody, "41024L") &&
+            !contains(FunctionBody, "41032L") &&
+            !contains(FunctionBody, "41040L"));
+  check("call-globals generated C passes LLVM 22 clang -fsyntax-only",
+        clangSyntaxOk(Path));
+  std::remove(Path.c_str());
+}
+
 } // namespace
 
 int main() {
   testCreateMemoryDeclsAndGetGlobal();
   testDecompileIntToPtrFoldsToGlobals();
+  testCallConstantIntPointerArgResolvesGlobals();
   llvm::errs() << "memory-decl-globals-test: " << Passed
                << " checks passed\n";
   return 0;

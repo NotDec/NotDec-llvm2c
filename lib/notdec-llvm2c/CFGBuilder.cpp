@@ -722,7 +722,24 @@ void CFGBuilder::visitCallInst(llvm::CallInst &I) {
     auto Params = FT->getParamTypes();
     for (unsigned i = 0; i < Params.size(); i++) {
       auto ParamTy = Params[i];
-      Args[i] = FCtx.getTypeBuilder().checkCast(Args[i], ParamTy);
+      auto &TB = FCtx.getTypeBuilder();
+      // 常量实参在 visitValue 时通常按自身的恢复类型（如 i64 -> long）生成
+      // 整数字面量，哪怕形参是指针也不会进入 visitConstant 的指针分支。
+      // 对非零且落在 MemoryDecl 覆盖范围内的整数常量，这里按指针形参语义
+      // 重解析为全局符号；未命中时保留原有整数字面量与强转行为。
+      if (ParamTy->isPointerType() && i < I.arg_size()) {
+        if (auto *CI =
+                llvm::dyn_cast<llvm::ConstantInt>(I.getArgOperand(i))) {
+          auto Val = CI->getValue();
+          if (!Val.isZero() && Val.getActiveBits() <= 64 && TB.CT) {
+            if (auto *Global = TB.CT->getGlobal(Val.getZExtValue())) {
+              Args[i] = TB.checkCast(Global, ParamTy);
+              continue;
+            }
+          }
+        }
+      }
+      Args[i] = TB.checkCast(Args[i], ParamTy);
     }
   } else {
     // Function pointer call.
