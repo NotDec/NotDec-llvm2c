@@ -1078,6 +1078,444 @@ void testSwitchLatchInlinedTerminalAndUniqueBreakExit() {
   assert(treeKindCount(Tree, RootBefore, StructuredNodeKind::Goto) == 1);
 }
 
+void testLoopSwitchInlineContinueArmGotos() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  Cfg.addBlock(branchBlock(1, {2, 8}));
+  Cfg.addBlock(switchBlock(2, {8, 3, 4, 5}));
+  for (BlockId Id : {3, 4, 5}) {
+    CFGBlock Arm = block(Id, {1});
+    Arm.Statements.push_back({20 + Id});
+    Cfg.addBlock(std::move(Arm));
+  }
+  CFGBlock Exit = block(8, {});
+  Exit.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Switch) == 1);
+  for (BlockId Id : {3, 4, 5}) {
+    assert(treeLabelCount(Tree, Tree.root(), Id) == 0);
+    assert(treeGotoTargetCount(Tree, Tree.root(), Id) == 0);
+    assert(treeBlockCount(Tree, Tree.root(), Id) == 1);
+  }
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Continue) == 3);
+  assertAllGotoTargetsHaveLabels(Tree, Tree.root());
+}
+
+void testLoopSwitchInlineRejectsSharedGotoTarget() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {2, 1, 1}));
+  Cfg.addBlock(block(1, {0}));
+  Cfg.addBlock(block(2, {0}));
+
+  StructuredTree Tree;
+  auto AddLabel = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Label;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddBasicBlock = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::BasicBlock;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddGoto = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Goto;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddContinue = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Continue;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddLabelBlockWrapper = [&](BlockId Block, NodeId Terminal) {
+    StructuredNode Seq;
+    Seq.Kind = StructuredNodeKind::Sequence;
+    Seq.Children = {AddLabel(Block), AddBasicBlock(Block), Terminal};
+    return Tree.addNode(std::move(Seq));
+  };
+
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.DefaultTarget = 2;
+  Switch.Default = AddGoto(2);
+  Switch.StructuredCases.push_back({PayloadRef{1}, 1, AddGoto(1)});
+  Switch.StructuredCases.push_back({PayloadRef{2}, 1, AddGoto(1)});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+  NodeId Wrapper1 =
+      AddLabelBlockWrapper(1, AddContinue(0));
+  NodeId Wrapper2 =
+      AddLabelBlockWrapper(2, AddContinue(0));
+  StructuredNode Body;
+  Body.Kind = StructuredNodeKind::Sequence;
+  Body.Children = {AddLabel(0), AddBasicBlock(0), SwitchId, Wrapper1,
+                   Wrapper2};
+  NodeId BodyId = Tree.addNode(std::move(Body));
+  StructuredNode Loop;
+  Loop.Kind = StructuredNodeKind::InfiniteLoop;
+  Loop.Block = 0;
+  Loop.Body = BodyId;
+  NodeId LoopId = Tree.addNode(std::move(Loop));
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {LoopId};
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Root));
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  assert(treeGotoTargetCount(Tree, RootId, 1) == 2);
+  assert(treeLabelCount(Tree, RootId, 1) == 1);
+  assertAllGotoTargetsHaveLabels(Tree, RootId);
+}
+
+void testLoopSwitchInlineRejectsFallthroughLabel() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {2, 1}));
+  Cfg.addBlock(block(1, {0}));
+  Cfg.addBlock(block(2, {0}));
+
+  StructuredTree Tree;
+  auto AddLabel = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Label;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddBasicBlock = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::BasicBlock;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddGoto = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Goto;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddContinue = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Continue;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddLabelBlockWrapper = [&](BlockId Block, NodeId Terminal) {
+    StructuredNode Seq;
+    Seq.Kind = StructuredNodeKind::Sequence;
+    Seq.Children = {AddLabel(Block), AddBasicBlock(Block), Terminal};
+    return Tree.addNode(std::move(Seq));
+  };
+
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.DefaultTarget = 2;
+  Switch.Default = AddGoto(2);
+  Switch.StructuredCases.push_back({PayloadRef{1}, 1, AddGoto(1)});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+  NodeId PrecedingBlock = AddBasicBlock(3);
+  NodeId Wrapper1 = AddLabelBlockWrapper(1, AddContinue(0));
+  NodeId Wrapper2 = AddLabelBlockWrapper(2, AddContinue(0));
+  StructuredNode Body;
+  Body.Kind = StructuredNodeKind::Sequence;
+  Body.Children = {AddLabel(0), AddBasicBlock(0), SwitchId, PrecedingBlock,
+                   Wrapper1, Wrapper2};
+  NodeId BodyId = Tree.addNode(std::move(Body));
+  StructuredNode Loop;
+  Loop.Kind = StructuredNodeKind::InfiniteLoop;
+  Loop.Block = 0;
+  Loop.Body = BodyId;
+  NodeId LoopId = Tree.addNode(std::move(Loop));
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {LoopId};
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Root));
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  assert(treeGotoTargetCount(Tree, RootId, 1) == 1);
+  assert(treeLabelCount(Tree, RootId, 1) == 1);
+  assertAllGotoTargetsHaveLabels(Tree, RootId);
+}
+
+void testLoopSwitchInlineRejectsOuterLoopBreak() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {2, 1}));
+  Cfg.addBlock(block(1, {2}));
+  CFGBlock ExitBlock = block(2, {});
+  ExitBlock.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(ExitBlock));
+
+  StructuredTree Tree;
+  auto AddLabel = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Label;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddBasicBlock = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::BasicBlock;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddGoto = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Goto;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+  StructuredNode Break;
+  Break.Kind = StructuredNodeKind::Break;
+  Break.Target = 2;
+  NodeId BreakId = Tree.addNode(std::move(Break));
+
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.DefaultTarget = 2;
+  Switch.Default = AddGoto(2);
+  Switch.StructuredCases.push_back({PayloadRef{1}, 1, AddGoto(1)});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+  auto AddWrapper = [&](BlockId Block, NodeId Terminal) {
+    StructuredNode Seq;
+    Seq.Kind = StructuredNodeKind::Sequence;
+    Seq.Children = {AddLabel(Block), AddBasicBlock(Block), Terminal};
+    return Tree.addNode(std::move(Seq));
+  };
+  NodeId Wrapper1 = AddWrapper(1, BreakId);
+  StructuredNode Seq2;
+  Seq2.Kind = StructuredNodeKind::Sequence;
+  Seq2.Children = {AddLabel(2), AddBasicBlock(2)};
+  NodeId Wrapper2 = Tree.addNode(std::move(Seq2));
+  StructuredNode Body;
+  Body.Kind = StructuredNodeKind::Sequence;
+  Body.Children = {AddLabel(0), AddBasicBlock(0), SwitchId, Wrapper1,
+                   Wrapper2};
+  NodeId BodyId = Tree.addNode(std::move(Body));
+  StructuredNode Loop;
+  Loop.Kind = StructuredNodeKind::InfiniteLoop;
+  Loop.Block = 0;
+  Loop.BreakTarget = 2;
+  Loop.Body = BodyId;
+  NodeId LoopId = Tree.addNode(std::move(Loop));
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {LoopId};
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Root));
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  assert(treeGotoTargetCount(Tree, RootId, 1) == 1);
+  assert(treeLabelCount(Tree, RootId, 1) == 1);
+  assert(treeKindCount(Tree, RootId, StructuredNodeKind::Break) == 1);
+  assertAllGotoTargetsHaveLabels(Tree, RootId);
+}
+
+namespace {
+
+NodeId addInlineNode(StructuredTree &Tree, StructuredNodeKind Kind,
+                     BlockId Block = InvalidBlockId,
+                     BlockId Target = InvalidBlockId) {
+  StructuredNode Node;
+  Node.Kind = Kind;
+  Node.Block = Block;
+  Node.Target = Target;
+  return Tree.addNode(std::move(Node));
+}
+
+NodeId addInlineGoto(StructuredTree &Tree, BlockId Target) {
+  return addInlineNode(Tree, StructuredNodeKind::Goto, InvalidBlockId, Target);
+}
+
+NodeId addInlineContinue(StructuredTree &Tree, BlockId Target) {
+  return addInlineNode(Tree, StructuredNodeKind::Continue, InvalidBlockId,
+                       Target);
+}
+
+NodeId addInlineBreak(StructuredTree &Tree) {
+  return addInlineNode(Tree, StructuredNodeKind::Break);
+}
+
+NodeId addInlineLabelWrapper(StructuredTree &Tree, BlockId Block,
+                             NodeId Terminal) {
+  StructuredNode Wrapper;
+  Wrapper.Kind = StructuredNodeKind::Sequence;
+  Wrapper.Children = {
+      addInlineNode(Tree, StructuredNodeKind::Label, Block),
+      addInlineNode(Tree, StructuredNodeKind::BasicBlock, Block)};
+  if (Terminal != InvalidNodeId) {
+    Wrapper.Children.push_back(Terminal);
+  }
+  return Tree.addNode(std::move(Wrapper));
+}
+
+NodeId addInlineLoopRoot(StructuredTree &Tree, NodeId BodyId) {
+  StructuredNode Loop;
+  Loop.Kind = StructuredNodeKind::InfiniteLoop;
+  Loop.Block = 0;
+  Loop.Body = BodyId;
+  NodeId LoopId = Tree.addNode(std::move(Loop));
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {LoopId};
+  return Tree.addNode(std::move(Root));
+}
+
+} // namespace
+
+void testLoopSwitchInlineRejectsLabelAfterAllBreakSwitch() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {2, 1}));
+  Cfg.addBlock(block(1, {0}));
+  Cfg.addBlock(block(2, {0}));
+  Cfg.addBlock(switchBlock(3, {2}));
+
+  StructuredTree Tree;
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.DefaultTarget = 2;
+  Switch.Default = addInlineBreak(Tree);
+  Switch.StructuredCases.push_back(
+      {PayloadRef{1}, 1, addInlineGoto(Tree, 1)});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+
+  StructuredNode AllBreakSwitch;
+  AllBreakSwitch.Kind = StructuredNodeKind::Switch;
+  AllBreakSwitch.Block = 3;
+  AllBreakSwitch.DefaultTarget = 2;
+  AllBreakSwitch.Default = addInlineBreak(Tree);
+  AllBreakSwitch.StructuredCases.push_back(
+      {PayloadRef{1}, 1, addInlineBreak(Tree)});
+  NodeId AllBreakSwitchId = Tree.addNode(std::move(AllBreakSwitch));
+
+  NodeId WrapperId =
+      addInlineLabelWrapper(Tree, 1, addInlineContinue(Tree, 0));
+  StructuredNode Body;
+  Body.Kind = StructuredNodeKind::Sequence;
+  Body.Children = {addInlineNode(Tree, StructuredNodeKind::Label, 0),
+                   addInlineNode(Tree, StructuredNodeKind::BasicBlock, 0),
+                   SwitchId, AllBreakSwitchId, WrapperId};
+  NodeId BodyId = Tree.addNode(std::move(Body));
+  NodeId PrebuiltRoot = addInlineLoopRoot(Tree, BodyId);
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  // An all-break switch still falls through after the switch, so the label
+  // block right after it must not be removed/inlined.
+  assert(treeLabelCount(Tree, RootId, 1) == 1);
+  assert(treeGotoTargetCount(Tree, RootId, 1) == 1);
+  assert(treeBlockCount(Tree, RootId, 1) == 1);
+  assert(treeKindCount(Tree, RootId, StructuredNodeKind::Continue) == 1);
+  assertAllGotoTargetsHaveLabels(Tree, RootId);
+}
+
+void testLoopSwitchInlineRejectsExitBlockWithoutTerminal() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {2, 1}));
+  CFGBlock Exit = block(1, {});
+  Exit.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit));
+  Cfg.addBlock(block(2, {0}));
+
+  StructuredTree Tree;
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.DefaultTarget = 2;
+  Switch.Default = addInlineBreak(Tree);
+  Switch.StructuredCases.push_back(
+      {PayloadRef{1}, 1, addInlineGoto(Tree, 1)});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+  NodeId PrecedingContinue = addInlineContinue(Tree, 0);
+  // CFG block 1 has no successors (an exit block) and its tree wrapper has no
+  // explicit terminal node; it must stay as a goto target.
+  NodeId WrapperId = addInlineLabelWrapper(Tree, 1, InvalidNodeId);
+  StructuredNode Body;
+  Body.Kind = StructuredNodeKind::Sequence;
+  Body.Children = {addInlineNode(Tree, StructuredNodeKind::Label, 0),
+                   addInlineNode(Tree, StructuredNodeKind::BasicBlock, 0),
+                   SwitchId, PrecedingContinue, WrapperId};
+  NodeId BodyId = Tree.addNode(std::move(Body));
+  NodeId PrebuiltRoot = addInlineLoopRoot(Tree, BodyId);
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  assert(treeLabelCount(Tree, RootId, 1) == 1);
+  assert(treeGotoTargetCount(Tree, RootId, 1) == 1);
+  assert(treeBlockCount(Tree, RootId, 1) == 1);
+  assert(treeKindCount(Tree, RootId, StructuredNodeKind::Break) == 1);
+  assertAllGotoTargetsHaveLabels(Tree, RootId);
+}
+
+void testLoopSwitchInlineReallocatesTreeNodesSafely() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {2, 1}));
+  Cfg.addBlock(block(1, {0}));
+  Cfg.addBlock(block(2, {0}));
+
+  StructuredTree Tree;
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.DefaultTarget = 2;
+  Switch.Default = addInlineGoto(Tree, 2);
+  Switch.StructuredCases.push_back(
+      {PayloadRef{1}, 1, addInlineGoto(Tree, 1)});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+  NodeId Wrapper1 =
+      addInlineLabelWrapper(Tree, 1, addInlineContinue(Tree, 0));
+  NodeId Wrapper2 =
+      addInlineLabelWrapper(Tree, 2, addInlineContinue(Tree, 0));
+  StructuredNode Body;
+  Body.Kind = StructuredNodeKind::Sequence;
+  Body.Children = {addInlineNode(Tree, StructuredNodeKind::Label, 0),
+                   addInlineNode(Tree, StructuredNodeKind::BasicBlock, 0),
+                   SwitchId, Wrapper1, Wrapper2};
+  NodeId BodyId = Tree.addNode(std::move(Body));
+  NodeId PrebuiltRoot = addInlineLoopRoot(Tree, BodyId);
+
+  // Grow the node vector once, then leave a small slack so the nodes added
+  // by cleanup/latch finalization fit without reallocating while the
+  // inliner's own Tree.addNode() calls still cross the capacity boundary
+  // mid-rewrite and would invalidate any raw pointer into Tree.Nodes kept
+  // across the recursive calls.
+  while (Tree.nodes().size() == Tree.nodes().capacity()) {
+    StructuredNode Dummy;
+    Dummy.Kind = StructuredNodeKind::BasicBlock;
+    Dummy.Block = 99;
+    Tree.addNode(std::move(Dummy));
+  }
+  constexpr std::size_t InlineSlack = 8;
+  while (Tree.nodes().capacity() - Tree.nodes().size() > InlineSlack) {
+    StructuredNode Dummy;
+    Dummy.Kind = StructuredNodeKind::BasicBlock;
+    Dummy.Block = 99;
+    Tree.addNode(std::move(Dummy));
+  }
+  assert(Tree.nodes().capacity() - Tree.nodes().size() == InlineSlack);
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  for (BlockId Id : {1, 2}) {
+    assert(treeLabelCount(Tree, RootId, Id) == 0);
+    assert(treeGotoTargetCount(Tree, RootId, Id) == 0);
+    assert(treeBlockCount(Tree, RootId, Id) == 1);
+  }
+  assert(treeKindCount(Tree, RootId, StructuredNodeKind::Switch) == 1);
+  assert(treeKindCount(Tree, RootId, StructuredNodeKind::Continue) == 2);
+  assertAllGotoTargetsHaveLabels(Tree, RootId);
+}
+
 void testGotoStructurerOverlayFallthroughSyntheticAndChildBlocks() {
   StructuredCFG Cfg;
   Cfg.addBlock(branchBlock(0, {1, 3}));

@@ -3856,6 +3856,784 @@ bool tryMergeLoopSwitchLatch(const StructuredCFG &Cfg, StructuredTree &Tree,
   return true;
 }
 
+// A straight-line switch arm that only jumps to a label block can be folded
+// back into readable C when the label block is private to that one arm and
+// belongs to the same loop.  Only arms that explicitly terminate with a
+// same-loop Continue or a non-self Goto are inlined; fallthrough, Break,
+// Return and Unreachable arms stay as gotos because moving them into a C
+// switch would either re-enter the loop or fall through to the next case.
+bool subtreeContainsBreakNode(const StructuredTree &Tree, NodeId Id) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  if (Node->Kind == StructuredNodeKind::Break) {
+    return true;
+  }
+  for (NodeId Child : Node->Children) {
+    if (subtreeContainsBreakNode(Tree, Child)) {
+      return true;
+    }
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    if (subtreeContainsBreakNode(Tree, Case.Body)) {
+      return true;
+    }
+  }
+  return subtreeContainsBreakNode(Tree, Node->Then) ||
+         subtreeContainsBreakNode(Tree, Node->Else) ||
+         subtreeContainsBreakNode(Tree, Node->Body) ||
+         subtreeContainsBreakNode(Tree, Node->Default);
+}
+
+// Like endsWithUnconditionalRenderedTransfer, but a Break does not count:
+// when evaluating the arms of a Switch, Break leaves that Switch and resumes
+// after it, so the Switch itself can still fall through.
+bool endsWithNonBreakUnconditionalTransfer(const StructuredTree &Tree,
+                                           NodeId Id) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  if (Node->Kind == StructuredNodeKind::Goto ||
+      Node->Kind == StructuredNodeKind::Continue ||
+      Node->Kind == StructuredNodeKind::Return ||
+      Node->Kind == StructuredNodeKind::Unreachable) {
+    return true;
+  }
+  if (Node->Kind == StructuredNodeKind::If &&
+      Node->Then != InvalidNodeId && Node->Else != InvalidNodeId) {
+    return endsWithNonBreakUnconditionalTransfer(Tree, Node->Then) &&
+           endsWithNonBreakUnconditionalTransfer(Tree, Node->Else);
+  }
+  return Node->Kind == StructuredNodeKind::Sequence &&
+         !Node->Children.empty() &&
+         endsWithNonBreakUnconditionalTransfer(Tree, Node->Children.back());
+}
+
+bool nodeCannotFallThroughImpl(const StructuredTree &Tree, NodeId Id,
+                               std::set<NodeId> &Active,
+                               bool BreakExitsEnclosing) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  if (BreakExitsEnclosing) {
+    if (endsWithNonBreakUnconditionalTransfer(Tree, Id)) {
+      return true;
+    }
+  } else if (endsWithUnconditionalRenderedTransfer(Tree, Id)) {
+    return true;
+  }
+  if (Node->Kind == StructuredNodeKind::Break) {
+    return !BreakExitsEnclosing;
+  }
+  if (Node->Kind == StructuredNodeKind::Return ||
+      Node->Kind == StructuredNodeKind::Unreachable) {
+    return true;
+  }
+  if (!Active.insert(Id).second) {
+    return false;
+  }
+  bool Result = false;
+  if (Node->Kind == StructuredNodeKind::Sequence) {
+    if (!Node->Children.empty()) {
+      Result = nodeCannotFallThroughImpl(
+          Tree, Node->Children.back(), Active, BreakExitsEnclosing);
+    }
+  } else if (Node->Kind == StructuredNodeKind::If) {
+    Result = Node->Then != InvalidNodeId && Node->Else != InvalidNodeId &&
+             nodeCannotFallThroughImpl(Tree, Node->Then, Active,
+                                       BreakExitsEnclosing) &&
+             nodeCannotFallThroughImpl(Tree, Node->Else, Active,
+                                       BreakExitsEnclosing);
+  } else if (Node->Kind == StructuredNodeKind::Switch) {
+    if (Node->Children.empty() && Node->Default != InvalidNodeId) {
+      Result = true;
+      for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+        if (!nodeCannotFallThroughImpl(Tree, Case.Body, Active,
+                                       /*BreakExitsEnclosing=*/true)) {
+          Result = false;
+          break;
+        }
+      }
+      if (Result &&
+          !nodeCannotFallThroughImpl(Tree, Node->Default, Active,
+                                     /*BreakExitsEnclosing=*/true)) {
+        Result = false;
+      }
+    }
+  } else if (Node->Kind == StructuredNodeKind::InfiniteLoop) {
+    // An infinite loop only falls through when a break in its body can leave
+    // the loop.  Being conservative here is fine: the CFG predecessor check
+    // still rejects unsafe arm inlining, this only guards the preceding
+    // sibling against falling into a deleted label block.
+    Result = Node->Body != InvalidNodeId &&
+             !subtreeContainsBreakNode(Tree, Node->Body);
+  }
+  Active.erase(Id);
+  return Result;
+}
+
+bool nodeCannotFallThrough(const StructuredTree &Tree, NodeId Id) {
+  std::set<NodeId> Active;
+  return nodeCannotFallThroughImpl(Tree, Id, Active,
+                                   /*BreakExitsEnclosing=*/false);
+}
+
+struct InlineArmLoopContext {
+  NodeId LoopNode = InvalidNodeId;
+  BlockId Header = InvalidBlockId;
+  BlockId BreakTarget = InvalidBlockId;
+  StructuredNodeKind Kind = StructuredNodeKind::Sequence;
+  bool LegacyChildren = false;
+};
+
+struct InlineArmParentPos {
+  NodeId Sequence = InvalidNodeId;
+  unsigned Index = 0;
+};
+
+struct InlineArmLabelInfo {
+  bool Valid = false;
+  NodeId LabelNode = InvalidNodeId;
+  NodeId ParentSequence = InvalidNodeId;
+  NodeId Container = InvalidNodeId;
+  unsigned RemoveStart = 0;
+  unsigned RemoveEnd = 0;
+  std::vector<NodeId> ContentNodes;
+  NodeId TerminalNode = InvalidNodeId;
+  bool HasTerminal = false;
+  NodeId EnclosingLoop = InvalidNodeId;
+};
+
+struct InlineArmPlan {
+  BlockId Target = InvalidBlockId;
+  NodeId SwitchNode = InvalidNodeId;
+  NodeId GotoNode = InvalidNodeId;
+  std::vector<NodeId> ContentNodes;
+  NodeId TerminalNode = InvalidNodeId;
+  bool HasTerminal = false;
+  NodeId ParentSequence = InvalidNodeId;
+  unsigned RemoveStart = 0;
+  unsigned RemoveEnd = 0;
+  NodeId Container = InvalidNodeId;
+};
+
+bool isInlineArmTerminal(const StructuredNode &Node) {
+  return Node.Children.empty() &&
+         (Node.Kind == StructuredNodeKind::Goto ||
+          Node.Kind == StructuredNodeKind::Break ||
+          Node.Kind == StructuredNodeKind::Continue ||
+          Node.Kind == StructuredNodeKind::Return ||
+          Node.Kind == StructuredNodeKind::Unreachable);
+}
+
+bool unwrapSingleGoto(const StructuredTree &Tree, NodeId Id,
+                      NodeId &GotoId) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  for (unsigned Guard = 0; Node != nullptr && Guard < 16; ++Guard) {
+    if (Node->Kind == StructuredNodeKind::Goto) {
+      GotoId = Id;
+      return true;
+    }
+    if (Node->Kind != StructuredNodeKind::Sequence ||
+        Node->Children.size() != 1) {
+      return false;
+    }
+    Id = Node->Children.front();
+    Node = Tree.getNode(Id);
+  }
+  return false;
+}
+
+bool parseSimpleLabelContent(const StructuredTree &Tree, BlockId Block,
+                             const std::vector<NodeId> &Children,
+                             unsigned Start, unsigned End,
+                             std::vector<NodeId> &ContentNodes,
+                             NodeId &TerminalNode) {
+  bool SawBasicBlock = false;
+  bool SawTerminal = false;
+  for (unsigned I = Start; I < End; ++I) {
+    const StructuredNode *Node = Tree.getNode(Children[I]);
+    if (Node == nullptr || SawTerminal) {
+      return false;
+    }
+    if (Node->Kind == StructuredNodeKind::BasicBlock) {
+      if (SawBasicBlock || Node->Block != Block || !Node->Children.empty()) {
+        return false;
+      }
+      SawBasicBlock = true;
+      ContentNodes.push_back(Children[I]);
+    } else if (isInlineArmTerminal(*Node)) {
+      SawTerminal = true;
+      TerminalNode = Children[I];
+      ContentNodes.push_back(Children[I]);
+    } else {
+      return false;
+    }
+  }
+  return !ContentNodes.empty();
+}
+
+bool parseDirectLabelContent(const StructuredTree &Tree,
+                             const StructuredNode &Parent, unsigned LabelIndex,
+                             BlockId Block, std::vector<NodeId> &ContentNodes,
+                             NodeId &TerminalNode, unsigned &RemoveEnd) {
+  const std::vector<NodeId> &Children = Parent.Children;
+  unsigned Index = LabelIndex + 1;
+  if (Index < Children.size()) {
+    const StructuredNode *Node = Tree.getNode(Children[Index]);
+    if (Node != nullptr && Node->Kind == StructuredNodeKind::BasicBlock &&
+        Node->Block == Block && Node->Children.empty()) {
+      ContentNodes.push_back(Children[Index]);
+      ++Index;
+    }
+  }
+  if (Index < Children.size()) {
+    const StructuredNode *Node = Tree.getNode(Children[Index]);
+    if (Node != nullptr && isInlineArmTerminal(*Node)) {
+      TerminalNode = Children[Index];
+      ContentNodes.push_back(Children[Index]);
+      ++Index;
+    }
+  }
+  if (ContentNodes.empty()) {
+    return false;
+  }
+  if (Index < Children.size()) {
+    const StructuredNode *Next = Tree.getNode(Children[Index]);
+    if (Next == nullptr) {
+      return false;
+    }
+    bool StartsLabel = Next->Kind == StructuredNodeKind::Label;
+    if (!StartsLabel && Next->Kind == StructuredNodeKind::Sequence &&
+        !Next->Children.empty()) {
+      const StructuredNode *First = Tree.getNode(Next->Children.front());
+      StartsLabel = First != nullptr &&
+                    First->Kind == StructuredNodeKind::Label;
+    }
+    if (!StartsLabel) {
+      return false;
+    }
+  }
+  RemoveEnd = Index;
+  return true;
+}
+
+class InlineLoopSwitchArmInliner {
+public:
+  InlineLoopSwitchArmInliner(const StructuredCFG &Cfg, StructuredTree &Tree)
+      : Cfg(Cfg), Tree(Tree) {}
+
+  NodeId run(NodeId RootId) {
+    if (RootId == InvalidNodeId) {
+      return RootId;
+    }
+    Root = RootId;
+    std::vector<InlineArmLoopContext> Loops;
+    visit(RootId, Loops);
+    collectPlans();
+    if (PlansByGoto.empty()) {
+      return RootId;
+    }
+    return rewrite(RootId);
+  }
+
+private:
+  const StructuredCFG &Cfg;
+  StructuredTree &Tree;
+  NodeId Root = InvalidNodeId;
+  std::map<NodeId, unsigned> VisitCounts;
+  std::map<BlockId, unsigned> TargetRefCounts;
+  std::map<NodeId, InlineArmParentPos> ParentPos;
+  std::map<NodeId, InlineArmLoopContext> EnclosingLoop;
+  std::map<BlockId, std::vector<NodeId>> LabelsByBlock;
+  std::vector<NodeId> Switches;
+  std::map<BlockId, InlineArmLabelInfo> LabelInfos;
+  std::map<NodeId, InlineArmPlan> PlansByGoto;
+  std::map<NodeId, std::set<unsigned>> RemovedChildIndices;
+
+  void visit(NodeId Id, const std::vector<InlineArmLoopContext> &Loops) {
+    const StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr) {
+      return;
+    }
+    ++VisitCounts[Id];
+    InlineArmLoopContext CurrentLoop;
+    if (!Loops.empty()) {
+      CurrentLoop = Loops.back();
+    }
+    EnclosingLoop.emplace(Id, CurrentLoop);
+
+    auto AddRef = [&](BlockId Target) {
+      if (Target != InvalidBlockId) {
+        ++TargetRefCounts[Target];
+      }
+    };
+    if ((Node->Kind == StructuredNodeKind::Goto ||
+         Node->Kind == StructuredNodeKind::Break ||
+         Node->Kind == StructuredNodeKind::Continue) &&
+        Node->Target != InvalidBlockId) {
+      AddRef(Node->Target);
+    }
+    if (Node->Kind == StructuredNodeKind::If &&
+        (!Node->Children.empty() ||
+         (Node->Then == InvalidNodeId && Node->Else == InvalidNodeId))) {
+      BlockId TrueTarget = Node->TrueTarget;
+      BlockId FalseTarget = Node->FalseTarget;
+      if ((TrueTarget == InvalidBlockId ||
+           FalseTarget == InvalidBlockId) &&
+          Node->Block != InvalidBlockId) {
+        const CFGBlock *Block = Cfg.getBlock(Node->Block);
+        if (Block != nullptr && Block->Successors.size() >= 2) {
+          if (TrueTarget == InvalidBlockId) {
+            TrueTarget = Block->Successors[0];
+          }
+          if (FalseTarget == InvalidBlockId) {
+            FalseTarget = Block->Successors[1];
+          }
+        }
+      }
+      AddRef(TrueTarget);
+      AddRef(FalseTarget);
+    }
+    if (Node->Kind == StructuredNodeKind::Switch) {
+      bool IsStructuredSwitch =
+          Node->Children.empty() &&
+          (!Node->StructuredCases.empty() ||
+           Node->Default != InvalidNodeId);
+      if (!IsStructuredSwitch) {
+        BlockId DefaultTarget = Node->DefaultTarget;
+        if (DefaultTarget == InvalidBlockId &&
+            Node->Block != InvalidBlockId) {
+          const CFGBlock *Block = Cfg.getBlock(Node->Block);
+          if (Block != nullptr && !Block->Successors.empty()) {
+            DefaultTarget = Block->Successors.front();
+          }
+        }
+        AddRef(DefaultTarget);
+        for (const SwitchCase &Case : Node->Cases) {
+          AddRef(Case.Target);
+        }
+      } else {
+        Switches.push_back(Id);
+      }
+    }
+    if (Node->Kind == StructuredNodeKind::Label &&
+        Node->Block != InvalidBlockId) {
+      LabelsByBlock[Node->Block].push_back(Id);
+    }
+
+    auto VisitChildren = [&](const std::vector<InlineArmLoopContext> &Ctx,
+                             bool RecordPositions) {
+      for (unsigned I = 0; I < Node->Children.size(); ++I) {
+        NodeId Child = Node->Children[I];
+        if (RecordPositions) {
+          ParentPos.emplace(Child, InlineArmParentPos{Id, I});
+        }
+        visit(Child, Ctx);
+      }
+    };
+    auto VisitSemantic = [&](NodeId Child,
+                             const std::vector<InlineArmLoopContext> &Ctx) {
+      if (Child != InvalidNodeId) {
+        visit(Child, Ctx);
+      }
+    };
+
+    if (Node->Kind == StructuredNodeKind::Sequence) {
+      VisitChildren(Loops, true);
+    } else if (Node->Kind == StructuredNodeKind::While ||
+               Node->Kind == StructuredNodeKind::DoWhile ||
+               Node->Kind == StructuredNodeKind::InfiniteLoop) {
+      InlineArmLoopContext LoopCtx;
+      LoopCtx.LoopNode = Id;
+      LoopCtx.Header = Node->Block;
+      LoopCtx.BreakTarget = Node->BreakTarget;
+      LoopCtx.Kind = Node->Kind;
+      LoopCtx.LegacyChildren =
+          Node->Body == InvalidNodeId && !Node->Children.empty();
+      std::vector<InlineArmLoopContext> BodyLoops = Loops;
+      BodyLoops.push_back(LoopCtx);
+      for (NodeId Child : Node->Children) {
+        if (Child != Node->Body) {
+          // Legacy loops store their body directly in Children instead of
+          // Body; keep the loop context for them too (and reject inlining
+          // such switches in collectPlans).
+          visit(Child, LoopCtx.LegacyChildren ? BodyLoops : Loops);
+        }
+      }
+      VisitSemantic(Node->Body, BodyLoops);
+    } else {
+      VisitChildren(Loops, false);
+    }
+    for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+      VisitSemantic(Case.Body, Loops);
+    }
+    VisitSemantic(Node->Then, Loops);
+    VisitSemantic(Node->Else, Loops);
+    if (Node->Kind != StructuredNodeKind::While &&
+        Node->Kind != StructuredNodeKind::DoWhile &&
+        Node->Kind != StructuredNodeKind::InfiniteLoop) {
+      VisitSemantic(Node->Body, Loops);
+    }
+    VisitSemantic(Node->Default, Loops);
+  }
+
+  bool buildLabelInfo(BlockId Block, InlineArmLabelInfo &Info) {
+    auto Cached = LabelInfos.find(Block);
+    if (Cached != LabelInfos.end()) {
+      Info = Cached->second;
+      return Info.Valid;
+    }
+    InlineArmLabelInfo Result;
+    auto It = LabelsByBlock.find(Block);
+    if (It == LabelsByBlock.end() || It->second.size() != 1) {
+      LabelInfos.emplace(Block, Result);
+      Info = Result;
+      return false;
+    }
+    NodeId LabelId = It->second.front();
+    if (VisitCounts[LabelId] != 1) {
+      LabelInfos.emplace(Block, Result);
+      Info = Result;
+      return false;
+    }
+    auto PosIt = ParentPos.find(LabelId);
+    if (PosIt == ParentPos.end()) {
+      LabelInfos.emplace(Block, Result);
+      Info = Result;
+      return false;
+    }
+    NodeId ImmediateSeqId = PosIt->second.Sequence;
+    unsigned LabelIndex = PosIt->second.Index;
+    const StructuredNode *ImmediateSeq = Tree.getNode(ImmediateSeqId);
+    if (ImmediateSeq == nullptr ||
+        ImmediateSeq->Kind != StructuredNodeKind::Sequence ||
+        VisitCounts[ImmediateSeqId] != 1 ||
+        LabelIndex >= ImmediateSeq->Children.size()) {
+      LabelInfos.emplace(Block, Result);
+      Info = Result;
+      return false;
+    }
+    Result.LabelNode = LabelId;
+    auto LoopIt = EnclosingLoop.find(LabelId);
+    if (LoopIt != EnclosingLoop.end()) {
+      Result.EnclosingLoop = LoopIt->second.LoopNode;
+    }
+
+    std::vector<NodeId> Content;
+    NodeId Terminal = InvalidNodeId;
+    bool Wrapped = false;
+    if (LabelIndex == 0 && ImmediateSeq->Children.size() >= 2) {
+      std::vector<NodeId> WrapperContent;
+      NodeId WrapperTerminal = InvalidNodeId;
+      if (parseSimpleLabelContent(Tree, Block, ImmediateSeq->Children, 1,
+                                  ImmediateSeq->Children.size(),
+                                  WrapperContent, WrapperTerminal)) {
+        auto WrapperPos = ParentPos.find(ImmediateSeqId);
+        if (WrapperPos != ParentPos.end()) {
+          NodeId OuterSeqId = WrapperPos->second.Sequence;
+          unsigned WrapperIndex = WrapperPos->second.Index;
+          const StructuredNode *OuterSeq = Tree.getNode(OuterSeqId);
+          if (OuterSeq != nullptr &&
+              OuterSeq->Kind == StructuredNodeKind::Sequence &&
+              VisitCounts[OuterSeqId] == 1 &&
+              WrapperIndex < OuterSeq->Children.size() &&
+              OuterSeq->Children[WrapperIndex] == ImmediateSeqId) {
+            Content = std::move(WrapperContent);
+            Terminal = WrapperTerminal;
+            Result.ParentSequence = OuterSeqId;
+            Result.Container = ImmediateSeqId;
+            Result.RemoveStart = WrapperIndex;
+            Result.RemoveEnd = WrapperIndex + 1;
+            Wrapped = true;
+          }
+        }
+      }
+    }
+    if (!Wrapped) {
+      std::vector<NodeId> DirectContent;
+      NodeId DirectTerminal = InvalidNodeId;
+      unsigned RemoveEnd = 0;
+      if (!parseDirectLabelContent(Tree, *ImmediateSeq, LabelIndex, Block,
+                                   DirectContent, DirectTerminal, RemoveEnd)) {
+        LabelInfos.emplace(Block, Result);
+        Info = Result;
+        return false;
+      }
+      Content = std::move(DirectContent);
+      Terminal = DirectTerminal;
+      Result.ParentSequence = ImmediateSeqId;
+      Result.RemoveStart = LabelIndex;
+      Result.RemoveEnd = RemoveEnd;
+    }
+    Result.ContentNodes = std::move(Content);
+    Result.TerminalNode = Terminal;
+    Result.HasTerminal = Terminal != InvalidNodeId;
+    Result.Valid = true;
+    LabelInfos.emplace(Block, Result);
+    Info = Result;
+    return true;
+  }
+
+  bool precedingSiblingCannotFallThrough(const InlineArmLabelInfo &Info) {
+    const StructuredNode *Parent = Tree.getNode(Info.ParentSequence);
+    if (Parent == nullptr ||
+        Parent->Kind != StructuredNodeKind::Sequence ||
+        Info.RemoveStart == 0 ||
+        Info.RemoveStart > Parent->Children.size()) {
+      return false;
+    }
+    NodeId PrevId = Parent->Children[Info.RemoveStart - 1];
+    return nodeCannotFallThrough(Tree, PrevId);
+  }
+
+  void collectPlans() {
+    std::set<NodeId> SeenSwitches;
+    for (NodeId SwitchId : Switches) {
+      if (!SeenSwitches.insert(SwitchId).second ||
+          VisitCounts[SwitchId] != 1) {
+        continue;
+      }
+      const StructuredNode *Switch = Tree.getNode(SwitchId);
+      if (Switch == nullptr || Switch->Kind != StructuredNodeKind::Switch ||
+          !Switch->Children.empty() || Switch->Block == InvalidBlockId) {
+        continue;
+      }
+      const CFGBlock *SwitchBlock = Cfg.getBlock(Switch->Block);
+      if (SwitchBlock == nullptr ||
+          SwitchBlock->Terminator != TerminatorKind::Switch) {
+        continue;
+      }
+      InlineArmLoopContext SwitchLoop;
+      auto LoopIt = EnclosingLoop.find(SwitchId);
+      if (LoopIt != EnclosingLoop.end()) {
+        SwitchLoop = LoopIt->second;
+      }
+
+      auto TryArm = [&](NodeId BodyId) {
+        NodeId GotoId = InvalidNodeId;
+        if (!unwrapSingleGoto(Tree, BodyId, GotoId) ||
+            VisitCounts[GotoId] != 1) {
+          return;
+        }
+        const StructuredNode *Goto = Tree.getNode(GotoId);
+        if (Goto == nullptr || Goto->Kind != StructuredNodeKind::Goto ||
+            Goto->Target == InvalidBlockId ||
+            Goto->Target == Switch->Block) {
+          return;
+        }
+        BlockId Target = Goto->Target;
+        auto RefCount = TargetRefCounts.find(Target);
+        if (RefCount == TargetRefCounts.end() || RefCount->second != 1) {
+          return;
+        }
+        InlineArmLabelInfo Info;
+        if (!buildLabelInfo(Target, Info)) {
+          return;
+        }
+        for (NodeId ContentId : Info.ContentNodes) {
+          if (VisitCounts[ContentId] != 1) {
+            return;
+          }
+        }
+        const CFGBlock *TargetBlock = Cfg.getBlock(Target);
+        if (TargetBlock == nullptr) {
+          return;
+        }
+        std::vector<BlockId> Preds = Cfg.predecessorsOf(Target);
+        if (Preds.size() != 1 || Preds[0] != Switch->Block) {
+          return;
+        }
+        if (SwitchLoop.LoopNode == InvalidNodeId ||
+            SwitchLoop.LegacyChildren ||
+            Info.EnclosingLoop != SwitchLoop.LoopNode) {
+          return;
+        }
+        if (!Info.HasTerminal) {
+          // A fallthrough arm has no transfer node of its own; moving it into
+          // the switch would re-enter the loop instead of exiting it.
+          return;
+        }
+        const StructuredNode *Terminal = Tree.getNode(Info.TerminalNode);
+        if (Terminal == nullptr) {
+          return;
+        }
+        if (Terminal->Kind == StructuredNodeKind::Continue) {
+          if (SwitchLoop.Header == InvalidBlockId ||
+              Terminal->Target != SwitchLoop.Header) {
+            return;
+          }
+        } else if (Terminal->Kind == StructuredNodeKind::Goto) {
+          if (Terminal->Target == InvalidBlockId ||
+              Terminal->Target == Target) {
+            return;
+          }
+        } else {
+          // Break would be rebound to the C switch instead of the loop, and
+          // Return/Unreachable nodes emit no statement in the C renderer,
+          // which would let the case fall through to the next one.
+          return;
+        }
+        if (!precedingSiblingCannotFallThrough(Info)) {
+          return;
+        }
+        auto RemovedIt = RemovedChildIndices.find(Info.ParentSequence);
+        if (RemovedIt != RemovedChildIndices.end()) {
+          for (unsigned I = Info.RemoveStart; I < Info.RemoveEnd; ++I) {
+            if (RemovedIt->second.count(I) != 0) {
+              return;
+            }
+          }
+        }
+        InlineArmPlan Plan;
+        Plan.Target = Target;
+        Plan.SwitchNode = SwitchId;
+        Plan.GotoNode = GotoId;
+        Plan.ContentNodes = Info.ContentNodes;
+        Plan.TerminalNode = Info.TerminalNode;
+        Plan.HasTerminal = Info.HasTerminal;
+        Plan.ParentSequence = Info.ParentSequence;
+        Plan.RemoveStart = Info.RemoveStart;
+        Plan.RemoveEnd = Info.RemoveEnd;
+        Plan.Container = Info.Container;
+        auto &Removed = RemovedChildIndices[Info.ParentSequence];
+        for (unsigned I = Info.RemoveStart; I < Info.RemoveEnd; ++I) {
+          Removed.insert(I);
+        }
+        PlansByGoto.emplace(GotoId, std::move(Plan));
+      };
+
+      for (const StructuredSwitchCase &Case : Switch->StructuredCases) {
+        TryArm(Case.Body);
+      }
+      if (Switch->Default != InvalidNodeId) {
+        TryArm(Switch->Default);
+      }
+    }
+  }
+
+  NodeId buildInlineCaseBody(const InlineArmPlan &Plan) {
+    StructuredNode Body;
+    Body.Kind = StructuredNodeKind::Sequence;
+    for (NodeId ContentId : Plan.ContentNodes) {
+      const StructuredNode *Content = Tree.getNode(ContentId);
+      if (Content != nullptr) {
+        StructuredNode ContentCopy = *Content;
+        Body.Children.push_back(Tree.addNode(std::move(ContentCopy)));
+      }
+    }
+    return Tree.addNode(std::move(Body));
+  }
+
+  NodeId replaceSwitchArm(NodeId SwitchId, NodeId BodyId) {
+    NodeId GotoId = InvalidNodeId;
+    if (unwrapSingleGoto(Tree, BodyId, GotoId)) {
+      auto It = PlansByGoto.find(GotoId);
+      if (It != PlansByGoto.end() && It->second.SwitchNode == SwitchId) {
+        return buildInlineCaseBody(It->second);
+      }
+    }
+    return rewrite(BodyId);
+  }
+
+  NodeId rewrite(NodeId Id) {
+    const StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr) {
+      return Id;
+    }
+    // Copy the node by value: every recursive call below may append nodes to
+    // Tree.Nodes and reallocate the backing vector, invalidating `Node`.
+    StructuredNode Copy = *Node;
+    bool Changed = false;
+    if (Copy.Kind == StructuredNodeKind::Sequence) {
+      std::vector<NodeId> NewChildren;
+      NewChildren.reserve(Copy.Children.size());
+      auto RemovedIt = RemovedChildIndices.find(Id);
+      for (unsigned I = 0; I < Copy.Children.size(); ++I) {
+        if (RemovedIt != RemovedChildIndices.end() &&
+            RemovedIt->second.count(I) != 0) {
+          Changed = true;
+          continue;
+        }
+        NodeId OldChild = Copy.Children[I];
+        NodeId NewChild = rewrite(OldChild);
+        if (NewChild != OldChild) {
+          Changed = true;
+        }
+        NewChildren.push_back(NewChild);
+      }
+      Copy.Children = std::move(NewChildren);
+    } else {
+      for (unsigned I = 0; I < Copy.Children.size(); ++I) {
+        NodeId OldChild = Copy.Children[I];
+        NodeId NewChild = rewrite(OldChild);
+        if (NewChild != OldChild) {
+          Copy.Children[I] = NewChild;
+          Changed = true;
+        }
+      }
+    }
+    for (StructuredSwitchCase &Case : Copy.StructuredCases) {
+      NodeId OldBody = Case.Body;
+      NodeId NewBody = Copy.Kind == StructuredNodeKind::Switch
+                           ? replaceSwitchArm(Id, OldBody)
+                           : rewrite(OldBody);
+      if (NewBody != OldBody) {
+        Case.Body = NewBody;
+        Changed = true;
+      }
+    }
+    auto ReplaceChild = [&](NodeId &Child) {
+      if (Child == InvalidNodeId) {
+        return;
+      }
+      NodeId OldChild = Child;
+      NodeId NewChild = rewrite(OldChild);
+      if (NewChild != OldChild) {
+        Child = NewChild;
+        Changed = true;
+      }
+    };
+    if (Copy.Kind != StructuredNodeKind::While &&
+        Copy.Kind != StructuredNodeKind::DoWhile &&
+        Copy.Kind != StructuredNodeKind::InfiniteLoop) {
+      ReplaceChild(Copy.Body);
+    } else if (Copy.Body != InvalidNodeId) {
+      NodeId OldBody = Copy.Body;
+      NodeId NewBody = rewrite(OldBody);
+      if (NewBody != OldBody) {
+        Copy.Body = NewBody;
+        Changed = true;
+      }
+    }
+    ReplaceChild(Copy.Then);
+    ReplaceChild(Copy.Else);
+    if (Copy.Kind == StructuredNodeKind::Switch &&
+        Copy.Default != InvalidNodeId) {
+      NodeId OldDefault = Copy.Default;
+      NodeId NewDefault = replaceSwitchArm(Id, OldDefault);
+      if (NewDefault != OldDefault) {
+        Copy.Default = NewDefault;
+        Changed = true;
+      }
+    } else {
+      ReplaceChild(Copy.Default);
+    }
+    if (!Changed) {
+      return Id;
+    }
+    return Tree.addNode(std::move(Copy));
+  }
+};
+
+NodeId inlineLoopSwitchArmGotos(const StructuredCFG &Cfg, StructuredTree &Tree,
+                                NodeId RootId) {
+  return InlineLoopSwitchArmInliner(Cfg, Tree).run(RootId);
+}
+
 NodeId finalizeRootLoopSwitchLatch(const StructuredCFG &Cfg,
                                     StructuredTree &Tree, NodeId RootId,
                                     bool AllowOuterPrefixHoist) {
@@ -5178,6 +5956,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
       if (R.Kind == RegionKind::Root) {
         RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
                                              /*AllowOuterPrefixHoist=*/false);
+        RootId = inlineLoopSwitchArmGotos(Cfg, Tree, RootId);
       }
       return RootId;
     }
@@ -5220,6 +5999,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
   if (R.Kind == RegionKind::Root) {
     RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
                                          /*AllowOuterPrefixHoist=*/false);
+    RootId = inlineLoopSwitchArmGotos(Cfg, Tree, RootId);
   }
   return RootId;
 }
@@ -5286,6 +6066,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
       if (R->Kind == RegionKind::Root) {
         RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
                                              /*AllowOuterPrefixHoist=*/true);
+        RootId = inlineLoopSwitchArmGotos(Cfg, Tree, RootId);
       }
       return RootId;
     }
@@ -5359,6 +6140,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
   if (R->Kind == RegionKind::Root) {
     RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
                                          /*AllowOuterPrefixHoist=*/true);
+    RootId = inlineLoopSwitchArmGotos(Cfg, Tree, RootId);
   }
   return RootId;
 }

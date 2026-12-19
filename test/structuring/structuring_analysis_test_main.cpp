@@ -349,6 +349,13 @@ void testLatchMergeRejectsExternalGotoToTailLabel();
 void testLatchMergeMemoizesSharedRootNodes();
 void testDropTrailingSyntheticExitThroughNestedSequenceIf();
 void testSwitchLatchInlinedTerminalAndUniqueBreakExit();
+void testLoopSwitchInlineContinueArmGotos();
+void testLoopSwitchInlineRejectsSharedGotoTarget();
+void testLoopSwitchInlineRejectsFallthroughLabel();
+void testLoopSwitchInlineRejectsOuterLoopBreak();
+void testLoopSwitchInlineRejectsLabelAfterAllBreakSwitch();
+void testLoopSwitchInlineRejectsExitBlockWithoutTerminal();
+void testLoopSwitchInlineReallocatesTreeNodesSafely();
 void testGotoStructurerOverlayFallthroughSyntheticAndChildBlocks();
 
 int main() {
@@ -698,6 +705,13 @@ int main() {
   testLatchMergeMemoizesSharedRootNodes();
   testDropTrailingSyntheticExitThroughNestedSequenceIf();
   testSwitchLatchInlinedTerminalAndUniqueBreakExit();
+  testLoopSwitchInlineContinueArmGotos();
+  testLoopSwitchInlineRejectsSharedGotoTarget();
+  testLoopSwitchInlineRejectsFallthroughLabel();
+  testLoopSwitchInlineRejectsOuterLoopBreak();
+  testLoopSwitchInlineRejectsLabelAfterAllBreakSwitch();
+  testLoopSwitchInlineRejectsExitBlockWithoutTerminal();
+  testLoopSwitchInlineReallocatesTreeNodesSafely();
   testGotoStructurerOverlayFallthroughSyntheticAndChildBlocks();
   return 0;
 }
