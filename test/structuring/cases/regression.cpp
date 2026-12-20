@@ -133,6 +133,36 @@ unsigned treeGotoTargetCount(const StructuredTree &Tree, NodeId Id,
   return Count;
 }
 
+const StructuredNode *findFirstNodeOfKind(const StructuredTree &Tree, NodeId Id,
+                                          StructuredNodeKind Kind) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return nullptr;
+  }
+  if (Node->Kind == Kind) {
+    return Node;
+  }
+  for (NodeId Child : Node->Children) {
+    if (const StructuredNode *Found =
+            findFirstNodeOfKind(Tree, Child, Kind)) {
+      return Found;
+    }
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    if (const StructuredNode *Found =
+            findFirstNodeOfKind(Tree, Case.Body, Kind)) {
+      return Found;
+    }
+  }
+  for (NodeId Child : {Node->Then, Node->Else, Node->Body, Node->Default}) {
+    if (const StructuredNode *Found =
+            findFirstNodeOfKind(Tree, Child, Kind)) {
+      return Found;
+    }
+  }
+  return nullptr;
+}
+
 void assertNoDuplicateLabels(const StructuredTree &Tree, NodeId Root,
                              BlockId First, BlockId LastInclusive) {
   for (BlockId Block = First; Block <= LastInclusive; ++Block) {
@@ -1514,6 +1544,360 @@ void testLoopSwitchInlineReallocatesTreeNodesSafely() {
   assert(treeKindCount(Tree, RootId, StructuredNodeKind::Switch) == 1);
   assert(treeKindCount(Tree, RootId, StructuredNodeKind::Continue) == 2);
   assertAllGotoTargetsHaveLabels(Tree, RootId);
+}
+
+void testCleanupGotoDiamondKeepsTargetedLabelInDroppedPrefix() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {}));
+  Cfg.addBlock(block(50, {99}));
+  Cfg.addBlock(block(98, {99}));
+  Cfg.addBlock(block(99, {}));
+
+  StructuredTree Tree;
+  auto AddLabel = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Label;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddBasicBlock = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::BasicBlock;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddGoto = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Goto;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Then = AddGoto(98);
+  IfNode.Else = AddGoto(50);
+  NodeId IfId = Tree.addNode(std::move(IfNode));
+
+  // The diamond If jumps to blocks 98/50 and folds into an If/Else sequence.
+  // Between the If and its branch labels sits an unrelated label 30 that is
+  // still targeted by the trailing goto 30. Folding must not drop label 30
+  // (or its block) merely because the diamond's own targets are unique.
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {
+      IfId,         AddLabel(30),      AddBasicBlock(30), AddLabel(50),
+      AddBasicBlock(50), AddGoto(99),  AddLabel(98),      AddBasicBlock(98),
+      AddLabel(99), AddBasicBlock(99), AddGoto(30)};
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Root));
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  assert(treeLabelCount(Tree, RootId, 30) == 1);
+  assert(treeGotoTargetCount(Tree, RootId, 30) == 1);
+  assertAllGotoTargetsHaveLabels(Tree, RootId);
+}
+
+void testCleanupGotoDiamondFoldsWithoutExternalTarget() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {}));
+  Cfg.addBlock(block(50, {99}));
+  Cfg.addBlock(block(98, {99}));
+  Cfg.addBlock(block(99, {}));
+
+  StructuredTree Tree;
+  auto AddLabel = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Label;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddBasicBlock = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::BasicBlock;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddGoto = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Goto;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Then = AddGoto(98);
+  IfNode.Else = AddGoto(50);
+  NodeId IfId = Tree.addNode(std::move(IfNode));
+
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {IfId,          AddLabel(30),     AddBasicBlock(30),
+                   AddLabel(50),  AddBasicBlock(50), AddGoto(99),
+                   AddLabel(98),  AddBasicBlock(98), AddLabel(99),
+                   AddBasicBlock(99)};
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Root));
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  assert(treeKindCount(Tree, RootId, StructuredNodeKind::Goto) == 0);
+  assert(treeLabelCount(Tree, RootId, 30) == 0);
+  assert(treeBlockCount(Tree, RootId, 30) == 0);
+  assert(treeLabelCount(Tree, RootId, 50) == 0);
+  assert(treeGotoTargetCount(Tree, RootId, 50) == 0);
+  assert(treeLabelCount(Tree, RootId, 98) == 0);
+  assert(treeGotoTargetCount(Tree, RootId, 98) == 0);
+  assert(treeBlockCount(Tree, RootId, 50) == 1);
+  assert(treeBlockCount(Tree, RootId, 98) == 1);
+  assert(treeLabelCount(Tree, RootId, 99) == 1);
+  assert(treeBlockCount(Tree, RootId, 99) == 1);
+
+  const StructuredNode *FoldedIf =
+      findFirstNodeOfKind(Tree, RootId, StructuredNodeKind::If);
+  assert(FoldedIf != nullptr);
+  const StructuredNode *ThenSeq = Tree.getNode(FoldedIf->Then);
+  const StructuredNode *ElseSeq = Tree.getNode(FoldedIf->Else);
+  assert(ThenSeq != nullptr && ThenSeq->Kind == StructuredNodeKind::Sequence &&
+         ThenSeq->Children.size() == 1);
+  assert(ElseSeq != nullptr && ElseSeq->Kind == StructuredNodeKind::Sequence &&
+         ElseSeq->Children.size() == 1);
+  const StructuredNode *ThenBody = Tree.getNode(ThenSeq->Children.front());
+  const StructuredNode *ElseBody = Tree.getNode(ElseSeq->Children.front());
+  assert(ThenBody != nullptr && ThenBody->Kind == StructuredNodeKind::BasicBlock &&
+         ThenBody->Block == 98);
+  assert(ElseBody != nullptr && ElseBody->Kind == StructuredNodeKind::BasicBlock &&
+         ElseBody->Block == 50);
+  assertAllGotoTargetsHaveLabels(Tree, RootId);
+}
+
+void testCleanupGotoDiamondKeepsTargetedSyntheticBasicBlockInDroppedPrefix() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {}));
+  Cfg.addBlock(block(50, {99}));
+  Cfg.addBlock(block(98, {99}));
+  Cfg.addBlock(block(99, {}));
+
+  StructuredTree Tree;
+  auto AddLabel = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Label;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddBasicBlock = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::BasicBlock;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddGoto = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Goto;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Then = AddGoto(98);
+  IfNode.Else = AddGoto(50);
+  NodeId IfId = Tree.addNode(std::move(IfNode));
+
+  // Same shape as above, but the dropped prefix only has BasicBlock(30) with
+  // no explicit Label(30). The renderer still emits a synthetic label at that
+  // basic block because Goto(30) targets block 30, so folding must keep it.
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {IfId,          AddBasicBlock(30), AddLabel(50),
+                   AddBasicBlock(50), AddGoto(99),    AddLabel(98),
+                   AddBasicBlock(98), AddLabel(99),   AddBasicBlock(99),
+                   AddGoto(30)};
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Root));
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  assert(treeLabelCount(Tree, RootId, 30) == 0);
+  assert(treeBlockCount(Tree, RootId, 30) == 1);
+  assert(treeGotoTargetCount(Tree, RootId, 30) == 1);
+  assert(treeLabelCount(Tree, RootId, 50) == 1);
+  assert(treeLabelCount(Tree, RootId, 98) == 1);
+}
+
+void testCleanupGotoDiamondIgnoresOrphanAndCfgOnlyTargets() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {30, 50}));
+  Cfg.addBlock(block(30, {99}));
+  Cfg.addBlock(block(50, {99}));
+  Cfg.addBlock(block(98, {99}));
+  Cfg.addBlock(block(99, {}));
+
+  StructuredTree Tree;
+  auto AddLabel = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Label;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddBasicBlock = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::BasicBlock;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddGoto = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Goto;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Then = AddGoto(98);
+  IfNode.Else = AddGoto(50);
+  NodeId IfId = Tree.addNode(std::move(IfNode));
+
+  // Neither the orphan Goto(30) nor the CFG-only Branch successor 30 is
+  // reachable from RootId, so neither may block the fold.
+  (void)AddGoto(30);
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {IfId,          AddLabel(30),     AddBasicBlock(30),
+                   AddLabel(50),  AddBasicBlock(50), AddGoto(99),
+                   AddLabel(98),  AddBasicBlock(98), AddLabel(99),
+                   AddBasicBlock(99)};
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Root));
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  assert(treeKindCount(Tree, RootId, StructuredNodeKind::Goto) == 0);
+  assert(treeLabelCount(Tree, RootId, 30) == 0);
+  assert(treeBlockCount(Tree, RootId, 30) == 0);
+  assert(treeLabelCount(Tree, RootId, 50) == 0);
+  assert(treeLabelCount(Tree, RootId, 98) == 0);
+  assert(treeBlockCount(Tree, RootId, 50) == 1);
+  assert(treeBlockCount(Tree, RootId, 98) == 1);
+}
+
+void testCleanupGotoDiamondRejectsFallbackImplicitDroppedTarget() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {30, 99}));
+  Cfg.addBlock(block(30, {99}));
+  Cfg.addBlock(block(50, {99}));
+  Cfg.addBlock(block(98, {99}));
+  Cfg.addBlock(block(99, {}));
+
+  StructuredTree Tree;
+  auto AddLabel = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Label;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddBasicBlock = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::BasicBlock;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddGoto = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Goto;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+
+  // A fallback If renders its implicit CFG successors as direct gotos. Its
+  // first successor is 30, so dropping label 30 from the diamond prefix would
+  // leave that rendered goto undeclared.
+  StructuredNode FallbackIf;
+  FallbackIf.Kind = StructuredNodeKind::If;
+  FallbackIf.Block = 0;
+  FallbackIf.Condition = PayloadRef{1};
+  NodeId FallbackIfId = Tree.addNode(std::move(FallbackIf));
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Then = AddGoto(98);
+  IfNode.Else = AddGoto(50);
+  NodeId IfId = Tree.addNode(std::move(IfNode));
+
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {FallbackIfId, IfId,          AddLabel(30),
+                   AddBasicBlock(30), AddLabel(50), AddBasicBlock(50),
+                   AddGoto(99),       AddLabel(98), AddBasicBlock(98),
+                   AddLabel(99),      AddBasicBlock(99)};
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Root));
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  assert(treeLabelCount(Tree, RootId, 30) == 1);
+  assert(treeBlockCount(Tree, RootId, 30) == 1);
+  assert(treeLabelCount(Tree, RootId, 50) == 1);
+  assert(treeGotoTargetCount(Tree, RootId, 50) == 1);
+  assert(treeLabelCount(Tree, RootId, 98) == 1);
+  assert(treeGotoTargetCount(Tree, RootId, 98) == 1);
+}
+
+void testCleanupGotoDiamondCountsSharedDagSubtreeReferences() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {}));
+  Cfg.addBlock(block(50, {99}));
+  Cfg.addBlock(block(98, {99}));
+  Cfg.addBlock(block(99, {}));
+
+  StructuredTree Tree;
+  auto AddLabel = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Label;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddBasicBlock = [&](BlockId Block) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::BasicBlock;
+    Node.Block = Block;
+    return Tree.addNode(std::move(Node));
+  };
+  auto AddGoto = [&](BlockId Target) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::Goto;
+    Node.Target = Target;
+    return Tree.addNode(std::move(Node));
+  };
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Then = AddGoto(98);
+  IfNode.Else = AddGoto(50);
+  NodeId IfId = Tree.addNode(std::move(IfNode));
+
+  // The same If subtree is additionally shared by both branches of a trailing
+  // If, so it is rendered three times from RootId. Every occurrence
+  // contributes references to blocks 50/98, so the diamond must not fold.
+  StructuredNode SharedIf;
+  SharedIf.Kind = StructuredNodeKind::If;
+  SharedIf.Then = IfId;
+  SharedIf.Else = IfId;
+  NodeId SharedIfId = Tree.addNode(std::move(SharedIf));
+
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+  Root.Children = {IfId,          AddLabel(30),     AddBasicBlock(30),
+                   AddLabel(50),  AddBasicBlock(50), AddGoto(99),
+                   AddLabel(98),  AddBasicBlock(98), AddLabel(99),
+                   AddBasicBlock(99), SharedIfId};
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Root));
+
+  NodeId RootId = finalizeInjectedRoot(Cfg, Tree, PrebuiltRoot);
+  assert(RootId != InvalidNodeId);
+  assert(treeKindCount(Tree, RootId, StructuredNodeKind::If) == 4);
+  assert(treeGotoTargetCount(Tree, RootId, 50) == 3);
+  assert(treeGotoTargetCount(Tree, RootId, 98) == 3);
+  assert(treeLabelCount(Tree, RootId, 50) == 1);
+  assert(treeLabelCount(Tree, RootId, 98) == 1);
 }
 
 void testGotoStructurerOverlayFallthroughSyntheticAndChildBlocks() {

@@ -356,6 +356,12 @@ void testLoopSwitchInlineRejectsOuterLoopBreak();
 void testLoopSwitchInlineRejectsLabelAfterAllBreakSwitch();
 void testLoopSwitchInlineRejectsExitBlockWithoutTerminal();
 void testLoopSwitchInlineReallocatesTreeNodesSafely();
+void testCleanupGotoDiamondKeepsTargetedLabelInDroppedPrefix();
+void testCleanupGotoDiamondFoldsWithoutExternalTarget();
+void testCleanupGotoDiamondKeepsTargetedSyntheticBasicBlockInDroppedPrefix();
+void testCleanupGotoDiamondIgnoresOrphanAndCfgOnlyTargets();
+void testCleanupGotoDiamondRejectsFallbackImplicitDroppedTarget();
+void testCleanupGotoDiamondCountsSharedDagSubtreeReferences();
 void testGotoStructurerOverlayFallthroughSyntheticAndChildBlocks();
 
 int main() {
@@ -712,6 +718,12 @@ int main() {
   testLoopSwitchInlineRejectsLabelAfterAllBreakSwitch();
   testLoopSwitchInlineRejectsExitBlockWithoutTerminal();
   testLoopSwitchInlineReallocatesTreeNodesSafely();
+  testCleanupGotoDiamondKeepsTargetedLabelInDroppedPrefix();
+  testCleanupGotoDiamondFoldsWithoutExternalTarget();
+  testCleanupGotoDiamondKeepsTargetedSyntheticBasicBlockInDroppedPrefix();
+  testCleanupGotoDiamondIgnoresOrphanAndCfgOnlyTargets();
+  testCleanupGotoDiamondRejectsFallbackImplicitDroppedTarget();
+  testCleanupGotoDiamondCountsSharedDagSubtreeReferences();
   testGotoStructurerOverlayFallthroughSyntheticAndChildBlocks();
   return 0;
 }
