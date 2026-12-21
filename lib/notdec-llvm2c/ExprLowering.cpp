@@ -237,7 +237,7 @@ convertOp(llvm::Instruction::BinaryOps op) {
   case llvm::Instruction::LShr:
     return clang::BO_Shr;
   case llvm::Instruction::AShr:
-    return clang::BO_Shl;
+    return clang::BO_Shr;
 
   case llvm::Instruction::And:
     return clang::BO_And;
@@ -260,9 +260,54 @@ clang::DeclRefExpr *makeDeclRefExpr(clang::ValueDecl *D,
       clang::VK_LValue);
   return DR;
 }
+
+// makeSigned/makeUnsigned 只处理部分 BuiltinType 和 BitIntType；bool、枚举
+// 以及 char8_t/char16_t 等未覆盖的 Builtin 类型传入会触发 llvm_unreachable。
+// 这里先判断目标类型是否在安全转换集合内，避免后续符号翻转崩溃。
+static bool canFlipIntegerSignedness(clang::QualType Ty) {
+  if (Ty.isNull() || Ty->isBooleanType() || Ty->isEnumeralType()) {
+    return false;
+  }
+  const clang::QualType Canon = Ty->getCanonicalTypeInternal();
+  if (llvm::isa<clang::BitIntType>(Canon)) {
+    return true;
+  }
+  const auto *BT = llvm::dyn_cast<clang::BuiltinType>(Canon);
+  if (BT == nullptr) {
+    return false;
+  }
+  switch (BT->getKind()) {
+  // TB.makeSigned 支持的 unsigned BuiltinType。
+  case clang::BuiltinType::WChar_U:
+  case clang::BuiltinType::Char_U:
+  case clang::BuiltinType::UChar:
+  case clang::BuiltinType::UShort:
+  case clang::BuiltinType::UInt:
+  case clang::BuiltinType::ULong:
+  case clang::BuiltinType::ULongLong:
+  case clang::BuiltinType::UInt128:
+  // TB.makeUnsigned 支持的 signed BuiltinType。
+  case clang::BuiltinType::WChar_S:
+  case clang::BuiltinType::Char_S:
+  case clang::BuiltinType::SChar:
+  case clang::BuiltinType::Short:
+  case clang::BuiltinType::Int:
+  case clang::BuiltinType::Long:
+  case clang::BuiltinType::LongLong:
+  case clang::BuiltinType::Int128:
+    return true;
+  default:
+    return false;
+  }
+}
+
 clang::Expr *castSigned(clang::ASTContext &Ctx, TypeBuilder &TB,
                         clang::Expr *E) {
-  if (E->getType()->isUnsignedIntegerType()) {
+  if (E == nullptr) {
+    return nullptr;
+  }
+  if (E->getType()->isUnsignedIntegerType() &&
+      canFlipIntegerSignedness(E->getType())) {
     auto ty = TB.makeSigned(Ctx, E->getType());
     return createCStyleCastExpr(Ctx, ty, clang::VK_PRValue,
                                 clang::CK_IntegralCast, E);
@@ -271,7 +316,11 @@ clang::Expr *castSigned(clang::ASTContext &Ctx, TypeBuilder &TB,
 }
 clang::Expr *castUnsigned(clang::ASTContext &Ctx, TypeBuilder &TB,
                           clang::Expr *E) {
-  if (E->getType()->isSignedIntegerType()) {
+  if (E == nullptr) {
+    return nullptr;
+  }
+  if (E->getType()->isSignedIntegerType() &&
+      canFlipIntegerSignedness(E->getType())) {
     auto ty = TB.makeUnsigned(Ctx, E->getType());
     return createCStyleCastExpr(Ctx, ty, clang::VK_PRValue,
                                 clang::CK_IntegralCast, E);
@@ -434,6 +483,7 @@ clang::Expr *handleCmp(clang::ASTContext &Ctx, TypeBuilder &TB, ExprBuilder &EB,
                              clang::VK_PRValue);
   return cmp;
 }
+
 clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
                           TypeBuilder &TB, llvm::Instruction::BinaryOps OpCode,
                           llvm::User &Result, llvm::Value *L, llvm::Value *R,
@@ -458,17 +508,6 @@ clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
         rhs->getType()->isIntegerType()) {
       return TB.ptrAdd(lhs, rhs);
     }
-  }
-
-  if (cv == Signed || cv == Arithmetic) {
-    lhs = castSigned(Ctx, TB, lhs);
-  } else if (cv == Unsigned || cv == Logical) {
-    lhs = castUnsigned(Ctx, TB, lhs);
-  }
-  if (cv == Signed) {
-    rhs = castSigned(Ctx, TB, rhs);
-  } else if (cv == Unsigned) {
-    rhs = castUnsigned(Ctx, TB, rhs);
   }
 
   // handle logical and/or
@@ -509,8 +548,36 @@ clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
       ArithTy = Ctx.getIntTypeForBitwidth(64, 0);
     }
   }
-  lhs = TB.checkCast(lhs, ArithTy);
-  rhs = TB.checkCast(rhs, ArithTy);
+  // 符号性必须在 checkCast 之后仍然保留：AShr/SDiv/SRem 需要 signed 操作数，
+  // LShr/UDiv/URem 需要 unsigned 操作数。若两边都 checkCast 到同一个
+  // ArithTy，ExpectedTy 的符号性会把前面 castSigned/castUnsigned 的效果覆盖
+  // 掉（例如 unsigned ExpectedTy 下 AShr 退化成逻辑右移）。因此基于
+  // ArithTy 分别计算左右操作数的目标类型，再各自 checkCast。
+  clang::QualType LhsArithTy = ArithTy;
+  clang::QualType RhsArithTy = ArithTy;
+  if (!IsFloatOp) {
+    const bool LhsCanFlip =
+        !LhsArithTy->isBooleanType() && !LhsArithTy->isEnumeralType() &&
+        canFlipIntegerSignedness(LhsArithTy);
+    const bool RhsCanFlip =
+        !RhsArithTy->isBooleanType() && !RhsArithTy->isEnumeralType() &&
+        canFlipIntegerSignedness(RhsArithTy);
+    if ((cv == Signed || cv == Arithmetic) && LhsCanFlip &&
+        LhsArithTy->isUnsignedIntegerType()) {
+      LhsArithTy = TB.makeSigned(Ctx, LhsArithTy);
+    } else if ((cv == Unsigned || cv == Logical) && LhsCanFlip &&
+               LhsArithTy->isSignedIntegerType()) {
+      LhsArithTy = TB.makeUnsigned(Ctx, LhsArithTy);
+    }
+    if (cv == Signed && RhsCanFlip && RhsArithTy->isUnsignedIntegerType()) {
+      RhsArithTy = TB.makeSigned(Ctx, RhsArithTy);
+    } else if (cv == Unsigned && RhsCanFlip &&
+               RhsArithTy->isSignedIntegerType()) {
+      RhsArithTy = TB.makeUnsigned(Ctx, RhsArithTy);
+    }
+  }
+  lhs = TB.checkCast(lhs, LhsArithTy);
+  rhs = TB.checkCast(rhs, RhsArithTy);
   // for normal arithmetic addition, use lhs's type.
   clang::Expr *binop = createBinaryOperator(Ctx, lhs, rhs, *op,
                                             lhs->getType(), clang::VK_PRValue);

@@ -295,6 +295,7 @@ public:
       switch (BT->getKind()) {
       case clang::BuiltinType::WChar_U:
         return Ctx.getSignedWCharType();
+      case clang::BuiltinType::Char_U:
       case clang::BuiltinType::UChar:
         return Ctx.SignedCharTy;
       case clang::BuiltinType::UShort:
