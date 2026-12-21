@@ -165,6 +165,24 @@ clang::Expr *tryStructuralGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
       const uint64_t IndexNum = IL->getValue().getZExtValue();
       clang::RecordDecl *Decl = RecordTy->getDecl();
       Decl = Decl->getDefinition() != nullptr ? Decl->getDefinition() : Decl;
+      // union 的字段都从偏移 0 解释，不能按 IR struct 元素序号映射到字段；
+      // 带合成前导 padding / 匿名 wrapper implicit 字段的 recovered record
+      // 的 C 字段序号也与 IR struct 序号错位，统一退回字节偏移 GEP。
+      if (Decl->getTagKind() == clang::TagTypeKind::Union) {
+        Why = "record is a union; using byte-offset GEP";
+        return nullptr;
+      }
+      const bool IsRecovered =
+          TB.CT != nullptr && TB.CT->isRecoveredRecord(Decl);
+      if (IsRecovered) {
+        auto FirstField = Decl->field_begin();
+        if (FirstField == Decl->field_end() || FirstField->isImplicit() ||
+            !TB.CT->isMappedField(*FirstField) ||
+            TB.CT->isSyntheticField(*FirstField)) {
+          Why = "record has a synthetic leading field; using byte-offset GEP";
+          return nullptr;
+        }
+      }
       if (IndexNum >= Decl->getNumFields() ||
           IndexNum >= IRStruct->getNumElements()) {
         Why = "struct field index is out of range";
@@ -174,8 +192,9 @@ clang::Expr *tryStructuralGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
       auto FieldIt = Decl->field_begin();
       std::advance(FieldIt, IndexNum);
       TargetField = *FieldIt;
-      if (TargetField == nullptr) {
-        Why = "struct field index does not resolve to a field";
+      if (TargetField == nullptr || TargetField->isImplicit() ||
+          (IsRecovered && TB.CT->isSyntheticField(TargetField))) {
+        Why = "struct field index resolves to a synthetic/implicit field";
         return nullptr;
       }
       auto CTSize = ClangSize(TargetField->getType());

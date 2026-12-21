@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "ASTManager.h"
 #include "Interface.h"
@@ -66,6 +67,20 @@ class ClangTypeResult {
   bool isCyclicByValueField(const ast::FieldDecl &Field);
   ast::TypedDecl *getDirectAggregateFieldValueDecl(HType *StorageTy);
   std::string formatAggregateDeclType(ast::TypedDecl *Decl);
+  // C11 匿名 struct/union 成员会提升到外层 record 作用域。这里返回 union
+  // 实际可访问的字段及其恢复偏移：普通成员，以及匿名包装 struct 内的实际
+  // 成员（跳过 implicit 承载字段和包装 padding 字段）。偏移来自 FieldDeclMap，
+  // 用于区分位于 union 基址（Start == 0）的可访问成员与带前导 padding 的
+  // 非零偏移成员。
+  struct UnionAccessibleField {
+    clang::FieldDecl *Field;
+    int64_t Start;
+  };
+  std::vector<UnionAccessibleField>
+  getUnionAccessibleFields(clang::RecordDecl *Decl);
+  // 为 C 布局合成、不对应恢复 HType 真实字段的成员（前导 padding、匿名包装
+  // 承载 implicit 字段等）。consumer 按字段遍历时需跳过或安全降级。
+  std::set<const clang::FieldDecl *> SyntheticFields;
 
   // map from struct/union decl to its users
   std::map<ast::TypedDecl *, std::set<ast::TypedDecl *>> DeclUsage;
@@ -152,6 +167,12 @@ public:
     }
     return It->second;
   }
+  // 判断 clang record 是否来自恢复的 HType 结果（定义已登记到 DeclMap）。
+  bool isRecoveredRecord(const clang::RecordDecl *Decl) const;
+  // FieldDecl 是否对应一个真实的 HType 字段。
+  bool isMappedField(const clang::FieldDecl *Field) const;
+  // 是否为 convertStruct/convertUnion 为维持 C 布局插入的合成字段。
+  bool isSyntheticField(const clang::FieldDecl *Field) const;
 };
 
 std::optional<int64_t> getIntValue(clang::Expr *Index);

@@ -23,11 +23,14 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <variant>
 
 #include <unistd.h>
 
 #include <clang/AST/ASTContext.h>
+#include <clang/AST/Attr.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/PrettyPrinter.h>
@@ -42,11 +45,19 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Triple.h>
+
+namespace notdec::llvm2c {
+clang::Expr *tryStructuralGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
+                              clang::Expr *Val, llvm::GEPOperator &I,
+                              llvm::ArrayRef<clang::Expr *> Indexes,
+                              std::string &Why);
+}
 
 namespace {
 
@@ -55,6 +66,12 @@ using notdec::ast::FieldDecl;
 using notdec::ast::HType;
 using notdec::ast::HTypeContext;
 using notdec::ast::RecordDecl;
+
+struct TestExprBuilder : llvm2c::ExprBuilder {
+  using llvm2c::ExprBuilder::ExprBuilder;
+  using llvm2c::ExprBuilder::getUndef;
+  using llvm2c::ExprBuilder::visitConstant;
+};
 
 constexpr const char *ClangPath = "/sn640/NotDec/llvm-22.1.0.obj/bin/clang";
 
@@ -66,10 +83,23 @@ void check(const char *What, bool Cond, const std::string &Dump = "") {
     if (!Dump.empty()) {
       llvm::errs() << "----- output -----\n" << Dump << "\n------------------\n";
     }
+    throw std::runtime_error(std::string("check failed: ") + What);
   }
-  assert(Cond && What);
   ++Passed;
 }
+
+// RAII 清理临时 C 文件；配合 check 抛异常，在断言失败栈展开时也会删除文件。
+struct ScopedTempFile {
+  std::string Path;
+  explicit ScopedTempFile(std::string P) : Path(std::move(P)) {}
+  ~ScopedTempFile() {
+    if (!Path.empty()) {
+      std::remove(Path.c_str());
+    }
+  }
+  ScopedTempFile(const ScopedTempFile &) = delete;
+  ScopedTempFile &operator=(const ScopedTempFile &) = delete;
+};
 
 bool contains(const std::string &Haystack, const char *Needle) {
   return Haystack.find(Needle) != std::string::npos;
@@ -244,8 +274,9 @@ void testDecompileIntToPtrFoldsToGlobals() {
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
-  std::string Path = "/tmp/notdec-memory-decl-globals-test-" +
-                     std::to_string(::getpid()) + ".c";
+  ScopedTempFile Temp("/tmp/notdec-memory-decl-globals-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
   llvm::raw_fd_ostream Out(Path, EC);
   assert(!EC && "cannot open output C file");
 
@@ -274,7 +305,6 @@ void testDecompileIntToPtrFoldsToGlobals() {
             !contains(C, "41040L"));
   check("generated C passes LLVM 22 clang -fsyntax-only",
         clangSyntaxOk(Path));
-  std::remove(Path.c_str());
 }
 
 void testCallConstantIntPointerArgResolvesGlobals() {
@@ -335,8 +365,9 @@ void testCallConstantIntPointerArgResolvesGlobals() {
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
-  std::string Path = "/tmp/notdec-memory-decl-call-globals-test-" +
-                     std::to_string(::getpid()) + ".c";
+  ScopedTempFile Temp("/tmp/notdec-memory-decl-call-globals-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
   llvm::raw_fd_ostream Out(Path, EC);
   assert(!EC && "cannot open output C file");
 
@@ -373,7 +404,6 @@ void testCallConstantIntPointerArgResolvesGlobals() {
             !contains(FunctionBody, "41040L"));
   check("call-globals generated C passes LLVM 22 clang -fsyntax-only",
         clangSyntaxOk(Path));
-  std::remove(Path.c_str());
 }
 
 void testGlobalVariableDeclUnwrapsStoragePointer() {
@@ -461,8 +491,9 @@ void testGlobalVariableDeclUnwrapsStoragePointer() {
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
-  std::string Path = "/tmp/notdec-memory-decl-external-globals-test-" +
-                     std::to_string(::getpid()) + ".c";
+  ScopedTempFile Temp("/tmp/notdec-memory-decl-external-globals-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
   llvm::raw_fd_ostream Out(Path, EC);
   assert(!EC && "cannot open output C file");
 
@@ -496,7 +527,574 @@ void testGlobalVariableDeclUnwrapsStoragePointer() {
         contains(C, "int g = 42;") && !contains(C, "int *g = 42"));
   check("external-globals generated C passes LLVM 22 clang -fsyntax-only",
         clangSyntaxOk(Path));
-  std::remove(Path.c_str());
+}
+
+void testLayoutPaddingAndUnionWrappers() {
+  std::error_code EC;
+  llvm::raw_fd_ostream Dummy{"/dev/null", EC};
+  std::shared_ptr<clang::ASTUnit> AST{
+      llvm2c::buildAST("layout-padding-union-test.c",
+                       "x86_64-unknown-linux-gnu")
+          .release()};
+  auto AM = std::make_shared<llvm2c::ASTManager>(Dummy, AST);
+  auto Result = std::make_shared<llvm2c::HTypeResult>();
+  Result->HTCtx = std::make_shared<HTypeContext>();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *I8 = HTCtx->getIntegerType(false, 8, false);
+  auto *I32 = HTCtx->getIntegerType(false, 32, false);
+  auto *U64 = HTCtx->getIntegerType(false, 64, true);
+  auto *VoidPtr = HTCtx->getPointerType(false, 64, nullptr);
+
+  auto AddCommentedField = [](RecordDecl *Decl, int64_t Start, int64_t Size,
+                              HType *Ty, const char *Name) {
+    FieldDecl F;
+    F.R.Start = Start;
+    F.R.Size = Size;
+    F.Type = Ty;
+    F.Name = Name;
+    F.Comment = "at offset: " + std::to_string(Start);
+    Decl->addField(F);
+  };
+
+  // 非零起始偏移 struct：8200..8240。
+  auto *AlignedRD = RecordDecl::Create(*HTCtx, "struct_8200");
+  AddCommentedField(AlignedRD, 8200, 8, VoidPtr, "field_a");
+  AddCommentedField(AlignedRD, 8208, 8, U64, "field_b");
+
+  // 与已有字段名冲突时，前导 padding 名需要递增避让。
+  auto *CollisionRD = RecordDecl::Create(*HTCtx, "struct_collision");
+  AddCommentedField(CollisionRD, 8200, 8, VoidPtr, "leading_padding_0");
+  AddCommentedField(CollisionRD, 8208, 8, U64, "field_b");
+
+  // 负起始偏移不做无符号溢出：不插入前导 padding。
+  auto *NegativeRD = RecordDecl::Create(*HTCtx, "struct_negative");
+  AddCommentedField(NegativeRD, -1, 4, I32, "field_neg");
+
+  // MinStart=8204 且字段是 8B 指针对齐不足：需要 packed 才能保持 offset 8204。
+  auto *PackedRD = RecordDecl::Create(*HTCtx, "struct_packed");
+  AddCommentedField(PackedRD, 8204, 8, VoidPtr, "field_ptr");
+
+  // union：0/1/4 多个非零偏移成员；已有成员名 padding_0 必须避让，
+  // 且 offset=4 的 8 字节指针成员需要 packed 才能保持 offsetof == 4。
+  auto *UD = notdec::ast::UnionDecl::Create(*HTCtx, "union_layout");
+  auto AddMember = [&](int64_t Start, int64_t Size, HType *Ty,
+                       const char *Name) {
+    FieldDecl M;
+    M.R.Start = Start;
+    M.R.Size = Size;
+    M.Type = Ty;
+    M.Name = Name;
+    M.Comment = "at offset: " + std::to_string(Start);
+    UD->addMember(M);
+  };
+  AddMember(0, 4, I32, "padding_0");
+  AddMember(0, 4, I32, "field_zero");
+  AddMember(1, 1, I8, "field_one");
+  AddMember(4, 4, I32, "field_four");
+  AddMember(4, 8, VoidPtr, "field_ptr4");
+
+  auto CTR = std::make_shared<llvm2c::ClangTypeResult>(Result, AM);
+  CTR->defineDecls();
+
+  auto *AlignedCDecl = static_cast<clang::RecordDecl *>(
+      HTCtx->getDecl("struct_8200")->getASTDecl());
+  check("struct with min offset 8200 gets leading padding field first",
+        AlignedCDecl->getNumFields() == 3 &&
+            (*AlignedCDecl->field_begin())->getNameAsString() ==
+                "leading_padding_0");
+  auto PadTy = (*AlignedCDecl->field_begin())->getType();
+  auto *PadArray = llvm::dyn_cast<clang::ConstantArrayType>(
+      PadTy->getAsArrayTypeUnsafe());
+  check("leading padding is char[8200]",
+        PadArray != nullptr &&
+            PadArray->getElementType() == AM->getASTContext().CharTy &&
+            PadArray->getSize().getZExtValue() == 8200);
+  check("aligned struct does not need packed attribute",
+        !AlignedCDecl->hasAttr<clang::PackedAttr>());
+
+  auto *PackedCDecl = static_cast<clang::RecordDecl *>(
+      HTCtx->getDecl("struct_packed")->getASTDecl());
+  check("misaligned struct with min offset 8204 gets packed attribute",
+        PackedCDecl->hasAttr<clang::PackedAttr>());
+
+  auto *NegativeCDecl = static_cast<clang::RecordDecl *>(
+      HTCtx->getDecl("struct_negative")->getASTDecl());
+  check("negative min offset does not insert leading padding",
+        NegativeCDecl->getNumFields() == 1 &&
+            (*NegativeCDecl->field_begin())->getNameAsString() == "field_neg");
+
+  std::string Out;
+  llvm::raw_string_ostream OS(Out);
+  llvm2c::DeclPrinter DP(OS, AM->getASTContext().getPrintingPolicy(),
+                         AM->getASTContext(), 0, llvm2c::MyPrintingPolicy(),
+                         CTR);
+  AM->print(DP, false);
+  OS.flush();
+
+  check("struct_8200 prints char leading_padding_0[8200]",
+        contains(Out, "char leading_padding_0[8200]"), Out);
+  check("struct_collision avoids existing field name",
+        contains(Out, "char leading_padding_1[8200]"), Out);
+  check("packed struct prints packed attribute before tag name",
+        contains(Out, "struct __attribute__((packed)) struct_packed {"), Out);
+  check("struct_negative has no leading padding",
+        Out.find("struct struct_negative {") != std::string::npos &&
+            Out.substr(Out.find("struct struct_negative {"),
+                       Out.find("};", Out.find("struct struct_negative {")) -
+                           Out.find("struct struct_negative {"))
+                    .find("leading_padding") == std::string::npos,
+        Out);
+
+  check("union prints unique padding names across anonymous structs",
+        contains(Out, "char padding_1[1]") &&
+            contains(Out, "char padding_2[4]") &&
+            contains(Out, "char padding_3[4]"),
+        Out);
+  check("union wrapper preserves member comments",
+        contains(Out, "field_four /* at offset: 4 */") &&
+            contains(Out, "field_ptr4 /* at offset: 4 */"),
+        Out);
+  check("misaligned pointer wrapper gets packed attribute",
+        contains(Out, "struct __attribute__((packed)) {"), Out);
+
+  ScopedTempFile Temp("/tmp/notdec-layout-padding-union-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
+  {
+    std::ofstream File(Path);
+    File << Out;
+    File << "\n_Static_assert(__builtin_offsetof(union union_layout, padding_0) == 0, \"padding_0\");\n";
+    File << "_Static_assert(__builtin_offsetof(union union_layout, field_zero) == 0, \"field_zero\");\n";
+    File << "_Static_assert(__builtin_offsetof(union union_layout, field_one) == 1, \"field_one\");\n";
+    File << "_Static_assert(__builtin_offsetof(union union_layout, field_four) == 4, \"field_four\");\n";
+    File << "_Static_assert(__builtin_offsetof(union union_layout, field_ptr4) == 4, \"field_ptr4\");\n";
+    File << "_Static_assert(__builtin_offsetof(struct struct_8200, field_a) == 8200, \"field_a\");\n";
+    File << "_Static_assert(__builtin_offsetof(struct struct_8200, field_b) == 8208, \"field_b\");\n";
+    File << "_Static_assert(__builtin_offsetof(struct struct_packed, field_ptr) == 8204, \"field_ptr\");\n";
+  }
+  check("layout padding/union output passes LLVM 22 clang -fsyntax-only",
+        clangSyntaxOk(Path));
+
+  // isMemory=true 不插入前导 padding。
+  {
+    std::error_code EC2;
+    llvm::raw_fd_ostream Dummy2{"/dev/null", EC2};
+    std::shared_ptr<clang::ASTUnit> AST2{
+        llvm2c::buildAST("layout-padding-memory-test.c",
+                         "x86_64-unknown-linux-gnu")
+            .release()};
+    auto AM2 = std::make_shared<llvm2c::ASTManager>(Dummy2, AST2);
+    auto Result2 = std::make_shared<llvm2c::HTypeResult>();
+    Result2->HTCtx = std::make_shared<HTypeContext>();
+    auto *HTCtx2 = Result2->HTCtx.get();
+    auto *I32Mem = HTCtx2->getIntegerType(false, 32, false);
+    auto *MemRD = RecordDecl::Create(*HTCtx2, "mem_layout");
+    AddCommentedField(MemRD, 8200, 4, I32Mem, "field_mem");
+    auto CTR2 = std::make_shared<llvm2c::ClangTypeResult>(Result2, AM2);
+    auto *MemCDecl = CTR2->convertStruct(MemRD, /*isMemory=*/true);
+    check("isMemory=true keeps original fields without leading padding",
+          MemCDecl->getNumFields() == 1 &&
+              (*MemCDecl->field_begin())->getNameAsString() == "field_mem");
+  }
+}
+
+void testUnionOffsetAccessSemantics() {
+  std::error_code EC;
+  llvm::raw_fd_ostream Dummy{"/dev/null", EC};
+  std::shared_ptr<clang::ASTUnit> AST{
+      llvm2c::buildAST("union-offset-access-test.c",
+                       "x86_64-unknown-linux-gnu")
+          .release()};
+  auto AM = std::make_shared<llvm2c::ASTManager>(Dummy, AST);
+  auto Result = std::make_shared<llvm2c::HTypeResult>();
+  Result->HTCtx = std::make_shared<HTypeContext>();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *I32 = HTCtx->getIntegerType(false, 32, false);
+
+  auto AddMember = [](notdec::ast::UnionDecl *UD, int64_t Start, int64_t Size,
+                      HType *Ty, const char *Name) {
+    FieldDecl M;
+    M.R.Start = Start;
+    M.R.Size = Size;
+    M.Type = Ty;
+    M.Name = Name;
+    M.Comment = "at offset: " + std::to_string(Start);
+    UD->addMember(M);
+  };
+
+  // 只有非零偏移成员；以及首个成员 Start=4、次成员 Start=0（panel 排序
+  // 会把 Start=4 成员排在前面，正是 Blocker 1/2/3 的触发条件）。
+  auto *HiOnly = notdec::ast::UnionDecl::Create(*HTCtx, "union_hi_only");
+  AddMember(HiOnly, 4, 4, I32, "field_hi");
+  auto *LateZero = notdec::ast::UnionDecl::Create(*HTCtx, "union_late_zero");
+  AddMember(LateZero, 4, 4, I32, "field_hi");
+  AddMember(LateZero, 0, 4, I32, "field_lo");
+
+  auto CTR = std::make_shared<llvm2c::ClangTypeResult>(Result, AM);
+  CTR->defineDecls();
+  auto &Ctx = AM->getASTContext();
+
+  auto UnionType = [&](const char *Name) -> clang::QualType {
+    auto *TD = static_cast<const clang::TypeDecl *>(
+        HTCtx->getDecl(Name)->getASTDecl());
+    return Ctx.getTypeDeclType(TD);
+  };
+  auto MakeVar = [&](const char *Name, clang::QualType Ty) -> clang::VarDecl * {
+    auto *VD = clang::VarDecl::Create(
+        Ctx, AM->getGlobalDefinitions(), clang::SourceLocation(),
+        clang::SourceLocation(), &Ctx.Idents.get(Name), Ty, nullptr,
+        clang::SC_None);
+    AM->getGlobalDefinitions()->addDecl(VD);
+    return VD;
+  };
+
+  clang::QualType HiTy = UnionType("union_hi_only");
+  clang::QualType LateTy = UnionType("union_late_zero");
+  auto *PHiVar = MakeVar("p_hi", Ctx.getPointerType(HiTy));
+  auto *PLateVar = MakeVar("p_late", Ctx.getPointerType(LateTy));
+  clang::Expr *PHi = llvm2c::makeDeclRefExpr(PHiVar);
+  clang::Expr *PLate = llvm2c::makeDeclRefExpr(PLateVar);
+  clang::QualType IntPtrTy = Ctx.getPointerType(Ctx.IntTy);
+  auto *Offset4 = clang::IntegerLiteral::Create(
+      Ctx, llvm::APInt(32, 4, false), Ctx.IntTy, clang::SourceLocation());
+
+  // union_hi_only：所有可访问成员 Start=4，任何零偏移视图都必须被拒绝。
+  check("union with only Start>0 members yields no tryAddZero views",
+        CTR->tryAddZero(PHi).empty());
+  check("gepCast pointer branch skips Start>0 union members",
+        CTR->gepCast(PHi, IntPtrTy) == nullptr);
+  check("gepCast record branch skips Start>0 union members",
+        CTR->gepCast(llvm2c::deref(Ctx, PHi), Ctx.IntTy) == nullptr);
+  check("tryHandlePtrAdd skips Start>0 union members",
+        CTR->tryHandlePtrAdd(PHi, Offset4) == nullptr);
+  clang::Expr *HiAdd = CTR->handlePtrAdd(PHi, Offset4);
+  std::string HiAddText = HiAdd ? printExpr(Ctx, HiAdd) : std::string();
+  check("handlePtrAdd falls back to char* byte offset for all-nonzero union",
+        HiAdd != nullptr && contains(HiAddText, "(char *)") &&
+            contains(HiAddText, "+ 4") && !contains(HiAddText, "field_hi"),
+        HiAddText);
+
+  // union_late_zero：首个可访问成员是 Start=4，仍必须选 Start=0 的 field_lo。
+  auto LateZeros = CTR->tryAddZero(PLate);
+  std::string LateZeroText;
+  for (clang::Expr *E : LateZeros) {
+    if (!LateZeroText.empty())
+      LateZeroText += "; ";
+    LateZeroText += printExpr(Ctx, E);
+  }
+  check("tryAddZero selects only Start==0 member of union_late_zero",
+        !LateZeros.empty() && contains(LateZeroText, "field_lo") &&
+            !contains(LateZeroText, "field_hi"),
+        LateZeroText);
+  clang::Expr *LatePtrCast = CTR->gepCast(PLate, IntPtrTy);
+  std::string LatePtrCastText =
+      LatePtrCast ? printExpr(Ctx, LatePtrCast) : std::string();
+  check("gepCast pointer branch selects Start==0 member",
+        LatePtrCast != nullptr && contains(LatePtrCastText, "field_lo") &&
+            !contains(LatePtrCastText, "field_hi"),
+        LatePtrCastText);
+  clang::Expr *LateRecordCast =
+      CTR->gepCast(llvm2c::deref(Ctx, PLate), Ctx.IntTy);
+  std::string LateRecordCastText =
+      LateRecordCast ? printExpr(Ctx, LateRecordCast) : std::string();
+  check("gepCast record branch selects Start==0 member",
+        LateRecordCast != nullptr &&
+            contains(LateRecordCastText, "field_lo") &&
+            !contains(LateRecordCastText, "field_hi"),
+        LateRecordCastText);
+  clang::Expr *LatePtrAdd = CTR->tryHandlePtrAdd(PLate, Offset4);
+  std::string LatePtrAddText =
+      LatePtrAdd ? printExpr(Ctx, LatePtrAdd) : std::string();
+  check("tryHandlePtrAdd selects Start==0 member without double offset",
+        LatePtrAdd != nullptr && contains(LatePtrAddText, "field_lo") &&
+            !contains(LatePtrAddText, "field_hi"),
+        LatePtrAddText);
+
+  std::unique_ptr<notdec::BytesManager> Bytes =
+      notdec::BytesManager::fromOneString(
+          std::string("\x01\x00\x00\x00\xaa\xbb\xcc\xdd", 8));
+  std::variant<clang::QualType, clang::ValueDecl *> HiInput = HiTy;
+  clang::Expr *HiInit = CTR->decodeInitializer(HiInput, *Bytes);
+  std::string HiInitText = HiInit ? printExpr(Ctx, HiInit) : std::string();
+  check("decodeInitializer does not write offset-0 bytes into Start>0 member",
+        (HiInit == nullptr ||
+         llvm::isa<clang::ImplicitValueInitExpr>(HiInit)) &&
+            !contains(HiInitText, "field_hi"),
+        HiInitText);
+  std::variant<clang::QualType, clang::ValueDecl *> LateInput = LateTy;
+  clang::Expr *LateInit = CTR->decodeInitializer(LateInput, *Bytes);
+  std::string LateInitText = LateInit ? printExpr(Ctx, LateInit) : std::string();
+  check("decodeInitializer selects Start==0 member of union_late_zero",
+        LateInit != nullptr && contains(LateInitText, "field_lo") &&
+            !contains(LateInitText, "field_hi"),
+        LateInitText);
+}
+
+void testFilterUnusedUnionWrapperRecursive() {
+  std::error_code EC;
+  llvm::raw_fd_ostream Dummy{"/dev/null", EC};
+  std::shared_ptr<clang::ASTUnit> AST{
+      llvm2c::buildAST("filter-unused-union-wrapper-test.c",
+                       "x86_64-unknown-linux-gnu")
+          .release()};
+  auto AM = std::make_shared<llvm2c::ASTManager>(Dummy, AST);
+  auto Result = std::make_shared<llvm2c::HTypeResult>();
+  Result->HTCtx = std::make_shared<HTypeContext>();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *I32 = HTCtx->getIntegerType(false, 32, false);
+
+  auto *InnerRD = RecordDecl::Create(*HTCtx, "inner_struct");
+  addField(InnerRD, 0, 4, I32, "field_inner");
+  auto *OuterUD = notdec::ast::UnionDecl::Create(*HTCtx, "outer_union");
+  FieldDecl M;
+  M.R.Start = 4;
+  M.R.Size = 4;
+  M.Type = HTCtx->getRecordType(false, InnerRD);
+  M.Name = "inner_member";
+  M.Comment = "at offset: 4";
+  OuterUD->addMember(M);
+
+  auto CTR = std::make_shared<llvm2c::ClangTypeResult>(Result, AM);
+  CTR->defineDecls();
+  auto &Ctx = AM->getASTContext();
+
+  auto *OuterC = static_cast<const clang::TypeDecl *>(
+      HTCtx->getDecl("outer_union")->getASTDecl());
+  clang::QualType OuterTy = Ctx.getTypeDeclType(OuterC);
+  auto *GV = clang::VarDecl::Create(
+      Ctx, AM->getGlobalDefinitions(), clang::SourceLocation(),
+      clang::SourceLocation(), &Ctx.Idents.get("g_outer"), OuterTy, nullptr,
+      clang::SC_None);
+  AM->getGlobalDefinitions()->addDecl(GV);
+
+  std::string Out;
+  llvm::raw_string_ostream OS(Out);
+  llvm2c::DeclPrinter DP(OS, Ctx.getPrintingPolicy(), Ctx, 0,
+                         llvm2c::MyPrintingPolicy(), CTR);
+  AM->print(DP, /*FilterUnusedDefinitions=*/true);
+  OS.flush();
+
+  check("filtered print retains union/struct reached through wrapper",
+        contains(Out, "union outer_union {") &&
+            contains(Out, "struct inner_struct {") &&
+            contains(Out, "inner_member /* at offset: 4 */"),
+        Out);
+  check("filtered union wrapper keeps padding layout",
+        contains(Out, "char padding_0[4]"), Out);
+
+  ScopedTempFile Temp("/tmp/notdec-filter-unused-union-wrapper-test-" +
+                      std::to_string(::getpid()) + ".c");
+  {
+    std::ofstream File(Temp.Path);
+    File << Out;
+  }
+  check("filtered union wrapper output passes clang -fsyntax-only",
+        clangSyntaxOk(Temp.Path));
+}
+
+void testIncompleteCyclicAlignmentGuards() {
+  std::error_code EC;
+  llvm::raw_fd_ostream Dummy{"/dev/null", EC};
+  std::shared_ptr<clang::ASTUnit> AST{
+      llvm2c::buildAST("incomplete-cyclic-alignment-test.c",
+                       "x86_64-unknown-linux-gnu")
+          .release()};
+  auto AM = std::make_shared<llvm2c::ASTManager>(Dummy, AST);
+  auto Result = std::make_shared<llvm2c::HTypeResult>();
+  Result->HTCtx = std::make_shared<HTypeContext>();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *I32 = HTCtx->getIntegerType(false, 32, false);
+
+  // 自引用 by-value 字段：未物化前是 incomplete，且位于非零偏移。
+  auto *CycleRD = RecordDecl::Create(*HTCtx, "struct_cycle");
+  addField(CycleRD, 4, 8, HTCtx->getRecordType(false, CycleRD), "self_field");
+
+  // 仅前向声明、未定义的内联成员：对齐检查与 fitFieldType 都不能断言。
+  auto *FwdRD = RecordDecl::Create(*HTCtx, "fwd_incomplete");
+  auto *FwdUnion = notdec::ast::UnionDecl::Create(*HTCtx, "union_incomplete");
+  FieldDecl M;
+  M.R.Start = 4;
+  M.R.Size = 4;
+  M.Type = HTCtx->getRecordType(false, FwdRD);
+  M.Name = "fwd_member";
+  FwdUnion->addMember(M);
+  auto *PlainRD = RecordDecl::Create(*HTCtx, "struct_incomplete");
+  addField(PlainRD, 4, 4, I32, "field_plain");
+
+  auto CTR = std::make_shared<llvm2c::ClangTypeResult>(Result, AM);
+  CTR->declareDecls();
+  auto *CycleC = CTR->convertStruct(CycleRD);
+  check("cyclic by-value field conversion does not assert",
+        CycleC != nullptr && CycleC->getNumFields() == 2);
+  auto SelfIt = CycleC->field_begin();
+  std::advance(SelfIt, 1);
+  check("cyclic by-value field is lowered to pointer in Clang AST",
+        SelfIt != CycleC->field_end() &&
+            (*SelfIt)->getType()->isPointerType());
+
+  auto *FwdUnionC = CTR->convertUnion(FwdUnion);
+  check("incomplete union member conversion does not assert",
+        FwdUnionC != nullptr);
+  auto *PlainC = CTR->convertStruct(PlainRD);
+  check("normal non-zero struct conversion still succeeds after guards",
+        PlainC != nullptr && PlainC->hasAttr<clang::PackedAttr>() == false &&
+            PlainC->getNumFields() == 2);
+}
+
+void testSyntheticFieldConsumers() {
+  std::error_code EC;
+  llvm::raw_fd_ostream Dummy{"/dev/null", EC};
+  std::shared_ptr<clang::ASTUnit> AST{
+      llvm2c::buildAST("synthetic-field-consumers-test.c",
+                       "x86_64-unknown-linux-gnu")
+          .release()};
+  auto AM = std::make_shared<llvm2c::ASTManager>(Dummy, AST);
+  auto Result = std::make_shared<llvm2c::HTypeResult>();
+  Result->HTCtx = std::make_shared<HTypeContext>();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *I32 = HTCtx->getIntegerType(false, 32, false);
+
+  auto *PaddedRD = RecordDecl::Create(*HTCtx, "struct_padded_consumer");
+  addField(PaddedRD, 4, 4, I32, "field_a");
+  addField(PaddedRD, 8, 4, I32, "field_b");
+
+  auto *ConsumerUnion =
+      notdec::ast::UnionDecl::Create(*HTCtx, "union_consumer");
+  FieldDecl Member;
+  Member.R.Start = 4;
+  Member.R.Size = 4;
+  Member.Type = I32;
+  Member.Name = "field_hi";
+  ConsumerUnion->addMember(Member);
+  Member.R.Start = 0;
+  Member.Name = "field_lo";
+  ConsumerUnion->addMember(Member);
+
+  auto CTR = std::make_shared<llvm2c::ClangTypeResult>(Result, AM);
+  CTR->defineDecls();
+  auto &Ctx = AM->getASTContext();
+  auto RecordType = [&](const char *Name) -> clang::QualType {
+    auto *TD = static_cast<const clang::TypeDecl *>(
+        HTCtx->getDecl(Name)->getASTDecl());
+    return Ctx.getTypeDeclType(TD);
+  };
+  clang::QualType PaddedTy = RecordType("struct_padded_consumer");
+  clang::QualType UnionTy = RecordType("union_consumer");
+
+  llvm::LLVMContext LLVMCtx;
+  llvm::Module M("synthetic-field-consumers-test", LLVMCtx);
+  M.setDataLayout("e-p:64:64");
+  llvm::ModuleAnalysisManager MAM;
+  llvm2c::CodegenDiagnostics Diags;
+  llvm2c::Options Opts;
+  auto SCtx =
+      std::make_unique<llvm2c::SAContext>(M, MAM, AM, Opts, CTR, Diags);
+  TestExprBuilder EB(*SCtx, Ctx, SCtx->getTypeBuilder());
+
+  clang::Expr *PaddedUndef = EB.getUndef(PaddedTy);
+  std::string PaddedUndefText =
+      PaddedUndef ? printExpr(Ctx, PaddedUndef) : std::string();
+  check("getUndef skips synthetic leading padding with designated inits",
+        PaddedUndef != nullptr &&
+            contains(PaddedUndefText, "field_a") &&
+            contains(PaddedUndefText, "field_b") &&
+            !contains(PaddedUndefText, "leading_padding"),
+        PaddedUndefText);
+
+  clang::Expr *UnionUndef = EB.getUndef(UnionTy);
+  std::string UnionUndefText =
+      UnionUndef ? printExpr(Ctx, UnionUndef) : std::string();
+  check("getUndef skips implicit union wrapper carrier field",
+        UnionUndef != nullptr &&
+            contains(UnionUndefText, "field_lo") &&
+            !contains(UnionUndefText, "field_hi") &&
+            !contains(UnionUndefText, "padding"),
+        UnionUndefText);
+
+  auto *IRStructTy = llvm::StructType::get(
+      LLVMCtx,
+      {llvm::Type::getInt32Ty(LLVMCtx), llvm::Type::getInt32Ty(LLVMCtx)});
+  auto *CS = llvm::ConstantStruct::get(
+      IRStructTy,
+      {llvm::ConstantInt::get(IRStructTy->getElementType(0), 7),
+       llvm::ConstantInt::get(IRStructTy->getElementType(1), 9)});
+  auto *FTy = llvm::FunctionType::get(llvm::Type::getInt32Ty(LLVMCtx), {},
+                                      false);
+  auto *Fn = llvm::Function::Create(
+      FTy, llvm::GlobalValue::ExternalLinkage, "dummy", M);
+  auto *BB = llvm::BasicBlock::Create(LLVMCtx, "entry", Fn);
+  auto *Use = llvm::ExtractValueInst::Create(CS, {0}, "use");
+  clang::Expr *ConstInit = EB.visitConstant(*CS, Use, 0, PaddedTy);
+  std::string ConstInitText =
+      ConstInit ? printExpr(Ctx, ConstInit) : std::string();
+  check("visitConstant maps IR operands to real fields, not padding",
+        ConstInit != nullptr && contains(ConstInitText, "field_a") &&
+            contains(ConstInitText, "field_b") &&
+            !contains(ConstInitText, "leading_padding") &&
+            contains(ConstInitText, "7") && contains(ConstInitText, "9"),
+        ConstInitText);
+
+  llvm2c::IdentifierNamer Namer;
+  llvm::StringSet<> Names;
+  llvm::DataLayout DL("e-p:64:64");
+  llvm2c::TypeBuilder TB(Ctx, Namer, Names, AM, CTR, DL);
+
+  auto MakePtrExpr = [&](clang::QualType Pointee, const char *Name) {
+    auto *VD = clang::VarDecl::Create(
+        Ctx, AM->getGlobalDefinitions(), clang::SourceLocation(),
+        clang::SourceLocation(), &Ctx.Idents.get(Name),
+        Ctx.getPointerType(Pointee), nullptr, clang::SC_None);
+    AM->getGlobalDefinitions()->addDecl(VD);
+    return llvm2c::makeDeclRefExpr(VD);
+  };
+
+  {
+    // Padded struct CT size = 4(leading) + 4(field_a at 4) + 4(field_b at 8)
+    // = 12；leading_padding char[4] 与 IR i32 元素同宽，旧代码会误命中它。
+    auto *GEPStructTy = llvm::StructType::get(
+        LLVMCtx, {llvm::Type::getInt32Ty(LLVMCtx),
+                  llvm::Type::getInt32Ty(LLVMCtx),
+                  llvm::Type::getInt32Ty(LLVMCtx)});
+    auto *GV = new llvm::GlobalVariable(
+        M, GEPStructTy, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "g_struct_ir");
+    auto *Zero64 = llvm::ConstantInt::get(llvm::Type::getInt64Ty(LLVMCtx), 0);
+    auto *Zero32 = llvm::ConstantInt::get(llvm::Type::getInt32Ty(LLVMCtx), 0);
+    auto *GEPInst = llvm::GetElementPtrInst::Create(
+        GEPStructTy, GV, {Zero64, Zero32}, "gep_struct", BB);
+    auto &GEP = *llvm::cast<llvm::GEPOperator>(GEPInst);
+    clang::Expr *Idxs[2] = {
+        clang::IntegerLiteral::Create(Ctx, llvm::APInt(32, 0), Ctx.IntTy, {}),
+        clang::IntegerLiteral::Create(Ctx, llvm::APInt(32, 0), Ctx.IntTy, {})};
+    std::string Why;
+    clang::Expr *StructGEP = llvm2c::tryStructuralGEP(
+        Ctx, TB, MakePtrExpr(PaddedTy, "p_padded"), GEP, Idxs, Why);
+    check("tryStructuralGEP rejects synthetic leading padding struct",
+          StructGEP == nullptr && Why.find("synthetic") != std::string::npos,
+          Why);
+  }
+  {
+    // Union CT size = 8 (members at 0/4)；IR struct {i32, i32} size 8。
+    auto *GEPUnionTy = llvm::StructType::get(
+        LLVMCtx,
+        {llvm::Type::getInt32Ty(LLVMCtx), llvm::Type::getInt32Ty(LLVMCtx)});
+    auto *GV = new llvm::GlobalVariable(
+        M, GEPUnionTy, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "g_union_ir");
+    auto *Zero64 = llvm::ConstantInt::get(llvm::Type::getInt64Ty(LLVMCtx), 0);
+    auto *Zero32 = llvm::ConstantInt::get(llvm::Type::getInt32Ty(LLVMCtx), 0);
+    auto *GEPInst = llvm::GetElementPtrInst::Create(
+        GEPUnionTy, GV, {Zero64, Zero32}, "gep_union", BB);
+    auto &GEP = *llvm::cast<llvm::GEPOperator>(GEPInst);
+    clang::Expr *Idxs[2] = {
+        clang::IntegerLiteral::Create(Ctx, llvm::APInt(32, 0), Ctx.IntTy, {}),
+        clang::IntegerLiteral::Create(Ctx, llvm::APInt(32, 0), Ctx.IntTy, {})};
+    std::string Why;
+    clang::Expr *UnionGEP = llvm2c::tryStructuralGEP(
+        Ctx, TB, MakePtrExpr(UnionTy, "p_union_gep"), GEP, Idxs, Why);
+    check("tryStructuralGEP rejects union records",
+          UnionGEP == nullptr && Why.find("union") != std::string::npos, Why);
+  }
 }
 
 void testGlobalVariableDeclRecoveredTypeBoundaryGuards() {
@@ -562,8 +1160,9 @@ void testGlobalVariableDeclRecoveredTypeBoundaryGuards() {
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
-  std::string Path = "/tmp/notdec-memory-decl-global-type-guards-test-" +
-                     std::to_string(::getpid()) + ".c";
+  ScopedTempFile Temp("/tmp/notdec-memory-decl-global-type-guards-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
   llvm::raw_fd_ostream Out(Path, EC);
   assert(!EC && "cannot open output C file");
 
@@ -622,17 +1221,26 @@ void testGlobalVariableDeclRecoveredTypeBoundaryGuards() {
             !contains(C, "struct fwd gv_fwdptr;"));
   check("boundary-guards generated C passes LLVM 22 clang -fsyntax-only",
         clangSyntaxOk(Path));
-  std::remove(Path.c_str());
 }
 
 } // namespace
 
 int main() {
-  testCreateMemoryDeclsAndGetGlobal();
-  testDecompileIntToPtrFoldsToGlobals();
-  testCallConstantIntPointerArgResolvesGlobals();
-  testGlobalVariableDeclUnwrapsStoragePointer();
-  testGlobalVariableDeclRecoveredTypeBoundaryGuards();
+  try {
+    testCreateMemoryDeclsAndGetGlobal();
+    testDecompileIntToPtrFoldsToGlobals();
+    testCallConstantIntPointerArgResolvesGlobals();
+    testGlobalVariableDeclUnwrapsStoragePointer();
+    testLayoutPaddingAndUnionWrappers();
+    testUnionOffsetAccessSemantics();
+    testFilterUnusedUnionWrapperRecursive();
+    testIncompleteCyclicAlignmentGuards();
+    testSyntheticFieldConsumers();
+    testGlobalVariableDeclRecoveredTypeBoundaryGuards();
+  } catch (const std::exception &E) {
+    llvm::errs() << "memory-decl-globals-test: FAILED: " << E.what() << "\n";
+    return 1;
+  }
   llvm::errs() << "memory-decl-globals-test: " << Passed
                << " checks passed\n";
   return 0;

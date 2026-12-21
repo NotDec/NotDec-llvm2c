@@ -12,6 +12,36 @@
 
 namespace notdec::llvm2c {
 
+namespace {
+
+bool IsSyntheticRecordField(TypeBuilder &TB, clang::RecordDecl *RD,
+                            clang::FieldDecl *Field) {
+  if (Field->isImplicit()) {
+    return true;
+  }
+  return TB.CT != nullptr && TB.CT->isRecoveredRecord(RD) &&
+         TB.CT->isSyntheticField(Field);
+}
+
+clang::Expr *MakeFieldDesignatedInit(clang::ASTContext &Ctx,
+                                     clang::FieldDecl *Field,
+                                     clang::Expr *Init) {
+  if (Init == nullptr) {
+    Init = new (Ctx) clang::ImplicitValueInitExpr(Field->getType());
+  }
+  llvm::SmallVector<clang::DesignatedInitExpr::Designator> Designators;
+  llvm::SmallVector<clang::Expr *> IndexExprs;
+  Designators.push_back(
+      clang::DesignatedInitExpr::Designator::CreateFieldDesignator(
+          Field->getIdentifier(), clang::SourceLocation(),
+          clang::SourceLocation()));
+  return clang::DesignatedInitExpr::Create(Ctx, Designators, IndexExprs,
+                                            clang::SourceLocation(), false,
+                                            Init);
+}
+
+} // namespace
+
 // ExprBuilder：把 IR 值和常量转成 clang 表达式（含零值兜底、聚合字面量）。
 //
 // 从 StructuralAnalysis.cpp 拆出来的：这一部分只依赖 ExprBuilder 自己的
@@ -247,9 +277,32 @@ clang::Expr *ExprBuilder::getUndef(clang::QualType Ty) {
                                    clang::FPOptionsOverride());
   } else if (auto *RecordTy = Ty->getAs<clang::RecordType>()) {
     // Preserve undef at field granularity instead of silently choosing zero.
+    clang::RecordDecl *RD = RecordTy->getDecl();
+    const bool IsUnion = RD->getTagKind() == clang::TagTypeKind::Union;
+    llvm::SmallVector<clang::FieldDecl *, 8> RealFields;
+    bool SkippedSynthetic = false;
+    for (auto *Field : RD->fields()) {
+      if (IsSyntheticRecordField(TB, RD, Field)) {
+        SkippedSynthetic = true;
+        continue;
+      }
+      RealFields.push_back(Field);
+    }
     llvm::SmallVector<clang::Expr *, 8> Inits;
-    for (auto *Field : RecordTy->getDecl()->fields()) {
-      Inits.push_back(getUndef(Field->getType()));
+    if (SkippedSynthetic) {
+      // 有合成字段时改用指定初始化器：跳过的前导 padding 保持零初始化，
+      // 真实字段仍能正确绑定；union 只初始化第一个真实成员。
+      if (IsUnion && !RealFields.empty()) {
+        RealFields.resize(1);
+      }
+      for (auto *Field : RealFields) {
+        Inits.push_back(MakeFieldDesignatedInit(Ctx, Field,
+                                                getUndef(Field->getType())));
+      }
+    } else {
+      for (auto *Field : RealFields) {
+        Inits.push_back(getUndef(Field->getType()));
+      }
     }
     auto *Init = new (Ctx) clang::InitListExpr(
         Ctx, clang::SourceLocation(), Inits, clang::SourceLocation());
@@ -352,8 +405,44 @@ clang::Expr *ExprBuilder::visitConstant(llvm::Constant &C, llvm::User *User,
                             clang::QualType(ElemTy, 0));
       }
     } else if (auto *RT = Ty->getAs<clang::RecordType>()) {
+      clang::RecordDecl *RD = RT->getDecl();
+      const bool IsUnion = RD->getTagKind() == clang::TagTypeKind::Union;
+      llvm::SmallVector<clang::FieldDecl *, 8> RealFields;
+      bool SkippedSynthetic = false;
+      for (clang::FieldDecl *Field : RD->fields()) {
+        if (IsSyntheticRecordField(TB, RD, Field)) {
+          SkippedSynthetic = true;
+          continue;
+        }
+        RealFields.push_back(Field);
+      }
+      if (SkippedSynthetic) {
+        // IR operand 序号对应 HType 真实字段，而 C 字段列表前面多了合成
+        // padding / 匿名 wrapper；用指定初始化器避免把 operand 0 塞给
+        // leading_padding_0 或 wrapper，也避免与 union offset>0 成员错位。
+        llvm::SmallVector<clang::Expr *, 8> Designated;
+        auto AddFieldInit = [&](clang::FieldDecl *Field, unsigned OpIdx) {
+          clang::Expr *Init = visitValue(CA->getOperand(OpIdx), CA, OpIdx,
+                                         Field->getType());
+          Designated.push_back(MakeFieldDesignatedInit(Ctx, Field, Init));
+        };
+        if (IsUnion) {
+          if (!RealFields.empty() && CA->getNumOperands() > 0) {
+            AddFieldInit(RealFields.front(), 0);
+          }
+        } else {
+          for (unsigned OpIdx = 0;
+               OpIdx < CA->getNumOperands() && OpIdx < RealFields.size();
+               ++OpIdx) {
+            AddFieldInit(RealFields[OpIdx], OpIdx);
+          }
+        }
+        return new (Ctx) clang::InitListExpr(
+            Ctx, clang::SourceLocation(), Designated,
+            clang::SourceLocation());
+      }
       unsigned i = 0;
-      for (clang::FieldDecl *Field : RT->getDecl()->fields()) {
+      for (clang::FieldDecl *Field : RealFields) {
         if (i >= CA->getNumOperands()) {
           break;
         }

@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <clang/AST/ASTContext.h>
+#include <clang/AST/Attr.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
@@ -1014,20 +1015,167 @@ void ClangTypeResult::calcUseRelation() {
   }
 }
 
+bool ClangTypeResult::isRecoveredRecord(const clang::RecordDecl *Decl) const {
+  if (Decl == nullptr) {
+    return false;
+  }
+  auto *NonConst = const_cast<clang::RecordDecl *>(Decl);
+  if (DeclMap.count(NonConst) != 0) {
+    return true;
+  }
+  const clang::RecordDecl *Def = Decl->getDefinition();
+  return Def != nullptr &&
+         DeclMap.count(const_cast<clang::RecordDecl *>(Def)) != 0;
+}
+
+bool ClangTypeResult::isMappedField(const clang::FieldDecl *Field) const {
+  return Field != nullptr &&
+         FieldDeclMap.count(const_cast<clang::FieldDecl *>(Field)) != 0;
+}
+
+bool ClangTypeResult::isSyntheticField(const clang::FieldDecl *Field) const {
+  if (Field == nullptr) {
+    return false;
+  }
+  if (Field->isImplicit()) {
+    return true;
+  }
+  return SyntheticFields.count(Field) != 0;
+}
+
+std::vector<ClangTypeResult::UnionAccessibleField>
+ClangTypeResult::getUnionAccessibleFields(clang::RecordDecl *Decl) {
+  std::vector<UnionAccessibleField> Fields;
+  if (Decl == nullptr) {
+    return Fields;
+  }
+  for (auto *Field : Decl->fields()) {
+    if (!Field->isImplicit()) {
+      auto It = FieldDeclMap.find(Field);
+      const int64_t Start =
+          It != FieldDeclMap.end() ? It->second->R.Start : 0;
+      Fields.push_back({Field, Start});
+      continue;
+    }
+    // 包装匿名 struct 的 implicit FieldDecl：把包装内的真实成员提升出来。
+    const auto *RT = Field->getType()->getAs<clang::RecordType>();
+    if (RT == nullptr) {
+      continue;
+    }
+    clang::RecordDecl *Anon = RT->getDecl()->getDefinition();
+    if (Anon == nullptr) {
+      continue;
+    }
+    for (auto *Inner : Anon->fields()) {
+      if (Inner->isImplicit()) {
+        continue;
+      }
+      auto It = FieldDeclMap.find(Inner);
+      if (It == FieldDeclMap.end()) {
+        continue;
+      }
+      Fields.push_back({Inner, It->second->R.Start});
+    }
+  }
+  return Fields;
+}
+
 clang::RecordDecl *ClangTypeResult::convertUnion(ast::UnionDecl *UD) {
   auto *TUD = AM->getTypeDefinitions();
   auto Ret = createRecordDecl(Ctx, TUD, clang::TagTypeKind::Union,
                               UD->getName());
   Ret->startDefinition();
+
+  // C11 匿名 struct 的所有成员名都会提升到外层 union 作用域，因此包装内的
+  // padding 字段名必须在整个 union 作用域内唯一，并避开已有成员名。
+  std::set<std::string> UsedNames;
+  for (const auto &Member : UD->getMembers()) {
+    if (!Member.Name.empty()) {
+      UsedNames.insert(Member.Name);
+    }
+  }
+  unsigned NextPaddingIndex = 0;
+  unsigned MemberIndex = 0;
+
   for (auto &Member : UD->getMembers()) {
+    const unsigned CurMemberIndex = MemberIndex++;
     auto *ValueTy = Member.Type;
     auto QT = toLValueType(Ctx, convertType(ValueTy));
-    QT = fitFieldType(QT, Member.R.Size, Member.Name, UD->getName());
     auto *CycleTarget = getDirectAggregateFieldValueDecl(Member.Type);
     bool BreakCycle = CycleTarget != nullptr && isCyclicByValueField(Member);
     if (BreakCycle) {
       QT = Ctx.getPointerType(convertType(ValueTy));
+    } else {
+      QT = fitFieldType(QT, Member.R.Size, Member.Name, UD->getName());
     }
+
+    if (Member.R.Start > 0) {
+      // 非零偏移成员用 C11 匿名包装 struct 承载前导 padding；成员仍可通过
+      // `u->field` 访问（匿名 struct 成员提升到 union 作用域）。
+      // 包装 record 需要一个 TU 内唯一的内部名：ASTManager 的引用收集按
+      // record 名去重，若所有匿名 record 都叫空名，只有第一个会被递归收集。
+      // 打印时 DeclPrinter 会按 isAnonymousStructOrUnion() 隐藏该内部名。
+      std::string AnonName = UD->getName() + "_notdec_anon_" +
+                             std::to_string(CurMemberIndex);
+      auto *Anon = clang::RecordDecl::Create(
+          Ctx, clang::TagTypeKind::Struct, Ret, clang::SourceLocation(),
+          clang::SourceLocation(), &Ctx.Idents.get(AnonName), nullptr);
+      Anon->startDefinition();
+
+      std::string PadName;
+      do {
+        PadName = "padding_" + std::to_string(NextPaddingIndex++);
+      } while (UsedNames.count(PadName) != 0);
+      UsedNames.insert(PadName);
+
+      auto PadTy = Ctx.getConstantArrayType(
+          Ctx.CharTy, llvm::APInt(64, static_cast<uint64_t>(Member.R.Start)),
+          nullptr, clang::ArraySizeModifier::Normal, 0);
+      auto *PadFD = clang::FieldDecl::Create(
+          Ctx, Anon, clang::SourceLocation(), clang::SourceLocation(),
+          &Ctx.Idents.get(PadName), PadTy, nullptr, nullptr, false,
+          clang::ICIS_NoInit);
+      Anon->addDecl(PadFD);
+      SyntheticFields.insert(PadFD);
+
+      auto *FD = clang::FieldDecl::Create(
+          Ctx, Anon, clang::SourceLocation(), clang::SourceLocation(),
+          &Ctx.Idents.get(Member.Name), QT, nullptr, nullptr, false,
+          clang::ICIS_NoInit);
+      Anon->addDecl(FD);
+      FieldDeclMap[FD] = &Member;
+      if (BreakCycle) {
+        ForcedFieldTypeStrings[FD] = formatAggregateDeclType(CycleTarget);
+      }
+
+      // 成员自然对齐会把字段推到 Member.R.Start 之后时，用 packed 保持
+      // offsetof(union U, Member.Name) == Member.R.Start。
+      // incomplete/cyclic 类型不查询 getTypeAlignInChars（会触发 Clang
+      // getASTRecordLayout 断言），跳过对齐检查。
+      const int64_t Align = (QT.isNull() || QT->isIncompleteType())
+                                ? 0
+                                : Ctx.getTypeAlignInChars(QT).getQuantity();
+      if (Align > 1 && (Member.R.Start % Align) != 0) {
+        Anon->addAttr(clang::PackedAttr::Create(Ctx));
+      }
+
+      Anon->completeDefinition();
+      Anon->setAnonymousStructOrUnion(true);
+      Ret->addDecl(Anon);
+
+      // 保留 Clang 对 C11 匿名 struct 的 implicit FieldDecl：类型引用收集
+      // （--filter-unused-definitions）会经它递归到包装 struct 内部类型；
+      // DeclPrinter 会跳过 implicit decl，不重复打印。
+      auto AnonTy = Ctx.getCanonicalTagType(Anon);
+      auto *AnonField = clang::FieldDecl::Create(
+          Ctx, Ret, clang::SourceLocation(), clang::SourceLocation(), nullptr,
+          AnonTy, nullptr, nullptr, false, clang::ICIS_NoInit);
+      AnonField->setImplicit();
+      Ret->addDecl(AnonField);
+      SyntheticFields.insert(AnonField);
+      continue;
+    }
+
     auto *II = &Ctx.Idents.get(Member.Name);
     auto *FD = clang::FieldDecl::Create(
         Ctx, Ret, clang::SourceLocation(), clang::SourceLocation(), II, QT,
@@ -1050,7 +1198,7 @@ clang::QualType ClangTypeResult::fitFieldType(clang::QualType QT,
                                               int64_t SizeBytes,
                                               llvm::StringRef FieldName,
                                               llvm::StringRef OwnerName) {
-  if (SizeBytes <= 0) {
+  if (SizeBytes <= 0 || QT.isNull() || QT->isIncompleteType()) {
     return QT;
   }
   auto ActualOpt = llvm::expectedToOptional(getTypeSizeInChars(QT));
@@ -1086,14 +1234,61 @@ clang::RecordDecl *ClangTypeResult::convertStruct(ast::RecordDecl *RD,
   auto Ret = createRecordDecl(Ctx, TUD, clang::TagTypeKind::Struct,
                               RD->getName());
   Ret->startDefinition();
+
+  // 普通 struct 若最小字段起始偏移 > 0，在首字段前补前导 padding，使 C 布局
+  // 与恢复偏移一致。MemoryDecl（isMemory=true）保持原样；负偏移不处理，避免
+  // 无符号转换溢出。
+  int64_t MinStart = 0;
+  if (!isMemory && !RD->getFields().empty()) {
+    MinStart = std::numeric_limits<int64_t>::max();
+    for (const auto &Field : RD->getFields()) {
+      MinStart = std::min<int64_t>(MinStart, Field.R.Start);
+    }
+    if (MinStart > 0) {
+      std::set<std::string> UsedNames;
+      for (const auto &Field : RD->getFields()) {
+        if (!Field.Name.empty()) {
+          UsedNames.insert(Field.Name);
+        }
+      }
+      unsigned PadIndex = 0;
+      std::string PadName;
+      do {
+        PadName = "leading_padding_" + std::to_string(PadIndex++);
+      } while (UsedNames.count(PadName) != 0);
+      auto PadTy = Ctx.getConstantArrayType(
+          Ctx.CharTy, llvm::APInt(64, static_cast<uint64_t>(MinStart)),
+          nullptr, clang::ArraySizeModifier::Normal, 0);
+      auto *PadFD = clang::FieldDecl::Create(
+          Ctx, Ret, clang::SourceLocation(), clang::SourceLocation(),
+          &Ctx.Idents.get(PadName), PadTy, nullptr, nullptr, false,
+          clang::ICIS_NoInit);
+      Ret->addDecl(PadFD);
+      SyntheticFields.insert(PadFD);
+    } else {
+      MinStart = 0;
+    }
+  }
+
+  bool NeedPacked = false;
   for (auto &Field : RD->getFields()) {
     auto *ValueTy = Field.Type;
     auto QT = toLValueType(Ctx, convertType(ValueTy));
-    QT = fitFieldType(QT, Field.R.Size, Field.Name, RD->getName());
     auto *CycleTarget = getDirectAggregateFieldValueDecl(Field.Type);
     bool BreakCycle = CycleTarget != nullptr && isCyclicByValueField(Field);
     if (BreakCycle) {
       QT = Ctx.getPointerType(convertType(ValueTy));
+    } else {
+      QT = fitFieldType(QT, Field.R.Size, Field.Name, RD->getName());
+    }
+    if (MinStart > 0) {
+      // incomplete/cyclic 类型不查询对齐，避免 Clang getASTRecordLayout 断言。
+      const int64_t Align = (QT.isNull() || QT->isIncompleteType())
+                                ? 0
+                                : Ctx.getTypeAlignInChars(QT).getQuantity();
+      if (Align > 1 && (Field.R.Start % Align) != 0) {
+        NeedPacked = true;
+      }
     }
     auto *II = &Ctx.Idents.get(Field.Name);
     auto *FD = clang::FieldDecl::Create(
@@ -1105,6 +1300,9 @@ clang::RecordDecl *ClangTypeResult::convertStruct(ast::RecordDecl *RD,
     if (BreakCycle) {
       ForcedFieldTypeStrings[FD] = formatAggregateDeclType(CycleTarget);
     }
+  }
+  if (NeedPacked) {
+    Ret->addAttr(clang::PackedAttr::Create(Ctx));
   }
   Ret->completeDefinition();
   TUD->addDecl(Ret);
@@ -1378,9 +1576,22 @@ ClangTypeResult::decodeInitializer(std::variant<QualType, ValueDecl *> DeclOrTy,
         Inits.push_back(DIE);
       }
     } else if (RD->getTagKind() == clang::TagTypeKind::Union) {
-      // TODO select which for init expr?
-      // Select first member.
-      auto *VD = *RD->fields().begin();
+      // C11 匿名 struct 内成员也算 union 成员，但只有 Start == 0 的成员
+      // 位于 union 基址；Start > 0 的成员在匿名包装 struct 内带前导
+      // padding，不能把 offset=0 的字节写进它。
+      auto Accessible = getUnionAccessibleFields(RD);
+      clang::FieldDecl *VD = nullptr;
+      for (const auto &Entry : Accessible) {
+        if (Entry.Start == 0) {
+          VD = Entry.Field;
+          break;
+        }
+      }
+      if (VD == nullptr) {
+        // 没有 offset=0 的成员：无法用 union 初始化表达式表达原始字节。
+        // 返回零值占位，避免把错位切片写进 Start > 0 成员。
+        return new (Ctx) clang::ImplicitValueInitExpr(Ty);
+      }
       auto Init = decodeInitializer(VD, Bytes);
       if (Init != nullptr) {
         llvm::SmallVector<DesignatedInitExpr::Designator> Designators;
@@ -1668,8 +1879,11 @@ clang::Expr *ClangTypeResult::gepCast(clang::Expr *Val, clang::QualType To) {
     // try to cast by select union member
     auto *Decl = llvm::cast<clang::RecordDecl>(Val->getType()->getAsTagDecl());
     if (Decl->getTagKind() == clang::TagTypeKind::Union) {
-      for (auto *F : Decl->fields()) {
-        auto R = createMemberExpr(Ctx, Val, F);
+      for (const auto &Entry : getUnionAccessibleFields(Decl)) {
+        if (Entry.Start != 0) {
+          continue;
+        }
+        auto R = createMemberExpr(Ctx, Val, Entry.Field);
         if (isTypeCompatible(Ctx, R->getType(), To)) {
           return R;
         }
@@ -1704,8 +1918,11 @@ std::vector<clang::Expr *> ClangTypeResult::tryAddZero(clang::Expr *Val) {
           return addZero(R);
         }
       } else if (Decl->getTagKind() == clang::TagTypeKind::Union) {
-        for (auto *F : Decl->fields()) {
-          auto *ME = createMemberExpr(Ctx, StructVal, F);
+        for (const auto &Entry : getUnionAccessibleFields(Decl)) {
+          if (Entry.Start != 0) {
+            continue;
+          }
+          auto *ME = createMemberExpr(Ctx, StructVal, Entry.Field);
           auto R = addrOf(Ctx, ME);
           Result.push_back(R);
           addZero(R);
@@ -1933,7 +2150,18 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
       } else if (Decl->getTagKind() == clang::TagTypeKind::Union) {
         // assert(false && "todo");
         llvm::errs() << "Warning: TODO how to handle ptradd for union?\n";
-        auto *ME = createMemberExpr(Ctx, DerefBase, *Decl->field_begin());
+        auto Accessible = getUnionAccessibleFields(Decl);
+        clang::FieldDecl *ZeroField = nullptr;
+        for (const auto &Entry : Accessible) {
+          if (Entry.Start == 0) {
+            ZeroField = Entry.Field;
+            break;
+          }
+        }
+        if (ZeroField == nullptr) {
+          return nullptr;
+        }
+        auto *ME = createMemberExpr(Ctx, DerefBase, ZeroField);
         return handlePtrAdd(addrOf(Ctx, ME), Index);
       } else {
         Decl->dump();

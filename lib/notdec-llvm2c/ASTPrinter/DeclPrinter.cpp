@@ -124,6 +124,8 @@ void DeclPrinter::printAnonymousRecordDecl(RecordDecl *Def) {
   }
   InlineAnonInProgress.insert(Name);
   Out << Def->getKindName();
+  if (Def->hasAttr<PackedAttr>())
+    Out << ' ';
   prettyPrintAttributes(Def);
   printDeclComments(Def);
   Out << " {\n";
@@ -456,9 +458,11 @@ void DeclPrinter::VisitRecordDecl(RecordDecl *D) {
   }
   Out << D->getKindName();
 
+  if (D->hasAttr<PackedAttr>())
+    Out << ' ';
   prettyPrintAttributes(D);
 
-  if (D->getIdentifier())
+  if (D->getIdentifier() && !D->isAnonymousStructOrUnion())
     Out << ' ' << *D;
 
   printDeclComments(D);
