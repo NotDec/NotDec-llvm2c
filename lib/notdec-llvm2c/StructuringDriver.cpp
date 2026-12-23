@@ -1217,6 +1217,10 @@ void collectOwnedBlocks(const st::StructuredTree &Tree, st::NodeId Id,
   if (Node->Kind == st::StructuredNodeKind::BasicBlock &&
       Node->Block != st::InvalidBlockId) {
     Out.insert(Node->Block);
+  } else if ((Node->Kind == st::StructuredNodeKind::Return ||
+              Node->Kind == st::StructuredNodeKind::Unreachable) &&
+             Node->Block != st::InvalidBlockId) {
+    Out.insert(Node->Block);
   }
   for (st::NodeId Child : Node->Children) {
     collectOwnedBlocks(Tree, Child, Out, Visited);
@@ -1239,6 +1243,10 @@ void collectOwnedBlockOrder(const st::StructuredTree &Tree, st::NodeId Id,
   }
   if (Node->Kind == st::StructuredNodeKind::BasicBlock &&
       Node->Block != st::InvalidBlockId) {
+    Out.push_back(Node->Block);
+  } else if ((Node->Kind == st::StructuredNodeKind::Return ||
+              Node->Kind == st::StructuredNodeKind::Unreachable) &&
+             Node->Block != st::InvalidBlockId) {
     Out.push_back(Node->Block);
   }
   for (st::NodeId Child : Node->Children) {
@@ -1288,6 +1296,9 @@ void collectMatchedBlocks(const st::StructuredTree &Tree, st::NodeId Id,
     }
   };
   if (Node->Kind == st::StructuredNodeKind::BasicBlock) {
+    AddBlock(Node->Block);
+  } else if (Node->Kind == st::StructuredNodeKind::Return ||
+             Node->Kind == st::StructuredNodeKind::Unreachable) {
     AddBlock(Node->Block);
   } else if (isControlNodeKind(Node->Kind) &&
              Node->Block != st::InvalidBlockId) {
@@ -1969,10 +1980,6 @@ public:
       }
       auto FuncIt = Config->Functions.find(SA.getFunctionName().str());
       if (FuncIt != Config->Functions.end()) {
-        SharedCfg = InteractiveCfg;
-        SharedCfg.setPayloadMaterializeHook(
-            MaterializeHook, /*SupportsPredecessorRewrite=*/true,
-            /*SupportsGroupedPredecessorRewrite=*/true);
         std::size_t OverrideIndex = 0;
         for (const inter::StructuringOverride &Override :
              FuncIt->second.Overrides) {
@@ -1980,14 +1987,15 @@ public:
           SkeletonIndicatorDeclared.clear();
           CurrentOverrideIndex = OverrideIndex;
           inter::RegionView View;
-          if (!buildRegionViewFromOverride(SharedCfg, BaseRegions, Override,
-                                           View, Error)) {
+          if (!buildRegionViewFromOverride(InteractiveCfg, BaseRegions,
+                                           Override, View, Error)) {
             throw StructuringDriverError("function '" +
                                          SA.getFunctionName().str() +
                                          "': " + Error);
           }
           inter::RegionCheckResult Check =
-              inter::verifyRegionSkeleton(SharedCfg, View, Override.Skeleton);
+              inter::verifyRegionSkeleton(InteractiveCfg, View,
+                                          Override.Skeleton);
           if (!Check.Ok) {
             std::string Message =
                 "function '" + SA.getFunctionName().str() +
@@ -2012,9 +2020,9 @@ public:
 
           st::StructuredTree OverrideTree;
           st::NodeId OverrideRoot = st::InvalidNodeId;
-          if (!buildSkeletonTree(View, BaseRegions, Override, Check.Program,
-                                 Structurer.get(), OverrideTree, OverrideRoot,
-                                 Error)) {
+          if (!buildSkeletonTree(View, InteractiveCfg, BaseRegions, Override,
+                                 Check.Program, Structurer.get(), OverrideTree,
+                                 OverrideRoot, Error)) {
             throw StructuringDriverError(
                 "function '" + SA.getFunctionName().str() +
                 "': failed to build structured tree from skeleton: " + Error);
@@ -2438,6 +2446,7 @@ private:
   }
 
   bool buildSkeletonTree(const inter::RegionView &View,
+                         const st::StructuredCFG &InteractiveCfg,
                          const st::RegionTree &Regions,
                          const inter::StructuringOverride &Override,
                          const sk::SkeletonProgram &Program,
@@ -2562,7 +2571,7 @@ private:
     };
 
     sk::StructuredTreeBuildResult Result =
-        sk::buildStructuredTree(Program, SharedCfg, Options);
+        sk::buildStructuredTree(Program, InteractiveCfg, Options);
     if (!Result.ok()) {
       Error.clear();
       for (const sk::SkeletonDiagnostic &Diag : Result.Diagnostics) {

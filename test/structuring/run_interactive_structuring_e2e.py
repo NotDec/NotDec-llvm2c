@@ -131,6 +131,79 @@ while (true) {
 }
 """
 
+SWITCH_IR = r"""
+declare void @tick()
+
+define i32 @switch_e2e(i32 %x) {
+entry:
+  switch i32 %x, label %default [ i32 0, label %case0 i32 1, label %case1 i32 2, label %case2 ]
+case0:
+  call void @tick()
+  ret i32 10
+case1:
+  ret i32 20
+case2:
+  ret i32 40
+default:
+  ret i32 30
+}
+"""
+
+SWITCH_SKELETON = """\
+B0;
+switch (s0) {
+  case 1:
+    B3;
+    return;
+  case 2:
+    B2;
+    return;
+  case 3:
+    B1;
+    return;
+  default:
+    B4;
+    return;
+}
+"""
+
+LOCAL_RETURN_IR = r"""
+declare void @tick()
+
+define i32 @local_return_override(i32 %x, i32 %y) {
+entry:
+  %c0 = icmp eq i32 %x, 0
+  br i1 %c0, label %region_head, label %after
+region_head:
+  call void @tick()
+  %c1 = icmp eq i32 %x, 1
+  br i1 %c1, label %ret1, label %after
+ret1:
+  ret i32 1
+after:
+  %c2 = icmp eq i32 %y, 0
+  br i1 %c2, label %ret0, label %ret2
+ret0:
+  ret i32 0
+ret2:
+  ret i32 2
+}
+"""
+
+# Equivalent to the entry region [B0, B1, B5] whose B5 block is a Return
+# terminal; the negated condition makes the replacement visible in output.
+LOCAL_RETURN_SKELETON = """\
+B0;
+if (c0) {
+  B1;
+  if (!c1) {
+  } else {
+    B5;
+    return;
+  }
+}
+"""
+
 
 def resolve_notdec_llvm2c(exe: Path) -> Path:
     if exe.exists():
@@ -819,6 +892,253 @@ def main() -> int:
                         + local_loop_check.stdout
                         + local_loop_check.stderr
                     )
+
+        # 13. Switch Skeleton check/apply/render with CF-GKAT and syntax check.
+        switch_ir = work / "switch.ll"
+        switch_ir.write_text(SWITCH_IR.strip() + "\n")
+        switch_skel = work / "switch.dsl"
+        switch_skel.write_text(SWITCH_SKELETON)
+        switch_config = work / "switch-structuring.json"
+        switch_preview = work / "switch-preview.c"
+        switch_check = run_cmd(
+            [
+                str(exe),
+                "--cfg-check=switch_e2e",
+                f"--cfg-skeleton={switch_skel}",
+                str(switch_ir),
+            ]
+        )
+        switch_check_out = switch_check.stdout + switch_check.stderr
+        if switch_check.returncode != 0:
+            failures.append(f"switch check failed:\n{switch_check_out}")
+        if "EQUIVALENT" not in switch_check_out:
+            failures.append(
+                f"switch check did not report EQUIVALENT:\n{switch_check_out}"
+            )
+        switch_apply = run_cmd(
+            [
+                str(exe),
+                "--cfg-apply=switch_e2e",
+                f"--cfg-skeleton={switch_skel}",
+                f"--structuring-config={switch_config}",
+                "-o",
+                str(switch_preview),
+                str(switch_ir),
+            ]
+        )
+        switch_apply_out = switch_apply.stdout + switch_apply.stderr
+        if switch_apply.returncode != 0:
+            failures.append(f"switch apply failed:\n{switch_apply_out}")
+        if not switch_config.exists():
+            failures.append("switch apply did not create structuring.json")
+        else:
+            switch_doc = json.loads(switch_config.read_text())
+            switch_overrides = (
+                switch_doc.get("functions", {})
+                .get("switch_e2e", {})
+                .get("overrides", [])
+            )
+            if len(switch_overrides) != 1:
+                failures.append(
+                    f"expected one switch override, got {switch_overrides!r}"
+                )
+        if not switch_preview.exists():
+            failures.append("switch apply did not write preview")
+        else:
+            switch_preview_body = function_body(
+                switch_preview.read_text(), "switch_e2e"
+            )
+            if "switch (x)" not in switch_preview_body:
+                failures.append(
+                    f"switch preview lost switch statement:\n{switch_preview_body}"
+                )
+            if (
+                "goto " in switch_preview_body
+                or "structured_block_" in switch_preview_body
+            ):
+                failures.append(
+                    f"switch preview has goto or labels:\n{switch_preview_body}"
+                )
+        switch_render = work / "switch-render.c"
+        switch_render_run = run_cmd(
+            [
+                str(exe),
+                f"--structuring-config={switch_config}",
+                str(switch_ir),
+                "-o",
+                str(switch_render),
+            ]
+        )
+        switch_render_out = switch_render_run.stdout + switch_render_run.stderr
+        if switch_render_run.returncode != 0:
+            failures.append(f"switch render failed:\n{switch_render_out}")
+        if not switch_render.exists():
+            failures.append("switch render did not write output")
+        else:
+            switch_body = function_body(switch_render.read_text(), "switch_e2e")
+            if "switch (x)" not in switch_body:
+                failures.append(
+                    f"switch render missing switch:\n{switch_body}"
+                )
+            if "goto " in switch_body or "structured_block_" in switch_body:
+                failures.append(
+                    f"switch render has goto or labels:\n{switch_body}"
+                )
+            clang = resolve_clang()
+            if clang is None:
+                failures.append("clang executable not found for syntax check")
+            else:
+                switch_clang = run_cmd(
+                    [str(clang), "-fsyntax-only", str(switch_render)]
+                )
+                if switch_clang.returncode != 0:
+                    failures.append(
+                        "switch render output is invalid C:\n"
+                        + switch_clang.stdout
+                        + switch_clang.stderr
+                    )
+
+        # 14. A local SESE override whose blocks include a Return terminal
+        #     must locate and replace the subtree, rendering valid C.
+        local_return_ir = work / "local-return.ll"
+        local_return_ir.write_text(LOCAL_RETURN_IR.strip() + "\n")
+        local_return_config = work / "local-return.json"
+        local_return_config.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "functions": {
+                        "local_return_override": {
+                            "overrides": [
+                                {
+                                    "region_entry": 0,
+                                    "region_exit": 2,
+                                    "blocks": [0, 1, 5],
+                                    "fold_clean": True,
+                                    "skeleton": LOCAL_RETURN_SKELETON,
+                                }
+                            ]
+                        }
+                    },
+                },
+                indent=2,
+            )
+        )
+        local_return_baseline = work / "local-return-baseline.c"
+        local_return_baseline_run = run_cmd(
+            [
+                str(exe),
+                str(local_return_ir),
+                "-o",
+                str(local_return_baseline),
+            ]
+        )
+        if local_return_baseline_run.returncode != 0:
+            failures.append(
+                "local return baseline render failed:\n"
+                + local_return_baseline_run.stdout
+                + local_return_baseline_run.stderr
+            )
+        local_return_output = work / "local-return.c"
+        local_return_run = run_cmd(
+            [
+                str(exe),
+                f"--structuring-config={local_return_config}",
+                str(local_return_ir),
+                "-o",
+                str(local_return_output),
+            ]
+        )
+        local_return_out = (
+            local_return_run.stdout + local_return_run.stderr
+        )
+        if local_return_run.returncode != 0:
+            failures.append(
+                f"local return override failed:\n{local_return_out}"
+            )
+        if not local_return_output.exists():
+            failures.append("local return override did not write output C")
+        else:
+            if local_return_baseline.exists():
+                baseline_body = function_body(
+                    local_return_baseline.read_text(),
+                    "local_return_override",
+                )
+                if "if (x != 1)" in baseline_body:
+                    failures.append(
+                        "local return baseline unexpectedly has override body:\n"
+                        + baseline_body
+                    )
+            body = function_body(
+                local_return_output.read_text(), "local_return_override"
+            )
+            if "if (x != 1)" not in body or "return 1;" not in body:
+                failures.append(
+                    "local return override did not replace subtree:\n" + body
+                )
+            if "goto " in body or "structured_block_" in body:
+                failures.append(
+                    "local return override rendered goto or labels:\n" + body
+                )
+            clang = resolve_clang()
+            if clang is None:
+                failures.append("clang executable not found for syntax check")
+            else:
+                local_return_check = run_cmd(
+                    [str(clang), "-fsyntax-only", str(local_return_output)]
+                )
+                if local_return_check.returncode != 0:
+                    failures.append(
+                        "local return override output is invalid C:\n"
+                        + local_return_check.stdout
+                        + local_return_check.stderr
+                    )
+
+        # 15. A function entry with an empty overrides array must render
+        #     byte-for-byte identically to the no-config baseline.
+        empty_config = work / "empty-overrides.json"
+        empty_config.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "functions": {"e2e": {"overrides": []}},
+                }
+            )
+        )
+        empty_baseline = work / "empty-baseline.c"
+        empty_configured = work / "empty-configured.c"
+        empty_baseline_run = run_cmd(
+            [str(exe), str(ir_path), "-o", str(empty_baseline)]
+        )
+        empty_configured_run = run_cmd(
+            [
+                str(exe),
+                f"--structuring-config={empty_config}",
+                str(ir_path),
+                "-o",
+                str(empty_configured),
+            ]
+        )
+        if empty_baseline_run.returncode != 0:
+            failures.append(
+                "empty-overrides baseline render failed:\n"
+                + empty_baseline_run.stdout
+                + empty_baseline_run.stderr
+            )
+        if empty_configured_run.returncode != 0:
+            failures.append(
+                "empty-overrides configured render failed:\n"
+                + empty_configured_run.stdout
+                + empty_configured_run.stderr
+            )
+        if not empty_baseline.exists() or not empty_configured.exists():
+            failures.append(
+                "empty-overrides render did not write both output files"
+            )
+        elif empty_baseline.read_bytes() != empty_configured.read_bytes():
+            failures.append(
+                "empty overrides array changed rendered output bytes"
+            )
 
     if failures:
         print("\n".join(failures))

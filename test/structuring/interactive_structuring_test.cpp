@@ -767,6 +767,19 @@ void testSwitchRegionViewAndVerify() {
     if (Switch.CasePayloads.count(11) == 1) {
       CHECK(Switch.CasePayloads.at(11).Id == PayloadId{11});
     }
+    CHECK(!View.SwitchCasePayloads.empty());
+    CHECK(View.SwitchCasePayloads.count(Switch.Id) == 1);
+    if (View.SwitchCasePayloads.count(Switch.Id) == 1) {
+      const std::map<cfgkat::CaseKey, PayloadRef> &CasePayloads =
+          View.SwitchCasePayloads.at(Switch.Id);
+      CHECK(CasePayloads.size() == Switch.CasePayloads.size());
+      for (const auto &Entry : Switch.CasePayloads) {
+        CHECK(CasePayloads.count(Entry.first) == 1);
+        if (CasePayloads.count(Entry.first) == 1) {
+          CHECK(CasePayloads.at(Entry.first).Id == Entry.second.Id);
+        }
+      }
+    }
   }
   bool SawDefault = false;
   bool SawCase11 = false;

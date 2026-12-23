@@ -724,6 +724,7 @@ RegionView extractRegionViewImpl(const StructuredCFG &Cfg,
       UsedKeys.insert(Key);
       Case.Key = Key;
       SwitchInfo->CasePayloads[Key] = Case.Payload;
+      View.SwitchCasePayloads[Id][Key] = Case.Payload;
       bool AlreadyPresent = false;
       for (const RegionViewSwitchCase &Existing : SwitchInfo->Cases) {
         if (Existing.Key == Key && Existing.Target == Case.Target) {

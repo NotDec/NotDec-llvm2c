@@ -507,6 +507,17 @@ bool buildInteractiveView(const InteractiveSessionArtifacts &Artifacts,
     View = inter::extractRegionView(Artifacts.Cfg, Artifacts.Regions, Id,
                                     Request.ExpandLevel, Request.FoldClean,
                                     Callbacks);
+    if (View.Region != st::InvalidRegionId) {
+      // --cfg-check/--cfg-apply later persist an override for View.Region and
+      // StructuringDriver reconstructs that view with
+      // extractRegionViewForRegion(..., FoldClean). Rebuild here with the same
+      // region-based folding strategy so the target-path exemption from
+      // extractRegionView cannot make check pass while apply preview rejects a
+      // block that the driver folded into R<id>.
+      View = inter::extractRegionViewForRegion(
+          Artifacts.Cfg, Artifacts.Regions, View.Region, 0,
+          Request.FoldClean, Callbacks);
+    }
   } else {
     View = inter::extractRegionViewForRegion(
         Artifacts.Cfg, Artifacts.Regions, Artifacts.Regions.root(),
