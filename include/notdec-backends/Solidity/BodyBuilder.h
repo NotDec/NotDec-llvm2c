@@ -64,12 +64,12 @@ public:
   static std::optional<std::string> getStringMetadata(const llvm::Instruction &I,
                                                       llvm::StringRef Kind);
   struct KnownEventParam {
-    const char *Type;
-    const char *Name;
+    std::string Type;
+    std::string Name;
     bool Indexed;
   };
   struct KnownEventSpec {
-    const char *Name;
+    std::string Name;
     std::vector<KnownEventParam> Params;
     unsigned DataWords;
   };

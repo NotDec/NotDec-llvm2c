@@ -7,12 +7,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 #include <llvm/ADT/STLExtras.h>
@@ -4754,6 +4756,98 @@ BodyBuilder::lookupKnownEvent(const llvm::Instruction &I) {
           E.DataWords};
     }
   }
+
+  // Optional external event signature DB (Gigahorse EventSignature.facts format:
+  // "0x<64hex>\tEventName(type1,type2,...)"), enabled only when
+  // NOTDEC_EVENT_SIGNATURES is explicitly set.
+  if (const char *SigPath = std::getenv("NOTDEC_EVENT_SIGNATURES");
+      SigPath != nullptr && SigPath[0] != '\0' && ConstDataWords.has_value()) {
+    static const std::unordered_map<std::string, std::string> ExternalSigs =
+        [SigPath]() {
+          std::unordered_map<std::string, std::string> Map;
+          std::ifstream In(SigPath);
+          std::string Line;
+          while (std::getline(In, Line)) {
+            std::size_t Tab = Line.find('\t');
+            if (Tab == std::string::npos) {
+              continue;
+            }
+            std::string Key = Line.substr(0, Tab);
+            if (Key.size() >= 2 && Key[0] == '0' &&
+                (Key[1] == 'x' || Key[1] == 'X')) {
+              Key = Key.substr(2);
+            }
+            if (Key.size() > 64) {
+              continue;
+            }
+            std::string Padded(64 - Key.size(), '0');
+            for (char C : Key) {
+              Padded.push_back(
+                  static_cast<char>(std::toupper(static_cast<unsigned char>(C))));
+            }
+            std::string Sig = Line.substr(Tab + 1);
+            while (!Sig.empty() && (Sig.back() == '\r' || Sig.back() == '\n' ||
+                                    Sig.back() == ' ')) {
+              Sig.pop_back();
+            }
+            Map.emplace(std::move(Padded), std::move(Sig));
+          }
+          return Map;
+        }();
+    auto It = ExternalSigs.find(TopicHex);
+    if (It != ExternalSigs.end()) {
+      llvm::StringRef Sig(It->second);
+      std::size_t LParen = Sig.find('(');
+      if (LParen != llvm::StringRef::npos && Sig.ends_with(")")) {
+        llvm::StringRef EvName = Sig.take_front(LParen);
+        llvm::StringRef ArgList = Sig.slice(LParen + 1, Sig.size() - 1);
+        // Require PascalCase identifier to avoid colliding with camelCase functions.
+        bool ValidName = !EvName.empty() &&
+                         std::isupper(static_cast<unsigned char>(EvName.front())) &&
+                         llvm::all_of(EvName, [](char C) {
+                           return std::isalnum(static_cast<unsigned char>(C)) ||
+                                  C == '_';
+                         });
+        if (ValidName) {
+          llvm::SmallVector<llvm::StringRef, 8> RawTypes;
+          if (!ArgList.empty()) {
+            ArgList.split(RawTypes, ',');
+          }
+          auto isFixedScalarAbiType = [](llvm::StringRef T) -> bool {
+            if (T == "address" || T == "bool") {
+              return true;
+            }
+            if (T.starts_with("uint") || T.starts_with("int")) {
+              llvm::StringRef Suffix =
+                  T.starts_with("uint") ? T.drop_front(4) : T.drop_front(3);
+              unsigned Bits = 0;
+              return !Suffix.empty() && !Suffix.getAsInteger(10, Bits) &&
+                     Bits >= 8 && Bits <= 256 && Bits % 8 == 0;
+            }
+            if (T.starts_with("bytes")) {
+              llvm::StringRef Suffix = T.drop_front(5);
+              unsigned N = 0;
+              return !Suffix.empty() && !Suffix.getAsInteger(10, N) &&
+                     N >= 1 && N <= 32;
+            }
+            return false;
+          };
+          if (RawTypes.size() == IndexedCount + *ConstDataWords &&
+              llvm::all_of(RawTypes, isFixedScalarAbiType)) {
+            std::vector<KnownEventParam> Params;
+            Params.reserve(RawTypes.size());
+            for (std::size_t P = 0; P < RawTypes.size(); ++P) {
+              Params.push_back(KnownEventParam{
+                  RawTypes[P].str(), "arg" + std::to_string(P),
+                  P < IndexedCount});
+            }
+            return KnownEventSpec{EvName.str(), std::move(Params),
+                                  *ConstDataWords};
+          }
+        }
+      }
+    }
+  }
   return std::nullopt;
 }
 
@@ -4961,6 +5055,18 @@ Statement BodyBuilder::formatEventStatement(const llvm::Instruction &I,
           Arg = makeBinaryExpr(std::move(Arg), "!=",
                                makeExpr(LiteralExpr{"0", ""}), 3);
         }
+      } else if (Type.starts_with("int") && Type != "int256") {
+        Arg = toWord(std::move(Arg));
+        Arg = makeExpr(CallExpr{makeExpr(IdentifierExpr{"int256"}),
+                                {std::move(Arg)}, {}});
+        Arg = makeExpr(CallExpr{makeExpr(IdentifierExpr{Type.str()}),
+                                {std::move(Arg)}, {}});
+      } else if (Type.starts_with("bytes") && Type != "bytes32") {
+        Arg = toWord(std::move(Arg));
+        Arg = makeExpr(CallExpr{makeExpr(IdentifierExpr{"bytes32"}),
+                                {std::move(Arg)}, {}});
+        Arg = makeExpr(CallExpr{makeExpr(IdentifierExpr{Type.str()}),
+                                {std::move(Arg)}, {}});
       } else {
         Arg = toWord(std::move(Arg));
         Arg = makeExpr(CallExpr{makeExpr(IdentifierExpr{Type.str()}),
