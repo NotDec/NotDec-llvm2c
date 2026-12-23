@@ -1168,6 +1168,14 @@ std::optional<llvm::StringRef> binaryOperatorText(unsigned Opcode) {
     return "-";
   case llvm::Instruction::Mul:
     return "*";
+  case llvm::Instruction::UDiv:
+    return "/";
+  case llvm::Instruction::URem:
+    return "%";
+  case llvm::Instruction::Shl:
+    return "<<";
+  case llvm::Instruction::LShr:
+    return ">>";
   case llvm::Instruction::And:
     return "&";
   case llvm::Instruction::Xor:
@@ -1241,7 +1249,12 @@ std::optional<unsigned> binaryOperatorPrecedence(unsigned Opcode) {
   case llvm::Instruction::Sub:
     return 10;
   case llvm::Instruction::Mul:
+  case llvm::Instruction::UDiv:
+  case llvm::Instruction::URem:
     return 20;
+  case llvm::Instruction::Shl:
+  case llvm::Instruction::LShr:
+    return 8;
   case llvm::Instruction::And:
     return 7;
   case llvm::Instruction::Xor:
