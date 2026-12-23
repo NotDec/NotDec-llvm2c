@@ -3013,6 +3013,20 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       Cast != nullptr && Cast->getSrcTy()->isIntegerTy(1)) {
     return valueExpr(*Cast->getOperand(0), FallbackName);
   }
+  if (const auto *SExt = llvm::dyn_cast<llvm::SExtInst>(&V);
+      SExt != nullptr && SExt->getSrcTy()->isIntegerTy(1)) {
+    ExprPtr Cond = valueExpr(*SExt->getOperand(0));
+    if (!containsUnresolvedValue(Cond) && !containsBareDynamicValue(Cond)) {
+      if (!isBoolValuedExpr(Cond)) {
+        Cond = makeBinaryExpr(std::move(Cond), "!=",
+                              makeExpr(LiteralExpr{"0", ""}), 3);
+      }
+      return makeExpr(ConditionalExpr{
+          std::move(Cond),
+          makeExpr(LiteralExpr{"type(uint256).max", ""}),
+          makeExpr(LiteralExpr{"0", ""})});
+    }
+  }
   if (const auto *Trunc = llvm::dyn_cast<llvm::TruncInst>(&V)) {
     ExprPtr Src = valueExpr(*Trunc->getOperand(0));
     if (!containsUnresolvedValue(Src) && !containsBareDynamicValue(Src)) {
