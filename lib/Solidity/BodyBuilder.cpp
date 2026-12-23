@@ -2435,16 +2435,35 @@ ExprPtr wordReturnExpr(ExprPtr Expr, const llvm::Value &Stored) {
   return Expr;
 }
 
-// A helper that returns several words returns a Solidity tuple: rebuild the
-// insertvalue chain the frontend builds for the aggregate into "(a, b, ...)".
-std::optional<ExprPtr> multiWordReturnExpr(const llvm::Value &V) {
-  const auto *Struct = llvm::dyn_cast<llvm::StructType>(V.getType());
-  if (Struct == nullptr || !isMultiWordStructType(V.getType())) {
+std::optional<std::vector<ExprPtr>>
+multiWordReturnElements(const llvm::Value &V, std::size_t Count,
+                        unsigned Depth = 0) {
+  if (Depth > 8) {
     return std::nullopt;
   }
-  const std::size_t Count = Struct->getNumElements();
-  if (ActiveReturnTypes == nullptr || ActiveReturnTypes->size() != Count) {
-    return std::nullopt;
+  if (const auto *Select = llvm::dyn_cast<llvm::SelectInst>(&V)) {
+    ExprPtr Cond = valueExpr(*Select->getCondition());
+    if (containsUnresolvedValue(Cond) || containsBareDynamicValue(Cond)) {
+      return std::nullopt;
+    }
+    if (!isBoolValuedExpr(Cond)) {
+      Cond = makeBinaryExpr(std::move(Cond), "!=",
+                            makeExpr(LiteralExpr{"0", ""}), 3);
+    }
+    auto TrueElems =
+        multiWordReturnElements(*Select->getTrueValue(), Count, Depth + 1);
+    auto FalseElems =
+        multiWordReturnElements(*Select->getFalseValue(), Count, Depth + 1);
+    if (!TrueElems || !FalseElems) {
+      return std::nullopt;
+    }
+    std::vector<ExprPtr> Values;
+    Values.reserve(Count);
+    for (std::size_t I = 0; I < Count; ++I) {
+      Values.push_back(makeExpr(ConditionalExpr{
+          Cond, std::move((*TrueElems)[I]), std::move((*FalseElems)[I])}));
+    }
+    return Values;
   }
   std::vector<const llvm::Value *> Elements(Count, nullptr);
   const llvm::Value *Current = &V;
@@ -2493,7 +2512,26 @@ std::optional<ExprPtr> multiWordReturnExpr(const llvm::Value &V) {
     }
     Values.push_back(std::move(Expr));
   }
-  return makeExpr(TupleExpr{std::move(Values)});
+  return Values;
+}
+
+// A helper that returns several words returns a Solidity tuple: rebuild the
+// insertvalue/select chain the frontend builds for the aggregate into "(a, b, ...)".
+std::optional<ExprPtr> multiWordReturnExpr(const llvm::Value &V) {
+  const auto *Struct = llvm::dyn_cast<llvm::StructType>(V.getType());
+  if (Struct == nullptr || !isMultiWordStructType(V.getType())) {
+    return std::nullopt;
+  }
+  const std::size_t Count = Struct->getNumElements();
+  if (ActiveReturnTypes == nullptr || ActiveReturnTypes->size() != Count) {
+    return std::nullopt;
+  }
+  std::optional<std::vector<ExprPtr>> Values =
+      multiWordReturnElements(V, Count);
+  if (!Values) {
+    return std::nullopt;
+  }
+  return makeExpr(TupleExpr{std::move(*Values)});
 }
 
 // Word-level operator operands and helper arguments must be word-typed.  An
@@ -2703,23 +2741,48 @@ void collectUnresolvedTexts(const ExprPtr &Expr,
 bool payloadBlockHasRecoveryGap(const Block &Body);
 
 bool payloadStatementHasRecoveryGap(const Statement &Stmt) {
+  auto reportGap = [](const char *Kind, const std::string &Detail) -> bool {
+    if (std::getenv("NOTDEC_HELPER_DEBUG") != nullptr) {
+      llvm::errs() << "  [gap] " << Kind << ": " << Detail << "\n";
+    }
+    return true;
+  };
+  auto checkExpr = [&](const char *Kind, const ExprPtr &E) -> bool {
+    if (!containsUnresolvedValue(E)) {
+      return false;
+    }
+    if (std::getenv("NOTDEC_HELPER_DEBUG") != nullptr) {
+      std::vector<std::string> Texts;
+      collectUnresolvedTexts(E, Texts);
+      std::string Joined;
+      for (const std::string &T : Texts) {
+        if (!Joined.empty()) Joined += ", ";
+        Joined += T;
+      }
+      llvm::errs() << "  [gap] " << Kind << ": " << Joined << "\n";
+    }
+    return true;
+  };
   return std::visit(
-      [](const auto &Node) -> bool {
+      [&](const auto &Node) -> bool {
         using T = std::decay_t<decltype(Node)>;
         if constexpr (std::is_same_v<T, CommentStatement>) {
           // Goto/switch/body TODOs mark control flow the structurer could not
           // recover; a helper body containing one is not emitted.
-          return Node.Text.find("goto") != std::string::npos ||
-                 Node.Text.find("TODO") != std::string::npos;
+          if (Node.Text.find("goto") != std::string::npos ||
+              Node.Text.find("TODO") != std::string::npos) {
+            return reportGap("comment", Node.Text);
+          }
+          return false;
         } else if constexpr (std::is_same_v<T, AssemblyStatement> ||
                              std::is_same_v<T, BreakStatement> ||
                              std::is_same_v<T, ContinueStatement>) {
           return false;
         } else if constexpr (std::is_same_v<T, VariableDeclarationStatement>) {
-          return containsUnresolvedValue(Node.InitialValue);
+          return checkExpr("vardecl", Node.InitialValue);
         } else if constexpr (std::is_same_v<T, ReturnStatement> ||
                              std::is_same_v<T, ExpressionStatement>) {
-          return containsUnresolvedValue(Node.Value);
+          return checkExpr("ret/expr", Node.Value);
         } else if constexpr (std::is_same_v<T, RevertStatement>) {
           if (containsUnresolvedValue(Node.Error)) {
             return true;
