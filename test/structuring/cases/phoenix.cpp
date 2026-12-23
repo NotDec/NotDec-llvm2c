@@ -89,6 +89,22 @@ void testPhoenixFallbackDropsGotoToNestedSequenceEntry() {
   assert(!treeContainsGotoTarget(Tree, RootNode, 3));
   assert(treeContainsBlockKind(Tree, RootNode, StructuredNodeKind::Label, 3));
 }
+void testAcyclicFallbackPreservesFollowGotoBeforeSibling() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {2, 1}));
+  Cfg.addBlock(branchBlock(1, {2, 3}));
+  Cfg.addBlock(branchBlock(2, {3, 4}));
+  Cfg.addBlock(block(3, {4}));
+  Cfg.addBlock(block(4, {}));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  // The 2->4 and 3->4 paths must keep an explicit transfer to block 4 before
+  // the sibling block 1; otherwise control would fall through into block 1.
+  assert(treeContainsGotoTarget(Tree, Tree.root(), 4));
+  assert(treeBlockCount(Tree, Tree.root(), 1) == 1);
+  assert(treeBlockCount(Tree, Tree.root(), 4) == 1);
+}
 void testSAILRImprovePhoenixFlagFollowsConstructor() {
   TestSAILRStructurer Enabled;
   TestSAILRStructurer Disabled(/*ImprovePhoenix=*/false);

@@ -1,8 +1,15 @@
 #include "notdec-backends/Structuring/RegionIdentifier.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <limits>
 #include <map>
+#include <optional>
 #include <set>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace notdec::backend::structuring {
@@ -313,6 +320,948 @@ void identifyNaturalLoopChildren(const StructuredCFG &Cfg, RegionTree &Tree,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Angr-style acyclic single-entry single-exit region identification.
+//
+// The working graph is a quotient graph of the direct members of one region:
+// basic blocks that are not owned by a child region, plus child regions as
+// single atomic nodes.  Natural loops are identified first; acyclic regions
+// are then discovered bottom-up (inside loops first, then the root region) by
+// the same dominance/post-dominance/dominance-frontier check that angr's
+// RegionIdentifier uses in `_make_acyclic_region`.
+// ---------------------------------------------------------------------------
+
+struct NodeKey {
+  // 0 = basic block, 1 = child region, 2 = synthetic post-dominator exit.
+  std::uint8_t Kind = 0;
+  std::uint32_t Id = 0;
+
+  static NodeKey block(BlockId Id) { return NodeKey{0, Id}; }
+  static NodeKey region(RegionId Id) { return NodeKey{1, Id}; }
+  static NodeKey dummy() { return NodeKey{2, 0}; }
+
+  bool operator==(const NodeKey &Other) const {
+    return Kind == Other.Kind && Id == Other.Id;
+  }
+  bool operator!=(const NodeKey &Other) const { return !(*this == Other); }
+  bool operator<(const NodeKey &Other) const {
+    return std::tie(Kind, Id) < std::tie(Other.Kind, Other.Id);
+  }
+};
+
+struct MemberGraph {
+  std::set<NodeKey> Nodes;
+  std::map<NodeKey, std::set<NodeKey>> Succs;
+  std::map<NodeKey, std::set<NodeKey>> Preds;
+
+  void addNode(NodeKey Node) {
+    Nodes.insert(Node);
+    Succs[Node];
+    Preds[Node];
+  }
+
+  void addEdge(NodeKey From, NodeKey To) {
+    if (!containsNode(From) || !containsNode(To)) {
+      return;
+    }
+    Succs[From].insert(To);
+    Preds[To].insert(From);
+  }
+
+  void removeEdge(NodeKey From, NodeKey To) {
+    auto SuccIt = Succs.find(From);
+    if (SuccIt != Succs.end()) {
+      SuccIt->second.erase(To);
+    }
+    auto PredIt = Preds.find(To);
+    if (PredIt != Preds.end()) {
+      PredIt->second.erase(From);
+    }
+  }
+
+  void removeNode(NodeKey Node) {
+    auto SuccIt = Succs.find(Node);
+    if (SuccIt != Succs.end()) {
+      for (NodeKey Succ : SuccIt->second) {
+        auto PredIt = Preds.find(Succ);
+        if (PredIt != Preds.end()) {
+          PredIt->second.erase(Node);
+        }
+      }
+      Succs.erase(SuccIt);
+    }
+    auto PredIt = Preds.find(Node);
+    if (PredIt != Preds.end()) {
+      for (NodeKey Pred : PredIt->second) {
+        auto SuccIt2 = Succs.find(Pred);
+        if (SuccIt2 != Succs.end()) {
+          SuccIt2->second.erase(Node);
+        }
+      }
+      Preds.erase(PredIt);
+    }
+    Nodes.erase(Node);
+  }
+
+  bool containsNode(NodeKey Node) const {
+    return Nodes.find(Node) != Nodes.end();
+  }
+
+  const std::set<NodeKey> &succs(NodeKey Node) const {
+    static const std::set<NodeKey> Empty;
+    auto It = Succs.find(Node);
+    return It == Succs.end() ? Empty : It->second;
+  }
+
+  const std::set<NodeKey> &preds(NodeKey Node) const {
+    static const std::set<NodeKey> Empty;
+    auto It = Preds.find(Node);
+    return It == Preds.end() ? Empty : It->second;
+  }
+};
+
+struct DomInfo {
+  std::map<NodeKey, NodeKey> Idoms;
+  std::map<NodeKey, std::set<NodeKey>> Frontiers;
+
+  bool has(NodeKey Node) const { return Idoms.find(Node) != Idoms.end(); }
+
+  bool dominates(NodeKey A, NodeKey B) const {
+    if (A == B) {
+      return true;
+    }
+    if (!has(B)) {
+      return false;
+    }
+    NodeKey Current = B;
+    std::set<NodeKey> Seen;
+    while (true) {
+      auto It = Idoms.find(Current);
+      if (It == Idoms.end()) {
+        return false;
+      }
+      NodeKey Next = It->second;
+      if (Next == Current) {
+        return false;
+      }
+      if (Next == A) {
+        return true;
+      }
+      if (!Seen.insert(Next).second) {
+        return false;
+      }
+      Current = Next;
+    }
+  }
+
+  NodeKey idom(NodeKey Node) const {
+    auto It = Idoms.find(Node);
+    return It == Idoms.end() ? NodeKey{255, 0} : It->second;
+  }
+
+  const std::set<NodeKey> &df(NodeKey Node) const {
+    static const std::set<NodeKey> Empty;
+    auto It = Frontiers.find(Node);
+    return It == Frontiers.end() ? Empty : It->second;
+  }
+};
+
+unsigned popcountWords(const std::vector<std::uint64_t> &Words) {
+  unsigned Count = 0;
+  for (std::uint64_t W : Words) {
+    Count += static_cast<unsigned>(__builtin_popcountll(W));
+  }
+  return Count;
+}
+
+bool hasBit(const std::vector<std::uint64_t> &Words, std::size_t Bit) {
+  return (Words[Bit / 64] & (std::uint64_t{1} << (Bit % 64))) != 0;
+}
+
+void setBit(std::vector<std::uint64_t> &Words, std::size_t Bit) {
+  Words[Bit / 64] |= (std::uint64_t{1} << (Bit % 64));
+}
+
+class AcyclicRegionIdentifier {
+public:
+  AcyclicRegionIdentifier(const StructuredCFG &Cfg, RegionTree &Tree)
+      : Cfg(Cfg), Tree(Tree) {
+    for (const CFGBlock &Block : Cfg.blocks()) {
+      BlockOrderIndex[Block.Id] = BlockOrder.size();
+      BlockOrder.push_back(Block.Id);
+    }
+  }
+
+  void run() {
+    if (Tree.root() == InvalidRegionId) {
+      return;
+    }
+    // Inner loops first (smaller block sets), then the root region.  Natural
+    // loop candidates are created in laminar order; sorting by block count
+    // keeps the same bottom-up processing order even if region ids change.
+    std::vector<RegionId> Parents;
+    for (const Region &R : Tree.regions()) {
+      if (R.Kind == RegionKind::NaturalLoop) {
+        Parents.push_back(R.Id);
+      }
+    }
+    std::sort(Parents.begin(), Parents.end(), [&](RegionId A, RegionId B) {
+      const Region *RA = Tree.getRegion(A);
+      const Region *RB = Tree.getRegion(B);
+      std::size_t SA = RA == nullptr ? 0 : RA->Blocks.size();
+      std::size_t SB = RB == nullptr ? 0 : RB->Blocks.size();
+      if (SA != SB) {
+        return SA < SB;
+      }
+      return A < B;
+    });
+    Parents.push_back(Tree.root());
+
+    for (RegionId ParentId : Parents) {
+      identifyAcyclicInRegion(ParentId);
+    }
+  }
+
+private:
+  const StructuredCFG &Cfg;
+  RegionTree &Tree;
+  std::vector<BlockId> BlockOrder;
+  std::map<BlockId, std::size_t> BlockOrderIndex;
+
+  BlockId firstBlockOfNode(NodeKey Node) const {
+    if (Node.Kind == 0) {
+      return Node.Id;
+    }
+    if (Node.Kind == 1) {
+      const Region *R = Tree.getRegion(Node.Id);
+      if (R == nullptr) {
+        return InvalidBlockId;
+      }
+      if (R->Head != InvalidBlockId) {
+        return R->Head;
+      }
+      return R->Blocks.empty() ? InvalidBlockId : R->Blocks.front();
+    }
+    return InvalidBlockId;
+  }
+
+  std::pair<BlockId, std::pair<std::uint8_t, std::uint32_t>>
+  nodeSortKey(NodeKey Node) const {
+    BlockId Head = firstBlockOfNode(Node);
+    if (Head == InvalidBlockId) {
+      Head = std::numeric_limits<BlockId>::max();
+    }
+    return {Head, {Node.Kind, Node.Id}};
+  }
+
+  std::vector<NodeKey> ordered(const std::set<NodeKey> &Nodes) const {
+    std::vector<NodeKey> Result(Nodes.begin(), Nodes.end());
+    std::sort(Result.begin(), Result.end(), [&](NodeKey A, NodeKey B) {
+      return nodeSortKey(A) < nodeSortKey(B);
+    });
+    return Result;
+  }
+
+  std::vector<BlockId> memberBlocks(const std::set<NodeKey> &Members) const {
+    std::set<BlockId> Blocks;
+    for (NodeKey Node : Members) {
+      if (Node.Kind == 0) {
+        Blocks.insert(Node.Id);
+      } else if (Node.Kind == 1) {
+        const Region *R = Tree.getRegion(Node.Id);
+        if (R != nullptr) {
+          Blocks.insert(R->Blocks.begin(), R->Blocks.end());
+        }
+      }
+    }
+    std::vector<BlockId> Result;
+    Result.reserve(Blocks.size());
+    for (BlockId Block : BlockOrder) {
+      if (Blocks.count(Block) != 0) {
+        Result.push_back(Block);
+      }
+    }
+    return Result;
+  }
+
+  MemberGraph buildMemberGraph(RegionId ParentId,
+                               std::map<BlockId, NodeKey> &Owner) const {
+    MemberGraph Graph;
+    const Region *Parent = Tree.getRegion(ParentId);
+    if (Parent == nullptr) {
+      return Graph;
+    }
+
+    for (RegionId ChildId : Parent->Children) {
+      const Region *Child = Tree.getRegion(ChildId);
+      if (Child == nullptr) {
+        continue;
+      }
+      NodeKey ChildNode = NodeKey::region(ChildId);
+      Graph.addNode(ChildNode);
+      for (BlockId Block : Child->Blocks) {
+        Owner[Block] = ChildNode;
+      }
+    }
+
+    for (BlockId Block : Parent->Blocks) {
+      auto It = Owner.find(Block);
+      if (It == Owner.end()) {
+        NodeKey BlockNode = NodeKey::block(Block);
+        Owner[Block] = BlockNode;
+        Graph.addNode(BlockNode);
+      }
+    }
+
+    for (BlockId Block : Parent->Blocks) {
+      auto FromIt = Owner.find(Block);
+      if (FromIt == Owner.end()) {
+        continue;
+      }
+      const CFGBlock *CfgBlock = Cfg.getBlock(Block);
+      if (CfgBlock == nullptr) {
+        continue;
+      }
+      NodeKey From = FromIt->second;
+      for (BlockId Succ : CfgBlock->Successors) {
+        auto ToIt = Owner.find(Succ);
+        if (ToIt == Owner.end()) {
+          continue;
+        }
+        if (From != ToIt->second) {
+          Graph.addEdge(From, ToIt->second);
+        }
+      }
+    }
+    return Graph;
+  }
+
+  DomInfo computeDomInfo(const MemberGraph &Graph, NodeKey Entry,
+                         bool Reverse) const {
+    DomInfo Result;
+    if (!Graph.containsNode(Entry)) {
+      return Result;
+    }
+
+    auto successorsOf = [&](NodeKey Node) -> const std::set<NodeKey> & {
+      return Reverse ? Graph.preds(Node) : Graph.succs(Node);
+    };
+    auto predecessorsOf = [&](NodeKey Node) -> const std::set<NodeKey> & {
+      return Reverse ? Graph.succs(Node) : Graph.preds(Node);
+    };
+
+    // Collect nodes reachable from Entry in the dominance direction.
+    std::set<NodeKey> ReachableSet;
+    std::vector<NodeKey> Stack = {Entry};
+    while (!Stack.empty()) {
+      NodeKey Current = Stack.back();
+      Stack.pop_back();
+      if (!ReachableSet.insert(Current).second) {
+        continue;
+      }
+      for (NodeKey Succ : successorsOf(Current)) {
+        if (Graph.containsNode(Succ) && ReachableSet.count(Succ) == 0) {
+          Stack.push_back(Succ);
+        }
+      }
+    }
+
+    std::vector<NodeKey> Reachable;
+    Reachable.reserve(ReachableSet.size());
+    for (NodeKey Node : Graph.Nodes) {
+      if (ReachableSet.count(Node) != 0) {
+        Reachable.push_back(Node);
+      }
+    }
+    std::map<NodeKey, std::size_t> Index;
+    for (std::size_t I = 0; I < Reachable.size(); ++I) {
+      Index[Reachable[I]] = I;
+    }
+    const std::size_t WordCount = (Reachable.size() + 63) / 64;
+    const std::vector<std::uint64_t> AllBits(
+        WordCount, ~std::uint64_t{0});
+
+    std::vector<std::vector<std::uint64_t>> Dom(
+        Reachable.size(), AllBits);
+    std::size_t EntryIndex = Index[Entry];
+    for (std::size_t I = 0; I < Reachable.size(); ++I) {
+      if (I != EntryIndex) {
+        // Last word may have unused bits; those do not affect equality or
+        // intersections with valid masks, but clear them for cleanliness.
+        if (Reachable.size() % 64 != 0) {
+          Dom[I].back() &= (std::uint64_t{1} << (Reachable.size() % 64)) - 1;
+        }
+      }
+    }
+    Dom[EntryIndex].assign(WordCount, 0);
+    setBit(Dom[EntryIndex], EntryIndex);
+
+    bool Changed = true;
+    while (Changed) {
+      Changed = false;
+      for (std::size_t I = 0; I < Reachable.size(); ++I) {
+        if (I == EntryIndex) {
+          continue;
+        }
+        std::vector<std::uint64_t> NewDom(WordCount, ~std::uint64_t{0});
+        if (Reachable.size() % 64 != 0) {
+          NewDom.back() &= (std::uint64_t{1} << (Reachable.size() % 64)) - 1;
+        }
+        bool HasPred = false;
+        for (NodeKey Pred : predecessorsOf(Reachable[I])) {
+          auto It = Index.find(Pred);
+          if (It == Index.end()) {
+            continue;
+          }
+          if (!HasPred) {
+            NewDom = Dom[It->second];
+            HasPred = true;
+          } else {
+            for (std::size_t W = 0; W < WordCount; ++W) {
+              NewDom[W] &= Dom[It->second][W];
+            }
+          }
+        }
+        if (!HasPred) {
+          NewDom.assign(WordCount, 0);
+        }
+        setBit(NewDom, I);
+        if (NewDom != Dom[I]) {
+          Dom[I] = std::move(NewDom);
+          Changed = true;
+        }
+      }
+    }
+
+    // Derive immediate dominators from the dominator sets.
+    for (std::size_t I = 0; I < Reachable.size(); ++I) {
+      if (I == EntryIndex) {
+        Result.Idoms[Reachable[I]] = Reachable[I];
+        continue;
+      }
+      std::size_t Best = Reachable.size();
+      unsigned BestCount = 0;
+      for (std::size_t D = 0; D < Reachable.size(); ++D) {
+        if (D == I || !hasBit(Dom[I], D)) {
+          continue;
+        }
+        unsigned Count = popcountWords(Dom[D]);
+        if (Best == Reachable.size() || Count > BestCount) {
+          Best = D;
+          BestCount = Count;
+        }
+      }
+      if (Best != Reachable.size()) {
+        Result.Idoms[Reachable[I]] = Reachable[Best];
+      }
+    }
+
+    // Dominance frontiers.  Mirrors angr's IncrementalDominators.init_dfs.
+    for (std::size_t I = 0; I < Reachable.size(); ++I) {
+      NodeKey U = Reachable[I];
+      const std::set<NodeKey> &Preds = predecessorsOf(U);
+      if (Preds.size() < 2) {
+        continue;
+      }
+      NodeKey IdU = Result.idom(U);
+      for (NodeKey V : Preds) {
+        if (!Result.has(V)) {
+          continue;
+        }
+        NodeKey Runner = V;
+        std::set<NodeKey> Guard;
+        while (Runner != IdU) {
+          if (!Guard.insert(Runner).second) {
+            break;
+          }
+          Result.Frontiers[Runner].insert(U);
+          auto It = Result.Idoms.find(Runner);
+          if (It == Result.Idoms.end() || It->second == Runner) {
+            break;
+          }
+          Runner = It->second;
+        }
+      }
+    }
+
+    return Result;
+  }
+
+  bool checkRegion(const MemberGraph &Graph, NodeKey StartNode,
+                   NodeKey EndNode, const DomInfo &Doms) const {
+    std::set<NodeKey> StartFrontier;
+    bool HaveStartFrontier = false;
+
+    if (!Doms.dominates(StartNode, EndNode)) {
+      StartFrontier = Doms.df(StartNode);
+      HaveStartFrontier = true;
+      for (NodeKey Node : StartFrontier) {
+        if (Node != StartNode && Node != EndNode) {
+          return false;
+        }
+      }
+    }
+
+    std::set<NodeKey> EndFrontier = Doms.df(EndNode);
+    for (NodeKey Node : EndFrontier) {
+      if (Doms.dominates(StartNode, Node) && Node != EndNode) {
+        return false;
+      }
+    }
+
+    if (!HaveStartFrontier) {
+      StartFrontier = Doms.df(StartNode);
+    }
+
+    for (NodeKey Node : StartFrontier) {
+      if (Node == StartNode || Node == EndNode) {
+        continue;
+      }
+      if (EndFrontier.count(Node) == 0) {
+        return false;
+      }
+      for (NodeKey Pred : Graph.preds(Node)) {
+        if (Doms.dominates(StartNode, Pred) &&
+            !Doms.dominates(EndNode, Pred)) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
+  std::optional<std::set<NodeKey>>
+  computeRegionNodes(const MemberGraph &Graph, NodeKey Node,
+                     const std::set<NodeKey> &Frontier,
+                     std::optional<NodeKey> DummyEndnode) const {
+    std::set<NodeKey> Traversed;
+    std::vector<NodeKey> Queue = {Node};
+    while (!Queue.empty()) {
+      NodeKey Current = Queue.back();
+      Queue.pop_back();
+      if (Frontier.count(Current) != 0) {
+        continue;
+      }
+      if (DummyEndnode.has_value() && Current == *DummyEndnode) {
+        continue;
+      }
+      if (!Traversed.insert(Current).second) {
+        continue;
+      }
+      for (NodeKey Succ : Graph.succs(Current)) {
+        if (DummyEndnode.has_value() && Succ == *DummyEndnode) {
+          continue;
+        }
+        if (Frontier.count(Succ) != 0 || Traversed.count(Succ) != 0) {
+          continue;
+        }
+        Queue.push_back(Succ);
+      }
+    }
+    if (Traversed.size() > 1) {
+      return Traversed;
+    }
+    return std::nullopt;
+  }
+
+  bool isAcyclicSubgraph(const MemberGraph &Graph,
+                         const std::set<NodeKey> &Members) const {
+    // 0 = unvisited, 1 = on stack, 2 = done
+    std::map<NodeKey, int> State;
+    std::function<bool(NodeKey)> Visit = [&](NodeKey Node) -> bool {
+      int &NodeState = State[Node];
+      if (NodeState == 1) {
+        return false;
+      }
+      if (NodeState == 2) {
+        return true;
+      }
+      NodeState = 1;
+      for (NodeKey Succ : Graph.succs(Node)) {
+        if (Members.count(Succ) == 0) {
+          continue;
+        }
+        if (!Visit(Succ)) {
+          return false;
+        }
+      }
+      NodeState = 2;
+      return true;
+    };
+    for (NodeKey Node : Members) {
+      if (!Visit(Node)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  std::vector<NodeKey> dfsPostorder(const MemberGraph &Graph,
+                                    NodeKey Source) const {
+    std::vector<NodeKey> Postorder;
+    std::set<NodeKey> Visited;
+    struct Frame {
+      NodeKey Node;
+      bool PreVisit;
+    };
+    std::vector<Frame> Stack;
+    Stack.push_back({Source, true});
+    while (!Stack.empty()) {
+      Frame Current = Stack.back();
+      Stack.pop_back();
+      if (Current.PreVisit) {
+        if (!Visited.insert(Current.Node).second) {
+          continue;
+        }
+        Stack.push_back({Current.Node, false});
+        std::vector<NodeKey> Succs = ordered(Graph.succs(Current.Node));
+        for (auto It = Succs.rbegin(); It != Succs.rend(); ++It) {
+          if (Visited.count(*It) == 0) {
+            Stack.push_back({*It, true});
+          }
+        }
+      } else {
+        Postorder.push_back(Current.Node);
+      }
+    }
+    return Postorder;
+  }
+
+  void identifyAcyclicInRegion(RegionId ParentId) {
+    const Region *Parent = Tree.getRegion(ParentId);
+    if (Parent == nullptr || Parent->Head == InvalidBlockId ||
+        Parent->Blocks.empty()) {
+      return;
+    }
+    RegionKind ParentKind = Parent->Kind;
+    BlockId ParentHead = Parent->Head;
+
+    std::map<BlockId, NodeKey> Owner;
+    MemberGraph Graph = buildMemberGraph(ParentId, Owner);
+    if (Graph.Nodes.empty()) {
+      return;
+    }
+
+    NodeKey HeadNode;
+    auto HeadIt = Owner.find(ParentHead);
+    if (HeadIt != Owner.end()) {
+      HeadNode = HeadIt->second;
+    } else {
+      HeadNode = *Graph.Nodes.begin();
+    }
+
+    std::set<std::pair<NodeKey, NodeKey>> FailedAttempts;
+    while (identifyOneAcyclic(ParentId, ParentKind, Graph, HeadNode,
+                              FailedAttempts)) {
+    }
+  }
+
+  bool identifyOneAcyclic(
+      RegionId ParentId, RegionKind ParentKind, MemberGraph &Graph,
+      NodeKey &HeadNode,
+      std::set<std::pair<NodeKey, NodeKey>> &FailedAttempts) {
+    if (!Graph.containsNode(HeadNode)) {
+      return false;
+    }
+
+    MemberGraph GraphCopy = Graph;
+
+    std::set<NodeKey> HeadInPreds = Graph.preds(HeadNode);
+    for (NodeKey Pred : HeadInPreds) {
+      GraphCopy.removeEdge(Pred, HeadNode);
+    }
+
+    std::vector<NodeKey> Endnodes;
+    for (NodeKey Node : GraphCopy.Nodes) {
+      if (GraphCopy.succs(Node).empty()) {
+        Endnodes.push_back(Node);
+      }
+    }
+    if (Endnodes.empty()) {
+      return false;
+    }
+    std::sort(Endnodes.begin(), Endnodes.end(),
+              [&](NodeKey A, NodeKey B) {
+                return nodeSortKey(A) < nodeSortKey(B);
+              });
+
+    bool AddDummyEndnode = false;
+    if (Endnodes.size() > 1) {
+      AddDummyEndnode = true;
+    } else if (!HeadInPreds.empty() &&
+               HeadInPreds.count(Endnodes.front()) == 0) {
+      AddDummyEndnode = true;
+    }
+
+    std::optional<NodeKey> DummyEndnode;
+    if (AddDummyEndnode) {
+      DummyEndnode = NodeKey::dummy();
+      GraphCopy.addNode(*DummyEndnode);
+      for (NodeKey End : Endnodes) {
+        GraphCopy.addEdge(End, *DummyEndnode);
+      }
+      Endnodes = {*DummyEndnode};
+    }
+
+    DomInfo Doms = computeDomInfo(GraphCopy, HeadNode, /*Reverse=*/false);
+    DomInfo PostDoms = computeDomInfo(GraphCopy, Endnodes.front(),
+                                      /*Reverse=*/true);
+
+    std::vector<NodeKey> Postorder = dfsPostorder(GraphCopy, HeadNode);
+    for (NodeKey Node : Postorder) {
+      if (DummyEndnode.has_value() && Node == *DummyEndnode) {
+        continue;
+      }
+      if (ParentKind == RegionKind::NaturalLoop && Node == HeadNode) {
+        continue;
+      }
+      if (!GraphCopy.containsNode(Node)) {
+        continue;
+      }
+
+      if (GraphCopy.succs(Node).empty()) {
+        // Single-node terminal regions are intentionally left in their
+        // parent; the parent already owns the block and renders it directly.
+        continue;
+      }
+
+      if (!PostDoms.has(Node)) {
+        continue;
+      }
+      NodeKey PostdomNode = PostDoms.idom(Node);
+      while (PostDoms.has(PostdomNode)) {
+        std::pair<NodeKey, NodeKey> Attempt{Node, PostdomNode};
+        if (FailedAttempts.count(Attempt) == 0 &&
+            checkRegion(GraphCopy, Node, PostdomNode, Doms)) {
+          std::set<NodeKey> Frontier = {PostdomNode};
+            std::optional<std::set<NodeKey>> RegionNodes =
+                computeRegionNodes(GraphCopy, Node, Frontier, DummyEndnode);
+          if (RegionNodes.has_value() &&
+              isAcyclicSubgraph(GraphCopy, *RegionNodes)) {
+            // The quotient graph only contains members of the parent region.
+            // Expand the candidate back to real CFG blocks and check its true
+            // external successors: an acyclic region must be single-exit
+            // (SESE), so a loop escape edge to a block outside the parent
+            // that creates multiple exits must not be collapsed into one.
+            std::vector<BlockId> CandidateBlocks =
+                memberBlocks(*RegionNodes);
+            std::set<BlockId> CandidateBlockSet(CandidateBlocks.begin(),
+                                                CandidateBlocks.end());
+            bool HasMultipleExternalSuccessors =
+                collectSuccessors(Cfg, CandidateBlockSet).size() > 1;
+            // A synthetic goto block is a deoptimization artifact whose goto
+            // must survive so shared switch-default / reused-entry edge
+            // identities stay intact.  Wrapping it in an acyclic child region
+            // lets the parent inline the target and drop that goto.
+            bool ContainsSyntheticGoto = false;
+            bool ContainsTerminalOnlyMultiExitLoop = false;
+            for (NodeKey Member : *RegionNodes) {
+              if (Member.Kind == 0) {
+                const CFGBlock *Block = Cfg.getBlock(Member.Id);
+                if (Block != nullptr &&
+                    Block->CopyKind == CFGBlockCopyKind::SyntheticGoto) {
+                  ContainsSyntheticGoto = true;
+                }
+                continue;
+              }
+              if (Member.Kind != 1) {
+                continue;
+              }
+              const Region *ChildRegion = Tree.getRegion(Member.Id);
+              if (ChildRegion == nullptr ||
+                  ChildRegion->Kind != RegionKind::NaturalLoop ||
+                  ChildRegion->Successors.size() <= 1) {
+                continue;
+              }
+              bool AllTerminal = true;
+              for (BlockId Succ : ChildRegion->Successors) {
+                const CFGBlock *SuccBlock = Cfg.getBlock(Succ);
+                if (SuccBlock == nullptr ||
+                    (SuccBlock->Terminator != TerminatorKind::Return &&
+                     SuccBlock->Terminator != TerminatorKind::Unreachable)) {
+                  AllTerminal = false;
+                  break;
+                }
+              }
+              if (AllTerminal) {
+                ContainsTerminalOnlyMultiExitLoop = true;
+              }
+            }
+            // If the only nodes outside the candidate region are an entry
+            // prefix, the candidate merely wraps a multi-exit loop together
+            // with all of its terminal exits.  Such a region has no follow and
+            // multiple exits; leave that shape to the parent so both exits are
+            // still rendered instead of collapsing onto one of them.
+            bool WrapsOnlyEntryPrefix =
+                ContainsTerminalOnlyMultiExitLoop &&
+                Graph.Nodes.size() <= RegionNodes->size() + 1;
+            bool CoversWholeLoopBody =
+                ParentKind == RegionKind::NaturalLoop &&
+                RegionNodes->count(HeadNode) == 0 &&
+                RegionNodes->size() + 1 == Graph.Nodes.size();
+            bool HasSwitchMember = false;
+            for (NodeKey Member : *RegionNodes) {
+              if (Member.Kind == 0) {
+                const CFGBlock *Block = Cfg.getBlock(Member.Id);
+                if (Block != nullptr &&
+                    Block->Terminator == TerminatorKind::Switch) {
+                  HasSwitchMember = true;
+                  break;
+                }
+              }
+            }
+            bool ContainsParentLoopContinue = false;
+            if (ParentKind == RegionKind::NaturalLoop) {
+              const Region *ParentRegion = Tree.getRegion(ParentId);
+              BlockId ParentHead =
+                  ParentRegion == nullptr ? InvalidBlockId : ParentRegion->Head;
+              if (ParentHead != InvalidBlockId) {
+                for (NodeKey Member : *RegionNodes) {
+                  if (Member.Kind == 0) {
+                    const CFGBlock *Block = Cfg.getBlock(Member.Id);
+                    if (Block != nullptr &&
+                        std::find(Block->Successors.begin(),
+                                  Block->Successors.end(),
+                                  ParentHead) != Block->Successors.end()) {
+                      ContainsParentLoopContinue = true;
+                      break;
+                    }
+                  } else if (Member.Kind == 1) {
+                    const Region *Child = Tree.getRegion(Member.Id);
+                    if (Child != nullptr &&
+                        std::find(Child->Successors.begin(),
+                                  Child->Successors.end(),
+                                  ParentHead) != Child->Successors.end()) {
+                      ContainsParentLoopContinue = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            if (HasMultipleExternalSuccessors || CoversWholeLoopBody ||
+                ContainsParentLoopContinue ||
+                HasSwitchMember || ContainsSyntheticGoto ||
+                WrapsOnlyEntryPrefix) {
+              FailedAttempts.insert(Attempt);
+              if (!Doms.dominates(Node, PostdomNode)) break;
+              NodeKey Next = PostDoms.idom(PostdomNode);
+              if (Next == PostdomNode || !PostDoms.has(PostdomNode)) break;
+              PostdomNode = Next;
+              continue;
+            }
+            createAcyclicRegion(ParentId, ParentKind, Graph, HeadNode, Node,
+                                *RegionNodes, Frontier, DummyEndnode);
+            return true;
+          }
+        }
+        FailedAttempts.insert(Attempt);
+        if (!Doms.dominates(Node, PostdomNode)) {
+          break;
+        }
+        NodeKey Next = PostDoms.idom(PostdomNode);
+        if (Next == PostdomNode || !PostDoms.has(PostdomNode)) {
+          break;
+        }
+        PostdomNode = Next;
+      }
+    }
+    return false;
+  }
+
+  void createAcyclicRegion(RegionId ParentId, RegionKind ParentKind,
+                           MemberGraph &Graph, NodeKey &HeadNode,
+                           NodeKey StartNode,
+                           const std::set<NodeKey> &RegionNodes,
+                           const std::set<NodeKey> &Frontier,
+                           std::optional<NodeKey> DummyEndnode) {
+    (void)ParentKind;
+    std::vector<BlockId> Blocks = memberBlocks(RegionNodes);
+
+    Region NewRegion;
+    NewRegion.Kind = RegionKind::Acyclic;
+    NewRegion.Head = firstBlockOfNode(StartNode);
+    NewRegion.Blocks = Blocks;
+    std::set<BlockId> BlockSet(Blocks.begin(), Blocks.end());
+    NewRegion.Successors = collectSuccessors(Cfg, BlockSet);
+    if (NewRegion.Successors.size() == 1) {
+      NewRegion.Follow = NewRegion.Successors.front();
+    }
+
+    std::vector<RegionId> ChildRegions;
+    for (NodeKey Node : RegionNodes) {
+      if (Node.Kind == 1) {
+        ChildRegions.push_back(Node.Id);
+      }
+    }
+    std::sort(ChildRegions.begin(), ChildRegions.end(),
+              [&](RegionId A, RegionId B) {
+                const Region *RA = Tree.getRegion(A);
+                const Region *RB = Tree.getRegion(B);
+                BlockId HA = RA == nullptr ? InvalidBlockId : RA->Head;
+                BlockId HB = RB == nullptr ? InvalidBlockId : RB->Head;
+                return std::tie(HA, A) < std::tie(HB, B);
+              });
+    NewRegion.Children = ChildRegions;
+
+    RegionId NewRegionId = Tree.addRegion(std::move(NewRegion));
+    Region *Parent = Tree.getRegion(ParentId);
+    if (Parent != nullptr) {
+      std::vector<RegionId> RebuiltChildren;
+      RebuiltChildren.reserve(Parent->Children.size());
+      for (RegionId ChildId : Parent->Children) {
+        if (RegionNodes.count(NodeKey::region(ChildId)) != 0) {
+          continue;
+        }
+        RebuiltChildren.push_back(ChildId);
+      }
+      RebuiltChildren.push_back(NewRegionId);
+      Parent->Children = std::move(RebuiltChildren);
+    }
+
+    // Abstract the members in the parent's working quotient graph.
+    std::set<NodeKey> InSources;
+    for (NodeKey Pred : Graph.preds(StartNode)) {
+      if (RegionNodes.count(Pred) == 0) {
+        InSources.insert(Pred);
+      }
+    }
+    std::set<NodeKey> OutTargets;
+    for (NodeKey Member : RegionNodes) {
+      for (NodeKey Succ : Graph.succs(Member)) {
+        if (RegionNodes.count(Succ) == 0) {
+          OutTargets.insert(Succ);
+        }
+      }
+    }
+
+    for (NodeKey Member : RegionNodes) {
+      Graph.removeNode(Member);
+    }
+    NodeKey NewNode = NodeKey::region(NewRegionId);
+    Graph.addNode(NewNode);
+    for (NodeKey Src : InSources) {
+      Graph.addEdge(Src, NewNode);
+    }
+    for (NodeKey Dst : OutTargets) {
+      Graph.addEdge(NewNode, Dst);
+    }
+    for (NodeKey FrontierNode : Frontier) {
+      if (DummyEndnode.has_value() && FrontierNode == *DummyEndnode) {
+        continue;
+      }
+      if (Graph.containsNode(FrontierNode)) {
+        Graph.addEdge(NewNode, FrontierNode);
+      }
+    }
+
+    if (RegionNodes.count(HeadNode) != 0) {
+      HeadNode = NewNode;
+    }
+  }
+};
+
 } // namespace
 
 RegionTree RegionIdentifier::identifyRoot(const StructuredCFG &Cfg) {
@@ -330,6 +1279,10 @@ RegionTree RegionIdentifier::identifyRoot(const StructuredCFG &Cfg) {
   RegionId RootId = Tree.addRegion(std::move(Root));
   Tree.setRoot(RootId);
   identifyNaturalLoopChildren(Cfg, Tree, RootId);
+  if (const char *Disable = std::getenv("NOTDEC_DISABLE_ACYCLIC_REGIONS");
+      Disable == nullptr || Disable[0] == '\0' || Disable[0] == '0') {
+    AcyclicRegionIdentifier(Cfg, Tree).run();
+  }
   return Tree;
 }
 

@@ -5,6 +5,8 @@
 
 #include "structuring_analysis_test_helpers.h"
 
+#include <set>
+
 void testMutableRegionGraphCheckpointRestoresMutations() {
   StructuredCFG Cfg;
   Cfg.addBlock(block(0, {1}));
@@ -2072,4 +2074,149 @@ void testRegionSimplifierKeepsTodoExit() {
 
   assert(!runRegionSimplifiers(Cfg, Tree, Tree.root()));
   assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
+}
+
+namespace {
+
+unsigned countRegionsOfKind(const RegionTree &Regions, RegionKind Kind) {
+  unsigned Count = 0;
+  for (const Region &Region : Regions.regions()) {
+    if (Region.Kind == Kind) {
+      ++Count;
+    }
+  }
+  return Count;
+}
+
+} // namespace
+
+void testRegionIdentifierCreatesAcyclicDiamondRegion() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+  Cfg.addBlock(block(1, {3}));
+  Cfg.addBlock(block(2, {3}));
+  Cfg.addBlock(block(3, {}));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  assert(Regions.root() != InvalidRegionId);
+  assert(countRegionsOfKind(Regions, RegionKind::Acyclic) > 0);
+  for (const Region &Region : Regions.regions()) {
+    if (Region.Kind != RegionKind::Acyclic) {
+      continue;
+    }
+    assert(Region.Head != InvalidBlockId);
+    assert(std::find(Region.Blocks.begin(), Region.Blocks.end(), Region.Head) !=
+           Region.Blocks.end());
+    assert(Region.Blocks.size() >= 2);
+  }
+}
+
+void testRegionIdentifierSkipsAcyclicRegionContainingSyntheticGoto() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  CFGBlock Synthetic = block(1, {2});
+  Synthetic.Origin = CFGBlockOrigin::Synthetic;
+  Synthetic.CopyKind = CFGBlockCopyKind::SyntheticGoto;
+  Synthetic.CreatedBy = CFGBlockCreator::SAILRDeoptimization;
+  Synthetic.SyntheticSource = 0;
+  Synthetic.SyntheticTarget = 2;
+  Cfg.addBlock(std::move(Synthetic));
+  CFGBlock DefaultCopy = copiedBlock(2, 3, {});
+  Cfg.addBlock(std::move(DefaultCopy));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  assert(countRegionsOfKind(Regions, RegionKind::Acyclic) == 0);
+}
+
+void testRegionIdentifierLeavesMultiExitTerminalLoopToParent() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  Cfg.addBlock(switchBlock(1, {4, 2, 3, 5}));
+  Cfg.addBlock(block(2, {1}));
+  Cfg.addBlock(block(3, {1}));
+  Cfg.addBlock(block(4, {}));
+  Cfg.addBlock(block(5, {}));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  assert(countRegionsOfKind(Regions, RegionKind::Acyclic) == 0);
+  assert(countRegionsOfKind(Regions, RegionKind::NaturalLoop) == 1);
+  const Region *Root = Regions.getRegion(Regions.root());
+  assert(Root != nullptr);
+  assert(Root->Children.size() == 1);
+  const Region *Loop = Regions.getRegion(Root->Children.front());
+  assert(Loop != nullptr && Loop->Kind == RegionKind::NaturalLoop);
+  assert(Loop->Head == 1);
+  assert(Loop->Blocks == std::vector<BlockId>({1, 2, 3}));
+}
+
+namespace {
+
+bool regionTreeIsLaminar(const RegionTree &Regions) {
+  const std::vector<Region> &All = Regions.regions();
+  for (std::size_t I = 0; I < All.size(); ++I) {
+    std::set<BlockId> A(All[I].Blocks.begin(), All[I].Blocks.end());
+    for (std::size_t J = I + 1; J < All.size(); ++J) {
+      std::set<BlockId> B(All[J].Blocks.begin(), All[J].Blocks.end());
+      bool Disjoint = true;
+      for (BlockId Block : A) {
+        if (B.count(Block) != 0) {
+          Disjoint = false;
+          break;
+        }
+      }
+      if (Disjoint) {
+        continue;
+      }
+      bool ASubsetB = std::includes(B.begin(), B.end(), A.begin(), A.end());
+      bool BSubsetA = std::includes(A.begin(), A.end(), B.begin(), B.end());
+      if (!ASubsetB && !BSubsetA) {
+        return false;
+      }
+    }
+  }
+  for (const Region &R : All) {
+    std::set<BlockId> ParentBlocks(R.Blocks.begin(), R.Blocks.end());
+    for (RegionId ChildId : R.Children) {
+      const Region *Child = Regions.getRegion(ChildId);
+      if (Child == nullptr) {
+        return false;
+      }
+      for (BlockId Block : Child->Blocks) {
+        if (ParentBlocks.count(Block) == 0) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+} // namespace
+
+void testNaturalLoopInnerAcyclicRespectsLoopExitSESE() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 9}));
+  Cfg.addBlock(branchBlock(1, {2, 8}));
+  Cfg.addBlock(block(2, {3}));
+  Cfg.addBlock(block(3, {0}));
+  Cfg.addBlock(block(8, {}));
+  Cfg.addBlock(block(9, {}));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  assert(Regions.root() != InvalidRegionId);
+  assert(countRegionsOfKind(Regions, RegionKind::NaturalLoop) == 1);
+  for (const Region &R : Regions.regions()) {
+    if (R.Kind != RegionKind::Acyclic) {
+      continue;
+    }
+    assert(!(R.Follow == 3 &&
+             R.Successors == std::vector<BlockId>({3, 8})));
+    assert(R.Successors.size() <= 1);
+    if (R.Successors.size() == 1) {
+      assert(R.Follow == R.Successors.front());
+    } else {
+      assert(R.Follow == InvalidBlockId);
+    }
+  }
+  assert(regionTreeIsLaminar(Regions));
 }

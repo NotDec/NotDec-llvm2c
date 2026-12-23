@@ -124,6 +124,8 @@ bool isNodeKind(const StructuredTree &Tree, NodeId Id, StructuredNodeKind Kind) 
 
 void dropGotoIntoFollowingNode(StructuredNode &Node,
                                StructuredTree &Tree);
+NodeId rewriteTrailingGotoToBreak(StructuredTree &Tree, NodeId Id,
+                                  BlockId Target, bool &Changed);
 void cleanupStructuredGotos(const StructuredCFG &Cfg, StructuredTree &Tree,
                             NodeId Id);
 bool gotoTargetDeep(const StructuredTree &Tree, NodeId Id, BlockId &Target);
@@ -444,6 +446,12 @@ bool reduceSequenceOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
         To->Blocks.front() == R.Head) {
       continue;
     }
+    // Never absorb the latch back into a node that already carries the loop
+    // head: that would collapse the cycle into a straight-line sequence and
+    // lose the loop.  Keep the header/latch pair for the cyclic schemas.
+    if (Graph.hasEdge(ToId, FromId)) {
+      continue;
+    }
     if (collapseCrossesNaturalLoopBoundary(Cfg, Regions, R, Graph,
                                            {FromId, ToId})) {
       continue;
@@ -468,9 +476,6 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
         Header->Succs.size() != 2) {
       continue;
     }
-    if (R.Kind == RegionKind::NaturalLoop && Header->Blocks.front() == R.Head) {
-      continue;
-    }
     const CFGBlock *Tail = Cfg.getBlock(Header->Blocks.back());
     if (Tail == nullptr || Tail->Terminator != TerminatorKind::Branch ||
         Tail->Successors.size() != 2) {
@@ -488,10 +493,6 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     if (TrueNode == nullptr || FalseNode == nullptr) {
       continue;
     }
-    if (TrueNode->ExternalPlaceholder || FalseNode->ExternalPlaceholder) {
-      continue;
-    }
-
     GraphNodeId FollowId = InvalidGraphNodeId;
     GraphNodeId ThenId = InvalidGraphNodeId;
     GraphNodeId ElseId = InvalidGraphNodeId;
@@ -500,13 +501,16 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     int Pattern = 0;
 
     auto IsTerminalNode = [&](const MutableRegionNode *Node) {
-      if (Node == nullptr || !Node->Succs.empty() || Node->Blocks.empty()) {
+      if (Node == nullptr || Node->ExternalPlaceholder ||
+          !Node->Succs.empty() || Node->Blocks.empty()) {
         return false;
       }
       const CFGBlock *Block = Cfg.getBlock(Node->Blocks.back());
       return Block != nullptr &&
              (Block->Terminator == TerminatorKind::Return ||
-              Block->Terminator == TerminatorKind::Unreachable);
+              Block->Terminator == TerminatorKind::Unreachable ||
+              (Block->Terminator == TerminatorKind::Fallthrough &&
+               Block->Successors.empty()));
     };
 
     if (TrueNode->Preds.size() == 1 && TrueNode->Succs.size() == 1 &&
@@ -527,17 +531,21 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
       ElseId = FalseId;
       FollowId = TrueNode->Succs[0];
       Pattern = 3;
-    } else if (TrueNode->Preds.size() == 1 && FalseNode->Preds.size() == 1 &&
-               IsTerminalNode(TrueNode) && FalseNode->Succs.size() == 1 &&
-               FalseNode->Succs[0] != HeaderId &&
-               !Graph.hasEdge(FalseNode->Succs[0], HeaderId)) {
+    } else if (TrueNode->Preds.size() == 1 &&
+               IsTerminalNode(TrueNode) &&
+               (FalseNode->Succs.empty() ||
+                (FalseNode->Succs.size() == 1 &&
+                 FalseNode->Succs[0] != HeaderId &&
+                 !Graph.hasEdge(FalseNode->Succs[0], HeaderId)))) {
       ThenId = TrueId;
       FollowId = FalseId;
       Pattern = 4;
-    } else if (TrueNode->Preds.size() == 1 && FalseNode->Preds.size() == 1 &&
-               TrueNode->Succs.size() == 1 && TrueNode->Succs[0] != HeaderId &&
-               !Graph.hasEdge(TrueNode->Succs[0], HeaderId) &&
-               IsTerminalNode(FalseNode)) {
+    } else if (FalseNode->Preds.size() == 1 &&
+               IsTerminalNode(FalseNode) &&
+               (TrueNode->Succs.empty() ||
+                (TrueNode->Succs.size() == 1 &&
+                 TrueNode->Succs[0] != HeaderId &&
+                 !Graph.hasEdge(TrueNode->Succs[0], HeaderId)))) {
       ThenId = FalseId;
       FollowId = TrueId;
       NegateCondition = true;
@@ -552,12 +560,22 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
       continue;
     }
 
+    if (R.Kind == RegionKind::NaturalLoop && Header->Blocks.front() == R.Head &&
+        Pattern != 3) {
+      // A loop header branch is normally the loop condition and belongs to
+      // the cyclic schemas.  A do/while body can, however, start with an
+      // ordinary diamond whose two arms both stay inside the loop and meet
+      // at the latch; skipping it leaves an unnecessary goto to the join.
+      continue;
+    }
+
     const MutableRegionNode *Then = Graph.getNode(ThenId);
     const MutableRegionNode *Else =
         ElseId == InvalidGraphNodeId ? nullptr : Graph.getNode(ElseId);
-    if (Then == nullptr ||
+    if (Then == nullptr || Then->ExternalPlaceholder ||
         (!HasTerminalElse && Graph.getNode(FollowId) == nullptr) ||
-        (ElseId != InvalidGraphNodeId && Else == nullptr)) {
+        (ElseId != InvalidGraphNodeId &&
+         (Else == nullptr || Else->ExternalPlaceholder))) {
       continue;
     }
 
@@ -619,15 +637,24 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
 
 NodeId buildSwitchCaseBody(const StructuredCFG &Cfg,
                            const MutableRegionNode *CaseNode,
-                           StructuredTree &Tree) {
+                           StructuredTree &Tree,
+                           BlockId FollowBlock = InvalidBlockId) {
   StructuredNode Body;
   Body.Kind = StructuredNodeKind::Sequence;
   bool NeedsBreak = true;
   if (CaseNode != nullptr) {
     if (CaseNode->StructuredRoot != InvalidNodeId) {
-      Body.Children.push_back(CaseNode->StructuredRoot);
-      NeedsBreak =
-          !endsWithUnconditionalRenderedTransfer(Tree, CaseNode->StructuredRoot);
+      NodeId StructuredRoot = CaseNode->StructuredRoot;
+      if (FollowBlock != InvalidBlockId) {
+        bool Changed = false;
+        NodeId Rewritten = rewriteTrailingGotoToBreak(
+            Tree, StructuredRoot, FollowBlock, Changed);
+        if (Changed) {
+          StructuredRoot = Rewritten;
+        }
+      }
+      Body.Children.push_back(StructuredRoot);
+      NeedsBreak = !endsWithUnconditionalRenderedTransfer(Tree, StructuredRoot);
     } else {
       for (BlockId Block : CaseNode->Blocks) {
         appendBlockLabel(Block, Body, Tree);
@@ -771,7 +798,14 @@ bool reduceSwitchOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
 
     GraphNodeId DefaultId = Targets.front();
     if (!Tail->Successors.empty()) {
-      SwitchNode.DefaultTarget = Tail->Successors.front();
+    SwitchNode.DefaultTarget = Tail->Successors.front();
+    }
+    BlockId FollowBlock = InvalidBlockId;
+    if (FollowId != InvalidGraphNodeId) {
+      const MutableRegionNode *FollowNode = Graph.getNode(FollowId);
+      if (FollowNode != nullptr && !FollowNode->Blocks.empty()) {
+        FollowBlock = FollowNode->Blocks.front();
+      }
     }
     // Cases sharing one target must reuse a single body NodeId;
     // building the body per case wraps the same StructuredRoot in
@@ -784,7 +818,8 @@ bool reduceSwitchOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
         return It->second;
       }
       NodeId Body = buildSwitchCaseBody(
-          Cfg, CaseId == FollowId ? nullptr : Graph.getNode(CaseId), Tree);
+          Cfg, CaseId == FollowId ? nullptr : Graph.getNode(CaseId), Tree,
+          FollowBlock);
       CaseBodyByTarget.emplace(Target, Body);
       return Body;
     };
@@ -1332,6 +1367,9 @@ collectVirtualizableEdges(const Region &R, const MutableRegionGraph &Graph) {
           Node.Blocks.empty() ? InvalidBlockId : Node.Blocks.back();
       BlockId ToBlock =
           SuccNode->Blocks.empty() ? InvalidBlockId : SuccNode->Blocks.front();
+      if (R.Kind == RegionKind::Acyclic && ToBlock == R.Follow) {
+        continue;
+      }
       VirtualEdgeKind Kind = VirtualEdgeKind::Goto;
       if (R.Kind == RegionKind::NaturalLoop && ToBlock == R.Head) {
         Kind = VirtualEdgeKind::Continue;
@@ -1399,6 +1437,9 @@ std::vector<VirtualEdge> collectOverlayVirtualizableEdges(
     BlockId ToBlock = ToGraphNode->Blocks.empty()
                           ? InvalidBlockId
                           : ToGraphNode->Blocks.front();
+    if (R.Kind == RegionKind::Acyclic && ToBlock == R.Follow) {
+      continue;
+    }
     VirtualEdgeKind Kind = VirtualEdgeKind::Goto;
     if (R.Kind == RegionKind::NaturalLoop && ToBlock == R.Head) {
       Kind = VirtualEdgeKind::Continue;
@@ -2957,6 +2998,34 @@ NodeId dropTrailingSyntheticExitToTarget(StructuredTree &Tree, NodeId Id,
   return Id;
 }
 
+NodeId rewriteTrailingGotoToBreak(StructuredTree &Tree, NodeId Id,
+                                  BlockId Target, bool &Changed) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return Id;
+  }
+  if (Node->Kind == StructuredNodeKind::Goto && Node->Target == Target) {
+    Changed = true;
+    StructuredNode Break;
+    Break.Kind = StructuredNodeKind::Break;
+    return Tree.addNode(std::move(Break));
+  }
+  if (Node->Kind != StructuredNodeKind::Sequence || Node->Children.empty()) {
+    return Id;
+  }
+  StructuredNode Copy = *Node;
+  bool ChildChanged = false;
+  NodeId NewLast =
+      rewriteTrailingGotoToBreak(Tree, Copy.Children.back(), Target,
+                                 ChildChanged);
+  if (!ChildChanged) {
+    return Id;
+  }
+  Copy.Children.back() = NewLast;
+  Changed = true;
+  return Tree.addNode(std::move(Copy));
+}
+
 void dropGotoIntoFollowingNode(StructuredNode &Node, StructuredTree &Tree) {
   if (Node.Kind != StructuredNodeKind::Sequence || Node.Children.size() < 2) {
     return;
@@ -2997,7 +3066,6 @@ void dropGotoIntoFollowingNode(StructuredNode &Node, StructuredTree &Tree) {
         Current = Tree.getNode(NewCurrent);
       }
     }
-
     if (Current != nullptr && HasNext &&
         Current->Kind == StructuredNodeKind::Goto &&
         Current->Target == NextEntry) {
@@ -6182,7 +6250,8 @@ StructuredTree PhoenixStructurer::structure(const StructuredCFG &Cfg) {
                    << " children=" << Reg.Children.size() << "\n";
     }
   }
-  return RecursiveStructurer().structure(Cfg, Manager, *this);
+  StructuredTree Tree = RecursiveStructurer().structure(Cfg, Manager, *this);
+  return Tree;
 }
 
 NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,

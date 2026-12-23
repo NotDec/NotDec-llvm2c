@@ -15,6 +15,7 @@ constexpr RegionId InvalidRegionId = std::numeric_limits<RegionId>::max();
 enum class RegionKind {
   Root,
   NaturalLoop,
+  Acyclic,
 };
 
 // A region is the unit that recursive structuring works on. The first version

@@ -1517,16 +1517,39 @@ void OverlayManager::setStructuredRoot(RegionId Id, NodeId RootId,
   // A child reducer that collapsed its members through replaceNodes re-pointed
   // the shared edges entering the region at the root it produced at that time.
   // The parent view now names the final root instead, so any edge that still
-  // carries an earlier structured key of this region matches no member and the
-  // parent graph drops it, leaving the region without its predecessor (the
-  // enclosing block then folds its remaining successor as if this region were
-  // unreachable from it).  Re-point those edges to the final root.
+  // carries an earlier structured key of this region (or of a descendant region
+  // that this region now wraps) matches no member and the parent graph drops
+  // it, leaving the region without its predecessor (the enclosing block then
+  // folds its remaining successor as if this region were unreachable from it).
+  // Re-point those external incoming edges to the final root.
+  auto IsSameOrDescendantRegion = [&](RegionId Candidate,
+                                      RegionId Ancestor) {
+    for (RegionId Cur = Candidate; Cur != InvalidRegionId;
+         Cur = parentOf(Cur)) {
+      if (Cur == Ancestor) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto NodeInsideRegion = [&](const OverlayNodeKey &Key) {
+    if (Key.isBlock()) {
+      return IsSameOrDescendantRegion(ownerOf(Key.Block), Id);
+    }
+    if (Key.isStructured()) {
+      return IsSameOrDescendantRegion(Key.Region, Id);
+    }
+    return false;
+  };
   for (auto &Entry : SharedNodeSuccessors) {
+    const bool FromInside = NodeInsideRegion(Entry.first);
     std::vector<OverlayNodeKey> &Succs = Entry.second;
     std::vector<OverlayNodeKey> Deduped;
     Deduped.reserve(Succs.size());
     for (const OverlayNodeKey &Succ : Succs) {
-      if (!(Succ == ResultNode) && Succ.isStructured() && Succ.Region == Id) {
+      if (!(Succ == ResultNode) && Succ.isStructured() &&
+          (Succ.Region == Id ||
+           (!FromInside && IsSameOrDescendantRegion(Succ.Region, Id)))) {
         appendUniqueNodeKey(Deduped, ResultNode);
       } else {
         appendUniqueNodeKey(Deduped, Succ);
