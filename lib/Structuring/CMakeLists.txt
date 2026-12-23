@@ -1,5 +1,6 @@
 add_library(notdec-backend-structuring STATIC
     StructuredCFG.cpp
+    CFGKATVerifier.cpp
     Region.cpp
     RegionOverlay.cpp
     RegionIdentifier.cpp

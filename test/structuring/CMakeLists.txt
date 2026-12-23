@@ -71,3 +71,15 @@ target_link_libraries(skeleton-dsl-test
 add_test(NAME skeleton-dsl
   COMMAND skeleton-dsl-test
 )
+
+add_executable(cf-gkat-test
+  cf_gkat_test.cpp
+)
+target_link_libraries(cf-gkat-test
+  PRIVATE
+  notdec-backend-structuring
+)
+
+add_test(NAME cf-gkat
+  COMMAND cf-gkat-test
+)
