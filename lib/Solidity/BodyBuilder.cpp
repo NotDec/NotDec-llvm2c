@@ -2339,8 +2339,20 @@ std::optional<ExprPtr> multiWordReturnExpr(const llvm::Value &V) {
     }
     Current = Insert->getAggregateOperand();
   }
-  if (!llvm::isa<llvm::UndefValue, llvm::PoisonValue,
-                   llvm::ConstantAggregateZero>(Current)) {
+  if (const auto *ConstStruct = llvm::dyn_cast<llvm::ConstantStruct>(Current)) {
+    if (ConstStruct->getNumOperands() != Count) {
+      return std::nullopt;
+    }
+    for (unsigned I = 0; I < Count; ++I) {
+      if (Elements[I] == nullptr) {
+        const llvm::Constant *Field = ConstStruct->getOperand(I);
+        if (!llvm::isa<llvm::UndefValue, llvm::PoisonValue>(Field)) {
+          Elements[I] = Field;
+        }
+      }
+    }
+  } else if (!llvm::isa<llvm::UndefValue, llvm::PoisonValue,
+                        llvm::ConstantAggregateZero>(Current)) {
     return std::nullopt;
   }
   std::vector<ExprPtr> Values;
