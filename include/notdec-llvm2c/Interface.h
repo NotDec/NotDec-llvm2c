@@ -59,6 +59,11 @@ struct Options {
   std::string StructuringConfigPath;
   // 空表示不写诊断文件。交互式工作流把它指到 out/ 下的 JSON。
   std::string diagnosticsPath;
+  // structuring.json 的 functions 键仍可能使用 names.json 重命名前的 IR
+  // 函数名。键为 llvm2c 实际看到的函数名，值为对应的原始 IR 函数名列表；
+  // StructuringDriver 按当前函数名查表时同时考虑这些别名。
+  std::map<std::string, std::vector<std::string>>
+      structuring_function_aliases;
   // GEP 规范化：把 IR 层无法表达"可读访问"的 GEP 折叠成 gep i8 + 字节偏移。
   // 关掉只用于 A/B 对比，后端本身两条路径都支持。
   bool canonicalizeGEP = true;

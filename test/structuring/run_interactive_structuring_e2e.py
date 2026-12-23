@@ -274,6 +274,26 @@ default:
 }
 """
 
+ALIAS_FAILURE_FUNCTION = r"""
+define i32 @__NAME__(i32 %x, i32 %y) {
+entry:
+  br label %head
+head:
+  %c0 = icmp eq i32 %x, 0
+  br i1 %c0, label %body, label %exit
+body:
+  call void @tick()
+  %c1 = icmp eq i32 %y, 0
+  br i1 %c1, label %done, label %cont
+cont:
+  br label %head
+done:
+  ret i32 1
+exit:
+  ret i32 0
+}
+"""
+
 
 def resolve_notdec_llvm2c(exe: Path) -> Path:
     if exe.exists():
@@ -867,6 +887,257 @@ def main() -> int:
                     failures.append(
                         f"semantic structuring output missing loop:\n{body}"
                     )
+
+            # 11b. names.json renames @e2e -> renamed_e2e before structuring.
+            #     structuring.json must still match an original IR-name key, a
+            #     renamed-name key must match directly, and having both keys
+            #     must fail loudly instead of silently picking one.
+            rename_names_path = work / "names-rename.json"
+            rename_names_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "values": [
+                            {"anchor": "@e2e", "name": "renamed_e2e"}
+                        ],
+                    }
+                )
+            )
+            base_config = json.loads(config_path.read_text())
+            e2e_function_config = base_config["functions"]["e2e"]
+
+            def write_alias_config(path: Path, keys: list[str]) -> None:
+                path.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "functions": {
+                                key: e2e_function_config for key in keys
+                            },
+                        },
+                        indent=2,
+                    )
+                )
+
+            alias_cases = [
+                ("original-key", ["e2e"], True),
+                ("renamed-key", ["renamed_e2e"], True),
+                ("ambiguous-keys", ["e2e", "renamed_e2e"], False),
+            ]
+            for case_name, keys, expect_success in alias_cases:
+                alias_config_path = work / f"structuring-{case_name}.json"
+                write_alias_config(alias_config_path, keys)
+                alias_semantic_path = work / f"semantic-{case_name}.json"
+                alias_semantic_path.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "mode": "auto",
+                            "names": rename_names_path.name,
+                            "structuring": alias_config_path.name,
+                        }
+                    )
+                )
+                alias_output = work / f"{case_name}.c"
+                alias_run = run_cmd(
+                    [
+                        str(top_notdec),
+                        "--tr-level=2",
+                        f"--interactive-config={alias_semantic_path}",
+                        str(staged_ir),
+                        "-o",
+                        str(alias_output),
+                    ]
+                )
+                alias_out = alias_run.stdout + alias_run.stderr
+                if expect_success:
+                    if alias_run.returncode != 0:
+                        failures.append(
+                            f"alias case {case_name} failed:\n{alias_out}"
+                        )
+                    elif not alias_output.exists():
+                        failures.append(
+                            f"alias case {case_name} wrote no output C"
+                        )
+                    else:
+                        body = function_body(
+                            alias_output.read_text(), "renamed_e2e"
+                        )
+                        if not body:
+                            failures.append(
+                                f"alias case {case_name} missing renamed "
+                                "function:\n" + alias_output.read_text()
+                            )
+                        if "goto " in body or "structured_block_" in body:
+                            failures.append(
+                                f"alias case {case_name} still has goto:\n"
+                                + body
+                            )
+                        if "while (" not in body:
+                            failures.append(
+                                f"alias case {case_name} missing loop:\n"
+                                + body
+                            )
+                else:
+                    if alias_run.returncode == 0:
+                        failures.append(
+                            f"alias case {case_name} unexpectedly succeeded"
+                        )
+                    if "ambiguous structuring config" not in alias_out:
+                        failures.append(
+                            f"alias case {case_name} missing ambiguity "
+                            f"diagnostic:\n{alias_out}"
+                        )
+
+            # 11c. Failed/non-function renames must not create bogus
+            #      structuring aliases. Also exercise a rejected global
+            #      rename that would otherwise alias an existing function.
+            alias_failure_ir = work / "alias-failures.ll"
+            alias_failure_ir.write_text(
+                'target triple = "x86_64-unknown-linux-gnu"\n\n'
+                "declare void @tick()\n"
+                + "".join(
+                    ALIAS_FAILURE_FUNCTION.replace("__NAME__", name)
+                    for name in [
+                        "e2e",
+                        "occupied",
+                        "renamed_e2e",
+                        "renamed_g",
+                    ]
+                )
+                + "@g = global i32 0\n"
+            )
+            wrong_e2e_config = json.loads(json.dumps(e2e_function_config))
+            wrong_e2e_config["overrides"][0]["skeleton"] = WRONG_SKELETON
+
+            def run_alias_failure_case(
+                case_name: str,
+                values: list[dict[str, str]],
+                function_configs: dict[str, dict],
+            ):
+                names_path = work / f"names-{case_name}.json"
+                names_path.write_text(
+                    json.dumps({"version": 1, "values": values})
+                )
+                struct_path = work / f"structuring-{case_name}.json"
+                struct_path.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "functions": function_configs,
+                        },
+                        indent=2,
+                    )
+                )
+                semantic_path = work / f"semantic-{case_name}.json"
+                semantic_path.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "mode": "auto",
+                            "names": names_path.name,
+                            "structuring": struct_path.name,
+                        }
+                    )
+                )
+                output = work / f"{case_name}.c"
+                run = run_cmd(
+                    [
+                        str(top_notdec),
+                        "--tr-level=2",
+                        f"--interactive-config={semantic_path}",
+                        str(alias_failure_ir),
+                        "-o",
+                        str(output),
+                    ]
+                )
+                return run, output, run.stdout + run.stderr
+
+            # Missing anchor: @missing must not alias @renamed_e2e. The bogus
+            # key carries an invalid skeleton so any accidental match fails.
+            run, output, log = run_alias_failure_case(
+                "alias-missing-anchor",
+                [{"anchor": "@missing", "name": "renamed_e2e"}],
+                {"missing": wrong_e2e_config},
+            )
+            if run.returncode != 0:
+                failures.append(
+                    f"missing-anchor false alias applied override:\n{log}"
+                )
+            elif not output.exists() or not function_body(
+                output.read_text(), "renamed_e2e"
+            ):
+                failures.append(
+                    "missing-anchor case lost renamed_e2e function"
+                )
+
+            # Occupied target: @e2e -> occupied is rejected; the e2e override
+            # may match @e2e itself but must not leak to @occupied.
+            run, output, log = run_alias_failure_case(
+                "alias-occupied",
+                [{"anchor": "@e2e", "name": "occupied"}],
+                {"e2e": e2e_function_config},
+            )
+            if run.returncode != 0:
+                failures.append(
+                    f"occupied-target rename case failed:\n{log}"
+                )
+            elif not output.exists():
+                failures.append(
+                    "occupied-target rename case wrote no output C"
+                )
+            else:
+                text = output.read_text()
+                e2e_body = function_body(text, "e2e")
+                occupied_body = function_body(text, "occupied")
+                if not e2e_body or "goto " in e2e_body:
+                    failures.append(
+                        "occupied-target case did not apply override to "
+                        f"e2e:\n{e2e_body}"
+                    )
+                if "goto " not in occupied_body:
+                    failures.append(
+                        "occupied-target rename leaked e2e alias to "
+                        f"occupied:\n{occupied_body}"
+                    )
+
+            # Global variable rename @g -> renamed_g is rejected because a
+            # function already owns renamed_g. It must neither create an alias
+            # (causing ambiguity when both keys exist) nor leak the 'g' key.
+            run, output, log = run_alias_failure_case(
+                "alias-global-both",
+                [{"anchor": "@g", "name": "renamed_g"}],
+                {
+                    "renamed_g": e2e_function_config,
+                    "g": e2e_function_config,
+                },
+            )
+            if run.returncode != 0:
+                failures.append(
+                    f"global rename caused false structuring ambiguity:\n{log}"
+                )
+            elif not output.exists() or "goto " in function_body(
+                output.read_text(), "renamed_g"
+            ):
+                failures.append(
+                    "global rename case did not render renamed_g goto-free"
+                )
+
+            run, output, log = run_alias_failure_case(
+                "alias-global-bogus-key",
+                [{"anchor": "@g", "name": "renamed_g"}],
+                {"g": wrong_e2e_config},
+            )
+            if run.returncode != 0:
+                failures.append(
+                    f"global rename leaked bogus 'g' structuring alias:\n{log}"
+                )
+            elif not output.exists() or not function_body(
+                output.read_text(), "renamed_g"
+            ):
+                failures.append(
+                    "global bogus-key case lost renamed_g function"
+                )
         rejected_render = work / "rejected-render.c"
         direct_bad = run_cmd(
             [

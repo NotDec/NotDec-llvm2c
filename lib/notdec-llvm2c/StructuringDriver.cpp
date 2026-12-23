@@ -2019,8 +2019,42 @@ public:
             "failed to load structuring config '" +
             Opts.StructuringConfigPath + "': " + Error);
       }
-      auto FuncIt = Config->Functions.find(SA.getFunctionName().str());
-      if (FuncIt != Config->Functions.end()) {
+      const std::string CurrentFunctionName = SA.getFunctionName().str();
+      std::vector<std::string> CandidateKeys;
+      CandidateKeys.push_back(CurrentFunctionName);
+      auto AliasIt =
+          Opts.structuring_function_aliases.find(CurrentFunctionName);
+      if (AliasIt != Opts.structuring_function_aliases.end()) {
+        for (const std::string &Alias : AliasIt->second) {
+          if (std::find(CandidateKeys.begin(), CandidateKeys.end(), Alias) ==
+              CandidateKeys.end()) {
+            CandidateKeys.push_back(Alias);
+          }
+        }
+      }
+      std::vector<const std::string *> MatchedKeys;
+      for (const std::string &Key : CandidateKeys) {
+        if (Config->Functions.find(Key) != Config->Functions.end()) {
+          MatchedKeys.push_back(&Key);
+        }
+      }
+      if (MatchedKeys.size() > 1) {
+        std::string KeysText;
+        for (const std::string *Key : MatchedKeys) {
+          if (!KeysText.empty()) {
+            KeysText += ", ";
+          }
+          KeysText += "'" + *Key + "'";
+        }
+        throw StructuringDriverError(
+            "ambiguous structuring config for function '" +
+            CurrentFunctionName + "': multiple matching entries in '" +
+            Opts.StructuringConfigPath + "' (" + KeysText +
+            "); keep exactly one function key");
+      }
+      if (MatchedKeys.size() == 1) {
+        const std::string &MatchedKey = *MatchedKeys.front();
+        auto FuncIt = Config->Functions.find(MatchedKey);
         std::size_t OverrideIndex = 0;
         for (const inter::StructuringOverride &Override :
              FuncIt->second.Overrides) {
