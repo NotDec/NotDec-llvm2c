@@ -3142,6 +3142,41 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
     if (std::optional<ExprPtr> BuiltinEscape = evmBuiltinEscapeExpr(*Call)) {
       return *BuiltinEscape;
     }
+    if (Callee != nullptr && Call->arg_size() == 2 &&
+        Call->getType()->isIntegerTy(256)) {
+      llvm::StringRef Name = Callee->getName();
+      if (Name == "llvm.umin.i256" || Name == "llvm.umax.i256" ||
+          Name == "llvm.smin.i256" || Name == "llvm.smax.i256" ||
+          Name == "llvm.usub.sat.i256") {
+        ExprPtr L = wordOperandExpr(valueExpr(*Call->getArgOperand(0)),
+                                    *Call->getArgOperand(0));
+        ExprPtr R = wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
+                                    *Call->getArgOperand(1));
+        if (!containsUnresolvedValue(L) && !containsBareDynamicValue(L) &&
+            !containsUnresolvedValue(R) && !containsBareDynamicValue(R)) {
+          if (Name == "llvm.umin.i256" || Name == "llvm.umax.i256") {
+            const char *CmpOp = (Name == "llvm.umin.i256") ? "<" : ">";
+            return makeExpr(ConditionalExpr{
+                makeBinaryExpr(L, CmpOp, R, 4), L, R});
+          }
+          if (Name == "llvm.smin.i256" || Name == "llvm.smax.i256") {
+            const char *CmpOp = (Name == "llvm.smin.i256") ? "<" : ">";
+            ExprPtr SignedL = makeExpr(CallExpr{
+                makeExpr(IdentifierExpr{"int256"}), {L}, {}});
+            ExprPtr SignedR = makeExpr(CallExpr{
+                makeExpr(IdentifierExpr{"int256"}), {R}, {}});
+            return makeExpr(ConditionalExpr{
+                makeBinaryExpr(std::move(SignedL), CmpOp, std::move(SignedR), 4),
+                L, R});
+          }
+          // llvm.usub.sat.i256
+          return makeExpr(ConditionalExpr{
+              makeBinaryExpr(L, ">", R, 4),
+              makeBinaryExpr(L, "-", R, 11),
+              makeExpr(LiteralExpr{"0", ""})});
+        }
+      }
+    }
     if (Callee != nullptr && Call->arg_size() == 1) {
       if (std::optional<ExprPtr> Builtin =
               evmEnvBuiltinExpr(Callee->getName())) {
