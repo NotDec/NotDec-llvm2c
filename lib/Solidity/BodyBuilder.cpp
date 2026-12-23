@@ -2241,6 +2241,28 @@ std::optional<ExprPtr> rawCalldataLoadExpr(const llvm::LoadInst &Load) {
            .has_value()) {
     return std::nullopt;
   }
+  if (isCalldataBasePointer(*Load.getPointerOperand())) {
+    recordIntrinsicUse("__evm_calldataload");
+    return makeExpr(CallExpr{makeExpr(IdentifierExpr{"__evm_calldataload"}),
+                             {makeExpr(LiteralExpr{"0", ""})},
+                             {}});
+  }
+  if (const auto *GEP =
+          llvm::dyn_cast<llvm::GetElementPtrInst>(Load.getPointerOperand())) {
+    if (isCalldataBasePointer(*GEP->getPointerOperand()) &&
+        GEP->getNumIndices() == 1 &&
+        GEP->getSourceElementType()->isIntegerTy(8)) {
+      ExprPtr OffsetExpr = valueExpr(*GEP->getOperand(1));
+      if (!containsBareDynamicValue(OffsetExpr) &&
+          !containsUnresolvedValue(OffsetExpr)) {
+        recordIntrinsicUse("__evm_calldataload");
+        return makeExpr(CallExpr{
+            makeExpr(IdentifierExpr{"__evm_calldataload"}),
+            {wordOperandExpr(std::move(OffsetExpr), *GEP->getOperand(1))},
+            {}});
+      }
+    }
+  }
   const auto *IntToPtr =
       llvm::dyn_cast<llvm::IntToPtrInst>(Load.getPointerOperand());
   if (IntToPtr == nullptr) {
