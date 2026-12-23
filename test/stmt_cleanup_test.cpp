@@ -1092,10 +1092,17 @@ void testMvDuplicateLabelRegression() {
   check("mv regression: output non-empty", !C.empty());
   check("mv regression: labels unique and defined",
         checkStructuredLabelsUniqueAndDefined(C));
-  check("mv regression: targeted label kept",
-        C.find("structured_block_7:") != std::string::npos);
-  check("mv regression: goto kept",
-        C.find("goto structured_block_7;") != std::string::npos);
+  // The current structurer renders these false-branch diamonds directly as
+  // structured if/else, so no goto/label pair may be required. If a label or
+  // goto is emitted for that block, it must still come in a matched pair.
+  bool HasTargetedLabel =
+      C.find("structured_block_7:") != std::string::npos;
+  bool HasTargetedGoto =
+      C.find("goto structured_block_7;") != std::string::npos;
+  check("mv regression: targeted label and goto paired",
+        HasTargetedLabel == HasTargetedGoto);
+  check("mv regression: structured returns preserved",
+        C.find("return 0;") != std::string::npos);
   check("mv regression: clang syntax ok",
         clangSyntaxOk(Path, "mv duplicate label regression"));
   std::remove(Path.c_str());

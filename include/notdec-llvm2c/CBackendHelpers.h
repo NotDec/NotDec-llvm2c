@@ -9,12 +9,18 @@
 // 工具，避免这个头变成第二个 StructuralAnalysis.h。
 
 #include <optional>
+#include <set>
 #include <string>
 
 #include <llvm/ADT/StringRef.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Intrinsics.h>
+
+namespace clang {
+class ASTContext;
+class FunctionDecl;
+}
 
 namespace llvm {
 class BasicBlock;
@@ -39,6 +45,29 @@ std::optional<std::string> overflowHelperTypeSuffix(llvm::StringRef FName);
 
 // 共享变量名：`llvm.dbg` 之类的元数据值没有有意义的 IR 名，用用户可见名兜底。
 std::string sharedValueName(llvm::Value &Val);
+
+// 保守的局部临时变量 coalescing / 冗余 copy 清理选项。
+//
+// ProtectedVarNames 收集交互式 locals[] 覆盖命中的默认名/目标名，以及 IR
+// 语义名（IdentifierNamer::SemanticNames）。这些变量在优化中既不会被改名，
+// 也不会被合并掉或删除，从而保持 names-applied.json 与输出变量一致。
+struct LocalVarCoalescingOptions {
+  std::set<std::string> ProtectedVarNames;
+  // 单元测试直接构造 AST 时允许任意合法标量/指针局部名参与优化；正常
+  // llvm2c 流水线保持 false，只优化自动短名临时变量（vN/pN/sN/fN/bufN）。
+  bool AllowAllScalarTemps = false;
+};
+
+// 对已渲染完成的 C 函数 AST 做严格保语义的局部临时变量优化：
+//   1) 局部变量间无干扰赋值拷贝的 copy propagation 与紧邻 copy 合并；
+//   2) 冗余自赋值 / 死赋值与未引用候选 VarDecl 清理；
+//   3) 基于 CFG 活跃变量分析 + 干涉图的同精确 QualType 变量复用
+//      （先按直接 copy 边做 move coalescing，再做贪心着色）。
+// 被取地址变量、数组/结构体聚合缓冲区、参数、语义命名变量与 locals[]
+// 覆盖变量不会被合并或删除。
+void coalesceLocalVariables(
+    clang::ASTContext &Ctx, clang::FunctionDecl *FD,
+    const LocalVarCoalescingOptions &Opts = LocalVarCoalescingOptions());
 
 } // namespace notdec::llvm2c
 

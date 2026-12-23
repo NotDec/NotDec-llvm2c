@@ -392,6 +392,28 @@ void SAFuncContext::run() {
       getASTContext(), Stmts, clang::FPOptionsOverride(),
       clang::SourceLocation(), clang::SourceLocation());
   FD->setBody(CS);
+
+  // Local temporary coalescing / redundant-copy cleanup runs on the final
+  // rendered C AST. Semantic IR names and interactive locals[] override
+  // default/target names are protected so naming reports stay consistent.
+  {
+    IdentifierNamer &Namer = getIdentifierNamer();
+    LocalVarCoalescingOptions CoalescingOpts;
+    for (const auto &Entry : Namer.SemanticNames) {
+      CoalescingOpts.ProtectedVarNames.insert(Entry);
+    }
+    auto OverrideIt =
+        Namer.LocalNameOverrides.find(Namer.CurrentFunctionName);
+    if (OverrideIt != Namer.LocalNameOverrides.end()) {
+      for (const auto &Entry : OverrideIt->second) {
+        CoalescingOpts.ProtectedVarNames.insert(Entry.first);
+        if (!Entry.second.empty()) {
+          CoalescingOpts.ProtectedVarNames.insert(Entry.second);
+        }
+      }
+    }
+    coalesceLocalVariables(getASTContext(), FD, CoalescingOpts);
+  }
   TUD->addDecl(FD);
 }
 

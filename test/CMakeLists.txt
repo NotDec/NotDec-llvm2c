@@ -116,6 +116,17 @@ add_test(NAME stmt-cleanup
   COMMAND stmt-cleanup-test
 )
 
+add_executable(local-var-coalescing-test
+  local_var_coalescing_test.cpp
+)
+target_link_libraries(local-var-coalescing-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME local-var-coalescing
+  COMMAND local-var-coalescing-test
+)
+
 add_executable(ptr-float-cast-test
   ptr_float_cast_test.cpp
 )
