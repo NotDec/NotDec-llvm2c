@@ -517,6 +517,7 @@ const Expression *payloadExpression(
 }
 
 bool containsUnresolvedValue(const ExprPtr &Expr);
+bool containsBareDynamicValue(const ExprPtr &Expr);
 
 ExprPtr conditionExpr(const std::vector<BodyBuilder::Payload> &Payloads,
                       const StructuredNode &Node) {
@@ -1352,6 +1353,7 @@ ExprPtr wordOperandExpr(ExprPtr Expr, const llvm::Value &Operand);
 ExprPtr makeBinaryExpr(ExprPtr Left, llvm::StringRef Operator, ExprPtr Right,
                        unsigned Precedence);
 bool containsUnresolvedValue(const ExprPtr &Expr);
+bool containsBareDynamicValue(const ExprPtr &Expr);
 bool isUnresolvedExpr(const ExprPtr &Expr);
 // A struct of words: what evm2llvm's private helpers return for a multi-value
 // source function.
@@ -1436,7 +1438,8 @@ std::optional<ExprPtr> renderedHelperCallExpr(const llvm::CallBase &Call) {
     // A call whose arguments were not recovered is left unresolved: the
     // previous call-site TODO is kept instead of a call with placeholder
     // arguments.
-    if (containsUnresolvedValue(Argument)) {
+    if (containsUnresolvedValue(Argument) ||
+        containsBareDynamicValue(Argument)) {
       return std::nullopt;
     }
     Arguments.push_back(std::move(Argument));
@@ -2392,6 +2395,7 @@ ExprPtr wordifyOperand(ExprPtr Expr) {
 }
 
 bool containsUnresolvedValue(const ExprPtr &Expr);
+bool containsBareDynamicValue(const ExprPtr &Expr);
 
 bool expressionContainsUnresolvedValue(const Expression &Expr) {
   return std::visit(
@@ -2640,17 +2644,29 @@ bool payloadBlockHasRecoveryGap(const Block &Body) {
 // itself, but ".length" and element/field accesses on it are word-typed and
 // valid in a condition.  Only the bare uses need the TODO fallback.
 bool containsBareDynamicValue(const ExprPtr &Expr) {
-  if (Expr == nullptr || ActiveParameterTypes == nullptr) {
+  if (Expr == nullptr) {
     return false;
   }
   auto IsDynamic = [&](llvm::StringRef Name) {
-    auto It = ActiveParameterTypes->find(Name.str());
-    if (It == ActiveParameterTypes->end()) {
-      return false;
+    if (ActiveParameterTypes != nullptr) {
+      auto It = ActiveParameterTypes->find(Name.str());
+      if (It != ActiveParameterTypes->end()) {
+        const std::string &Type = It->second;
+        if (Type == "bytes" || Type == "string" ||
+            Type.find('[') != std::string::npos) {
+          return true;
+        }
+      }
     }
-    const std::string &Type = It->second;
-    return Type == "bytes" || Type == "string" ||
-           Type.find('[') != std::string::npos;
+    if (ActiveStorageSlots != nullptr) {
+      for (const auto &Entry : *ActiveStorageSlots) {
+        if (Entry.second.Name == Name &&
+            (Entry.second.IsMapping || Entry.second.IsArray)) {
+          return true;
+        }
+      }
+    }
+    return false;
   };
   if (const auto *Id = std::get_if<IdentifierExpr>(&Expr->Node)) {
     return IsDynamic(Id->Name);
@@ -2867,6 +2883,37 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       }
       return makeExpr(BinaryExpr{std::move(Left), Operator->str(),
                                  std::move(Right), Precedence, false, true});
+    }
+  }
+  if (const auto *Select = llvm::dyn_cast<llvm::SelectInst>(&V)) {
+    ExprPtr Cond = valueExpr(*Select->getCondition());
+    ExprPtr TrueVal = valueExpr(*Select->getTrueValue());
+    ExprPtr FalseVal = valueExpr(*Select->getFalseValue());
+    if (!containsUnresolvedValue(Cond) && !containsBareDynamicValue(Cond) &&
+        !containsUnresolvedValue(TrueVal) && !containsBareDynamicValue(TrueVal) &&
+        !containsUnresolvedValue(FalseVal) && !containsBareDynamicValue(FalseVal)) {
+      if (!isBoolValuedExpr(Cond)) {
+        Cond = makeBinaryExpr(std::move(Cond), "!=",
+                              makeExpr(LiteralExpr{"0", ""}), 3);
+      }
+      if (Select->getType()->isIntegerTy(1)) {
+        if (const auto *TC = llvm::dyn_cast<llvm::ConstantInt>(Select->getTrueValue());
+            TC != nullptr && TC->isOne()) {
+          return makeBinaryExpr(std::move(Cond), "||", std::move(FalseVal), 1);
+        }
+        if (const auto *FC = llvm::dyn_cast<llvm::ConstantInt>(Select->getFalseValue());
+            FC != nullptr && FC->isZero()) {
+          return makeBinaryExpr(std::move(Cond), "&&", std::move(TrueVal), 2);
+        }
+        return makeExpr(ConditionalExpr{std::move(Cond), std::move(TrueVal),
+                                        std::move(FalseVal)});
+      }
+      if (Select->getType()->isIntegerTy(256)) {
+        return makeExpr(ConditionalExpr{
+            std::move(Cond),
+            wordOperandExpr(std::move(TrueVal), *Select->getTrueValue()),
+            wordOperandExpr(std::move(FalseVal), *Select->getFalseValue())});
+      }
     }
   }
   if (const auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(&V)) {
