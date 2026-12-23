@@ -516,6 +516,8 @@ const Expression *payloadExpression(
   return std::get_if<Expression>(&Payloads[Ref.Id]);
 }
 
+bool containsUnresolvedValue(const ExprPtr &Expr);
+
 ExprPtr conditionExpr(const std::vector<BodyBuilder::Payload> &Payloads,
                       const StructuredNode &Node) {
   if (const Expression *Condition =
@@ -865,6 +867,63 @@ void renderStructuredNode(const StructuredTree &Tree,
   }
   case StructuredNodeKind::Switch:
   {
+    if (Node->Children.empty() &&
+        (!Node->StructuredCases.empty() || Node->Default != InvalidNodeId)) {
+      const Expression *CondExpr =
+          payloadExpression(Payloads, Node->Condition);
+      if (CondExpr != nullptr &&
+          !std::holds_alternative<TodoConditionExpr>(CondExpr->Node) &&
+          !containsUnresolvedValue(std::make_shared<Expression>(*CondExpr))) {
+        if (Node->StructuredCases.empty()) {
+          renderStructuredNode(Tree, Payloads, Node->Default, Out, InLoop);
+          break;
+        }
+        bool AllCasesResolvable = true;
+        for (const auto &Case : Node->StructuredCases) {
+          const Expression *CaseVal =
+              payloadExpression(Payloads, Case.Value);
+          if (CaseVal == nullptr ||
+              containsUnresolvedValue(
+                  std::make_shared<Expression>(*CaseVal))) {
+            AllCasesResolvable = false;
+            break;
+          }
+        }
+        if (AllCasesResolvable) {
+          IfStatement Chain;
+          bool HasChain = false;
+          for (std::size_t I = Node->StructuredCases.size(); I-- > 0;) {
+            const auto &Case = Node->StructuredCases[I];
+            const Expression *CaseVal =
+                payloadExpression(Payloads, Case.Value);
+            IfStatement If;
+            If.Condition = makeExpr(BinaryExpr{
+                std::make_shared<Expression>(*CondExpr), "==",
+                std::make_shared<Expression>(*CaseVal), 100});
+            If.Then = makeBlock(Block{});
+            renderStructuredNode(Tree, Payloads, Case.Body, *If.Then,
+                                 InLoop);
+            if (I + 1 == Node->StructuredCases.size()) {
+              if (Node->Default != InvalidNodeId) {
+                If.Else = makeBlock(Block{});
+                renderStructuredNode(Tree, Payloads, Node->Default,
+                                     *If.Else, InLoop);
+              }
+            } else {
+              If.Else = makeBlock(Block{});
+              If.Else->Statements.push_back(
+                  makeStmt(std::move(Chain)));
+            }
+            Chain = std::move(If);
+            HasChain = true;
+          }
+          if (HasChain) {
+            Out.Statements.push_back(makeStmt(std::move(Chain)));
+            break;
+          }
+        }
+      }
+    }
     Block Inner;
     Inner.Statements.push_back(commentStmt("/* TODO: switch " +
                                            payloadDebugText(Payloads, Node->Condition) +
