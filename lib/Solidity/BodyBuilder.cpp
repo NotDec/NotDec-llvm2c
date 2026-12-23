@@ -2475,7 +2475,15 @@ std::optional<ExprPtr> multiWordReturnExpr(const llvm::Value &V) {
 // show up once helper bodies are rendered.
 ExprPtr wordOperandExpr(ExprPtr Expr, const llvm::Value &Operand) {
   Expr = wordCastAddressExpr(std::move(Expr));
-  if (Operand.getType()->isIntegerTy(1) || isBoolValuedExpr(Expr)) {
+  if (isBoolValuedExpr(Expr)) {
+    return makeExpr(ConditionalExpr{std::move(Expr),
+                                    makeExpr(LiteralExpr{"1", ""}),
+                                    makeExpr(LiteralExpr{"0", ""})});
+  }
+  if (Operand.getType()->isIntegerTy(1)) {
+    if (std::optional<llvm::APInt> Int = constantIntValue(&Operand)) {
+      return makeExpr(LiteralExpr{Int->isZero() ? "0" : "1", ""});
+    }
     return makeExpr(ConditionalExpr{std::move(Expr),
                                     makeExpr(LiteralExpr{"1", ""}),
                                     makeExpr(LiteralExpr{"0", ""})});
@@ -3080,6 +3088,9 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       }
     }
     if (const llvm::Value *Operand = bitwiseNotOperand(*Op)) {
+      if (Op->getType()->isIntegerTy(1)) {
+        return makeExpr(UnaryExpr{"!", valueExpr(*Operand), true, 30});
+      }
       // Solidity's `~` on an int_const produces a signed literal and then
       // fails when combined with uint256 operands.  Wordify the operand tree
       // (literals become uint256(...)) while keeping identifier arithmetic
@@ -3316,6 +3327,10 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
   if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(&V)) {
     // A demoted SSA value: read the local its slot was rendered as.
     if (const std::string *Slot = demotedSlotName(Load->getPointerOperand())) {
+      if (Load->getType()->isIntegerTy(1)) {
+        return makeBinaryExpr(makeExpr(IdentifierExpr{*Slot}), "!=",
+                              makeExpr(LiteralExpr{"0", ""}), 3);
+      }
       return makeExpr(IdentifierExpr{*Slot});
     }
     // A dynamic argument's ABI tail length is "<arg>.length"; this also feeds
@@ -3797,6 +3812,7 @@ bool demotedSlotStoresRecovered(const llvm::Value &Slot) {
 // storage) keeps the previous rendering.
 bool isDemotedSlotCandidate(const llvm::AllocaInst &Alloca) {
   if (!Alloca.getAllocatedType()->isIntegerTy(256) &&
+      !Alloca.getAllocatedType()->isIntegerTy(1) &&
       !Alloca.getAllocatedType()->isPointerTy()) {
     return false;
   }
