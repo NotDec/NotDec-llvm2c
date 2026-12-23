@@ -4511,16 +4511,21 @@ BodyBuilder::lookupKnownEvent(const llvm::Instruction &I) {
   }
   const auto *Topic0 =
       llvm::dyn_cast<llvm::ConstantInt>(Call->getArgOperand(3));
-  const auto *LenCI =
-      llvm::dyn_cast<llvm::ConstantInt>(Call->getArgOperand(2));
-  if (Topic0 == nullptr || LenCI == nullptr || LenCI->getValue().ugt(512)) {
+  if (Topic0 == nullptr) {
     return std::nullopt;
   }
-  std::uint64_t Len = LenCI->getZExtValue();
-  if (Len % 32 != 0) {
-    return std::nullopt;
+  std::optional<unsigned> ConstDataWords;
+  if (const auto *LenCI =
+          llvm::dyn_cast<llvm::ConstantInt>(Call->getArgOperand(2))) {
+    if (LenCI->getValue().ugt(512)) {
+      return std::nullopt;
+    }
+    std::uint64_t Len = LenCI->getZExtValue();
+    if (Len % 32 != 0) {
+      return std::nullopt;
+    }
+    ConstDataWords = static_cast<unsigned>(Len / 32);
   }
-  unsigned DataWords = static_cast<unsigned>(Len / 32);
   unsigned IndexedCount = Call->arg_size() - 4;
 
   llvm::SmallString<64> Hex;
@@ -4604,9 +4609,16 @@ BodyBuilder::lookupKnownEvent(const llvm::Instruction &I) {
       {"7FCF532C15F0A6DB0BD6D0E038BEA71D30D808C7D98CB3BF7268A95BF5081B65", 1, 1,
        "Withdrawal",
        {{"address", "src", true}, {"uint256", "wad", false}}},
+      {"FFA9187BF1F18BF477BD0EA1BCBB64E93B6A98132473929EDFCE215CD9B16FAB", 2, 0,
+       "SetAutomatedMarketMakerPair",
+       {{"address", "pair", true}, {"bool", "value", true}}},
+      {"53726DFCAF90650AA7EB35524F4D3220F07413C8D6CB404CC8C18BF5591BC159", 0, 1,
+       "SwapAndLiquifyEnabledUpdated",
+       {{"bool", "enabled", false}}},
   };
   for (const Entry &E : kKnownEvents) {
-    if (E.IndexedCount == IndexedCount && E.DataWords == DataWords &&
+    if (E.IndexedCount == IndexedCount &&
+        (!ConstDataWords.has_value() || E.DataWords == *ConstDataWords) &&
         TopicHex == E.TopicHex) {
       return KnownEventSpec{
           E.Name, std::vector<KnownEventParam>(E.Params.begin(), E.Params.end()),
