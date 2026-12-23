@@ -20,6 +20,7 @@ add_library(notdec-backend-structuring STATIC
     LLVMFunctionCFGBuilder.cpp
     StructuralKey.cpp
     SkeletonDSL.cpp
+    InteractiveStructuring.cpp
 )
 
 target_link_libraries(notdec-backend-structuring

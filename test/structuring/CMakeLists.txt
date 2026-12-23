@@ -83,3 +83,15 @@ target_link_libraries(cf-gkat-test
 add_test(NAME cf-gkat
   COMMAND cf-gkat-test
 )
+
+add_executable(interactive-structuring-test
+  interactive_structuring_test.cpp
+)
+target_link_libraries(interactive-structuring-test
+  PRIVATE
+  notdec-backend-structuring
+)
+
+add_test(NAME interactive-structuring
+  COMMAND interactive-structuring-test
+)
