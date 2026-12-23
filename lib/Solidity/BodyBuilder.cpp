@@ -2088,6 +2088,13 @@ std::optional<ExprPtr> rawAllocLoadExpr(const llvm::LoadInst &Load) {
         }
       }
     }
+  } else if (const auto *IntToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr)) {
+    const llvm::Value *IntVal = IntToPtr->getOperand(0);
+    ExprPtr OffExpr = valueExpr(*IntVal);
+    if (!containsBareDynamicValue(OffExpr) &&
+        !containsUnresolvedValue(OffExpr)) {
+      Addr = wordOperandExpr(std::move(OffExpr), *IntVal);
+    }
   }
   if (Addr == nullptr) {
     return std::nullopt;
@@ -3017,14 +3024,24 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       if (std::optional<llvm::StringRef> Operator =
               evmShiftOperatorText(Callee->getName())) {
         constexpr unsigned Precedence = 8;
-        return makeBinaryExpr(valueExpr(*Call->getArgOperand(1)), *Operator,
-                              valueExpr(*Call->getArgOperand(0)), Precedence);
+        return makeBinaryExpr(
+            wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
+                            *Call->getArgOperand(1)),
+            *Operator,
+            wordOperandExpr(valueExpr(*Call->getArgOperand(0)),
+                            *Call->getArgOperand(0)),
+            Precedence);
       }
       if (std::optional<llvm::StringRef> Operator =
               evmBinaryOperatorText(Callee->getName())) {
         unsigned Precedence = evmBinaryOperatorPrecedence(Callee->getName());
-        return makeBinaryExpr(valueExpr(*Call->getArgOperand(0)), *Operator,
-                              valueExpr(*Call->getArgOperand(1)), Precedence);
+        return makeBinaryExpr(
+            wordOperandExpr(valueExpr(*Call->getArgOperand(0)),
+                            *Call->getArgOperand(0)),
+            *Operator,
+            wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
+                            *Call->getArgOperand(1)),
+            Precedence);
       }
     }
     if (!Call->getType()->isVoidTy()) {
