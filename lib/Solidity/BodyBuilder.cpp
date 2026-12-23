@@ -4714,17 +4714,78 @@ Statement BodyBuilder::formatEventStatement(const llvm::Instruction &I,
     std::vector<ExprPtr> DataArgs;
     bool DataUnresolved = false;
     if (Known->DataWords > 0) {
-      ExprPtr OffsetExpr = wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
-                                           *Call->getArgOperand(1));
-      if (containsUnresolvedValue(OffsetExpr) ||
-          containsBareDynamicValue(OffsetExpr)) {
-        DataUnresolved = true;
-        for (unsigned W = 0; W < Known->DataWords; ++W) {
-          DataArgs.push_back(makeExpr(LiteralExpr{"0", ""}));
+      const llvm::Value *OffsetVal = Call->getArgOperand(1);
+      const llvm::Value *BasePtr = nullptr;
+      if (const auto *P2I = llvm::dyn_cast<llvm::PtrToIntInst>(OffsetVal)) {
+        BasePtr = P2I->getOperand(0)->stripPointerCasts();
+      }
+      auto findStoredWord = [&](unsigned WordIdx) -> std::optional<ExprPtr> {
+        const std::uint64_t ByteOff = static_cast<std::uint64_t>(WordIdx) * 32;
+        unsigned Steps = 0;
+        for (const llvm::Instruction *Prev = Call->getPrevNode();
+             Prev != nullptr && Steps < 32; Prev = Prev->getPrevNode(), ++Steps) {
+          const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Prev);
+          if (Store == nullptr || !Store->getValueOperand()->getType()->isIntegerTy(256)) {
+            continue;
+          }
+          const llvm::Value *Ptr = Store->getPointerOperand()->stripPointerCasts();
+          bool Matched = false;
+          if (ByteOff == 0) {
+            if (BasePtr != nullptr && Ptr == BasePtr) {
+              Matched = true;
+            } else if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr);
+                       ITP != nullptr && ITP->getOperand(0) == OffsetVal) {
+              Matched = true;
+            } else if (llvm::isa<llvm::ConstantPointerNull>(Ptr)) {
+              if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(OffsetVal);
+                  CI != nullptr && CI->isZero()) {
+                Matched = true;
+              }
+            }
+          } else {
+            if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr);
+                GEP != nullptr && BasePtr != nullptr &&
+                GEP->getPointerOperand()->stripPointerCasts() == BasePtr &&
+                GEP->getNumIndices() == 1 &&
+                GEP->getSourceElementType()->isIntegerTy(8)) {
+              if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(GEP->getOperand(1));
+                  CI != nullptr && CI->getValue() == ByteOff) {
+                Matched = true;
+              }
+            } else if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr)) {
+              if (const auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(ITP->getOperand(0));
+                  Add != nullptr && Add->getOpcode() == llvm::Instruction::Add) {
+                for (unsigned K = 0; K < 2; ++K) {
+                  if (Add->getOperand(K) == OffsetVal) {
+                    if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1 - K));
+                        CI != nullptr && CI->getValue() == ByteOff) {
+                      Matched = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (Matched) {
+            ExprPtr ValExpr = valueExpr(*Store->getValueOperand());
+            if (!containsUnresolvedValue(ValExpr) &&
+                !containsBareDynamicValue(ValExpr)) {
+              return ValExpr;
+            }
+            return std::nullopt;
+          }
         }
-      } else {
-        recordIntrinsicUse("__evm_mload");
-        for (unsigned W = 0; W < Known->DataWords; ++W) {
+        return std::nullopt;
+      };
+
+      ExprPtr OffsetExpr = wordOperandExpr(valueExpr(*OffsetVal), *OffsetVal);
+      bool OffsetResolved = !containsUnresolvedValue(OffsetExpr) &&
+                            !containsBareDynamicValue(OffsetExpr);
+      for (unsigned W = 0; W < Known->DataWords; ++W) {
+        if (std::optional<ExprPtr> Stored = findStoredWord(W)) {
+          DataArgs.push_back(std::move(*Stored));
+        } else if (OffsetResolved) {
+          recordIntrinsicUse("__evm_mload");
           ExprPtr WordOff =
               W == 0 ? OffsetExpr
                      : makeBinaryExpr(
@@ -4733,6 +4794,9 @@ Statement BodyBuilder::formatEventStatement(const llvm::Instruction &I,
                            11);
           DataArgs.push_back(makeExpr(CallExpr{
               makeExpr(IdentifierExpr{"__evm_mload"}), {std::move(WordOff)}, {}}));
+        } else {
+          DataUnresolved = true;
+          DataArgs.push_back(makeExpr(LiteralExpr{"0", ""}));
         }
       }
     }
