@@ -246,6 +246,34 @@ join:
 }
 """
 
+SWITCH_FOLD_IR = r"""
+define i32 @switch_fold(i32 %x, i32 %y) {
+entry:
+  switch i32 %x, label %default [
+    i32 0, label %loop_body
+    i32 1, label %other
+  ]
+
+other:
+  ret i32 2
+
+loop_body:
+  %i = phi i32 [ 0, %entry ], [ %next, %latch ]
+  %next = add i32 %i, 1
+  %done = icmp eq i32 %next, %y
+  br i1 %done, label %after_loop, label %latch
+
+latch:
+  br label %loop_body
+
+after_loop:
+  ret i32 1
+
+default:
+  ret i32 0
+}
+"""
+
 
 def resolve_notdec_llvm2c(exe: Path) -> Path:
     if exe.exists():
@@ -1861,6 +1889,40 @@ def main() -> int:
                         + orphan_clang.stdout
                         + orphan_clang.stderr
                     )
+
+        # 21. The --cfg-format=dot Switches table must map folded switch
+        #     targets to R<id> like Mermaid, not leak synthetic high BlockIds
+        #     such as B4294967...
+        switch_fold_ir = work / "switch-fold.ll"
+        switch_fold_ir.write_text(SWITCH_FOLD_IR.strip() + "\n")
+        for cfg_format in ("dot", "mermaid"):
+            switch_inspect = run_cmd(
+                [
+                    str(exe),
+                    "--cfg-inspect=switch_fold",
+                    f"--cfg-format={cfg_format}",
+                    str(switch_fold_ir),
+                ]
+            )
+            switch_out = switch_inspect.stdout + switch_inspect.stderr
+            if switch_inspect.returncode != 0:
+                failures.append(
+                    f"switch-fold {cfg_format} inspect failed:\n{switch_out}"
+                )
+                continue
+            if re.search(r"B4294967\d*", switch_out):
+                failures.append(
+                    f"switch-fold {cfg_format} leaked synthetic block id:\n"
+                    + switch_out
+                )
+            if not re.search(
+                r"\|\s*s0\s*\|\s*\d+\s*\|\s*payload#\d+\s*\|\s*R\d+\s*\|",
+                switch_out,
+            ):
+                failures.append(
+                    f"switch-fold {cfg_format} Switches table did not map "
+                    f"folded target to R<id>:\n{switch_out}"
+                )
 
     if failures:
         print("\n".join(failures))

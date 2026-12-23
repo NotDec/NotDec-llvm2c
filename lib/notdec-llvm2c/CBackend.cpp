@@ -562,6 +562,23 @@ const char *terminatorText(st::TerminatorKind Kind) {
   return "Unknown";
 }
 
+std::string regionViewTargetText(const inter::RegionView &View,
+                                 st::BlockId Target) {
+  // Match formatRegionViewMermaid's mermaidNodeId mapping: switch case targets
+  // are view-local node ids, so folded subregions must print as R<id> instead
+  // of leaking their synthetic high BlockId.
+  if (View.Exit.has_value() && *View.Exit == Target) {
+    return "Exit";
+  }
+  if (const inter::RegionViewNode *Node = View.findNode(Target)) {
+    if (Node->Folded) {
+      return "R" + std::to_string(Node->FoldedRegion);
+    }
+    return "B" + std::to_string(Node->Id);
+  }
+  return "X_" + std::to_string(Target);
+}
+
 void appendRegionViewTables(llvm::raw_ostream &Out,
                             const inter::RegionView &View) {
   Out << "\n### Blocks\n";
@@ -613,7 +630,9 @@ void appendRegionViewTables(llvm::raw_ostream &Out,
     for (const inter::RegionViewSwitch &Switch : View.Switches) {
       for (const inter::RegionViewSwitchCase &Case : Switch.Cases) {
         Out << "| s" << Switch.Id << " | " << Case.Key << " | payload#"
-            << Case.Payload.Id << " | B" << Case.Target << " |\n";
+            << Case.Payload.Id << " | "
+            << markdownCellText(regionViewTargetText(View, Case.Target))
+            << " |\n";
       }
     }
   }

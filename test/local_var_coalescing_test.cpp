@@ -400,6 +400,92 @@ int f(int *p) {
   checkSyntaxAndCleanup(Out, "adjacent cast inline");
 }
 
+void testAdjacentInlineCastParens() {
+  {
+    const std::string Src = R"(
+float f(int v0) {
+  long v6;
+  float f3;
+  v6 = (long)((unsigned long)v0 >> 1L) | v0 & 1L;
+  f3 = (float)v6;
+  return f3;
+}
+)";
+    notdec::llvm2c::LocalVarCoalescingOptions Opts = allowAllTemps();
+    Opts.ProtectedVarNames.insert("f3");
+    Optimized Out = optimize(Src, Opts);
+    check("[inline cast paren] temp v6 declaration removed",
+          countMatches(Out.C, R"(^\s*long\s+v6\s*;$)") == 0, Out.C);
+    check("[inline cast paren] float cast wraps compound RHS",
+          std::regex_search(
+              Out.C, std::regex(R"(f3\s*=\s*\(float\)\([^;]*\|[^;]*\);)")) &&
+              countMatches(Out.C, R"(f3\s*=\s*\(float\)\(long\))") == 0,
+          Out.C);
+    checkSyntaxAndCleanup(Out, "inline cast paren");
+  }
+  {
+    const std::string Src = R"(
+int f(int v0) {
+  long v6;
+  int *p;
+  v6 = ((long)v0 << 1L) | (v0 & 1L);
+  p = (int *)v6;
+  return p != 0;
+}
+)";
+    notdec::llvm2c::LocalVarCoalescingOptions Opts = allowAllTemps();
+    Opts.ProtectedVarNames.insert("p");
+    Optimized Out = optimize(Src, Opts);
+    check("[inline cast paren] pointer cast wraps compound RHS",
+          std::regex_search(
+              Out.C, std::regex(R"(p\s*=\s*\(int\s*\*\)\([^;]*\|[^;]*\);)")) &&
+              countMatches(Out.C, R"(p\s*=\s*\(int\s*\*\)\(long\))") == 0,
+          Out.C);
+    checkSyntaxAndCleanup(Out, "inline pointer cast paren");
+  }
+  {
+    const std::string Src = R"(
+float f(int v0) {
+  long v6;
+  float f3;
+  v6 = -(long)v0;
+  f3 = (float)v6;
+  return f3;
+}
+)";
+    notdec::llvm2c::LocalVarCoalescingOptions Opts = allowAllTemps();
+    Opts.ProtectedVarNames.insert("f3");
+    Optimized Out = optimize(Src, Opts);
+    check("[inline cast paren] unary RHS wrapped under cast",
+          std::regex_search(
+              Out.C, std::regex(R"(f3\s*=\s*\(float\)\(-\(long\)v0\);)")) &&
+              countMatches(Out.C, R"(f3\s*=\s*\(float\)-)") == 0,
+          Out.C);
+    checkSyntaxAndCleanup(Out, "inline unary cast paren");
+  }
+  {
+    const std::string Src = R"(
+float f(int v0) {
+  long v6;
+  float f3;
+  v6 = (long)v0 * 2L;
+  f3 = (float)v6;
+  return f3;
+}
+)";
+    notdec::llvm2c::LocalVarCoalescingOptions Opts = allowAllTemps();
+    Opts.ProtectedVarNames.insert("f3");
+    Optimized Out = optimize(Src, Opts);
+    check("[inline cast paren] high-precedence binary RHS wrapped",
+          std::regex_search(
+              Out.C,
+              std::regex(R"(f3\s*=\s*\(float\)\(\(long\)v0 \* 2L\);)")) &&
+              countMatches(Out.C, R"(f3\s*=\s*\(float\)\(long\)v0)") == 0,
+          Out.C);
+    checkSyntaxAndCleanup(Out, "inline binary cast paren");
+  }
+}
+
 void testDesignatedInitExprRewrite() {
   const std::string Src = R"(
 struct S { int a; int b; };
@@ -777,6 +863,7 @@ int main() {
   testAdjacentInlineRejectsUnsafeRhs();
   testLocalCopyPropagationAcrossStore();
   testAdjacentCastedCopyInline();
+  testAdjacentInlineCastParens();
   testDesignatedInitExprRewrite();
   testVlaSizeExpressionPreservesVars();
   testUnsupportedNodesBailOut();

@@ -2333,15 +2333,50 @@ bool runAdjacentInlineRound(ASTContext &Ctx, FunctionDecl *FD,
       CandidateSet.insert(VD);
     }
   }
+  // An inlined expression is printed without clang adding precedence
+  // parentheses around a reconstructed child node. Treat only self-delimiting
+  // expressions as safe without an extra ParenExpr; strip implicit casts first
+  // because the printer does not emit them.
+  auto IsAtomicInlineExpr = [](Expr *E) -> bool {
+    while (auto *ICE = llvm::dyn_cast_or_null<ImplicitCastExpr>(E)) {
+      E = ICE->getSubExpr();
+    }
+    if (E == nullptr) {
+      return true;
+    }
+    switch (E->getStmtClass()) {
+    case Stmt::DeclRefExprClass:
+    case Stmt::IntegerLiteralClass:
+    case Stmt::FloatingLiteralClass:
+    case Stmt::CharacterLiteralClass:
+    case Stmt::StringLiteralClass:
+    case Stmt::ParenExprClass:
+    case Stmt::CallExprClass:
+    case Stmt::ArraySubscriptExprClass:
+    case Stmt::MemberExprClass:
+      return true;
+    default:
+      return false;
+    }
+  };
   auto RebuildReplacingLeaf = [&](Expr *E, DeclRefExpr *Leaf, Expr *Repl,
                                   bool &Ok) -> Expr * {
-    std::function<Expr *(Expr *)> Rewrite = [&](Expr *Cur) -> Expr * {
+    auto WrapIfNeeded = [&](Expr *ExprToWrap, bool NeedParens) -> Expr * {
+      if (!NeedParens || IsAtomicInlineExpr(ExprToWrap)) {
+        return ExprToWrap;
+      }
+      return new (Ctx) clang::ParenExpr(clang::SourceLocation(),
+                                        clang::SourceLocation(), ExprToWrap);
+    };
+    std::function<Expr *(Expr *, bool)> Rewrite =
+        [&](Expr *Cur, bool NeedParens) -> Expr * {
       if (Cur == nullptr) {
         Ok = false;
         return nullptr;
       }
       if (auto *P = llvm::dyn_cast<clang::ParenExpr>(Cur)) {
-        Expr *NewSub = Rewrite(P->getSubExpr());
+        // The enclosing ParenExpr already groups the replacement.
+        Expr *NewSub = Rewrite(P->getSubExpr(), false);
         if (!Ok) {
           return nullptr;
         }
@@ -2354,9 +2389,9 @@ bool runAdjacentInlineRound(ASTContext &Ctx, FunctionDecl *FD,
       if (auto *ICE = llvm::dyn_cast<ImplicitCastExpr>(Cur)) {
         if (ICE->getCastKind() == clang::CK_LValueToRValue &&
             stripParens(ICE->getSubExpr()) == Leaf) {
-          return Repl;
+          return WrapIfNeeded(Repl, NeedParens);
         }
-        Expr *NewSub = Rewrite(ICE->getSubExpr());
+        Expr *NewSub = Rewrite(ICE->getSubExpr(), NeedParens);
         if (!Ok) {
           return nullptr;
         }
@@ -2368,7 +2403,8 @@ bool runAdjacentInlineRound(ASTContext &Ctx, FunctionDecl *FD,
             ICE->getValueKind(), ICE->getFPFeatures());
       }
       if (auto *C = llvm::dyn_cast<clang::CStyleCastExpr>(Cur)) {
-        Expr *NewSub = Rewrite(C->getSubExpr());
+        // A cast operand is not implicitly parenthesized by the printer.
+        Expr *NewSub = Rewrite(C->getSubExpr(), true);
         if (!Ok) {
           return nullptr;
         }
@@ -2382,7 +2418,7 @@ bool runAdjacentInlineRound(ASTContext &Ctx, FunctionDecl *FD,
       }
       if (auto *DR = llvm::dyn_cast<DeclRefExpr>(Cur)) {
         if (DR == Leaf) {
-          return Repl;
+          return WrapIfNeeded(Repl, NeedParens);
         }
         Ok = false;
         return nullptr;
@@ -2391,7 +2427,7 @@ bool runAdjacentInlineRound(ASTContext &Ctx, FunctionDecl *FD,
       return nullptr;
     };
     Ok = true;
-    return Rewrite(E);
+    return Rewrite(E, false);
   };
   auto TryPair = [&](Stmt *First, Stmt *Second) -> bool {
     auto *E1 = llvm::dyn_cast_or_null<Expr>(First);
