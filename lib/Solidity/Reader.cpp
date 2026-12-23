@@ -623,12 +623,22 @@ void Reader::readEvents(const llvm::Module &M, Contract &Result) {
         if (!Name.has_value() || Name->empty()) {
           continue;
         }
-        std::vector<Parameter> Params = eventTopicParameters(*Call);
+        std::optional<BodyBuilder::KnownEventSpec> Known =
+            BodyBuilder::lookupKnownEvent(I);
+        std::vector<Parameter> Params;
+        if (Known.has_value()) {
+          for (const BodyBuilder::KnownEventParam &P : Known->Params) {
+            Params.push_back(Parameter{TypeRef{P.Type}, P.Name,
+                                       /*DataLocation=*/"", P.Indexed});
+          }
+        } else {
+          Params = eventTopicParameters(*Call);
+        }
         auto Existing = std::find_if(
             Result.Events.begin(), Result.Events.end(),
             [&](const EventDecl &Event) { return Event.Name == *Name; });
         if (Existing != Result.Events.end()) {
-          if (Existing->Parameters.size() == Params.size()) {
+          if (!Known.has_value() && Existing->Parameters.size() == Params.size()) {
             for (std::size_t I = 0; I < Params.size(); ++I) {
               std::string &OldType = Existing->Parameters[I].Type.Name;
               if (OldType != Params[I].Type.Name) {

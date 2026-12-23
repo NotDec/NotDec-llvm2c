@@ -63,6 +63,18 @@ public:
       const std::vector<std::pair<std::string, std::string>> &Copies);
   static std::optional<std::string> getStringMetadata(const llvm::Instruction &I,
                                                       llvm::StringRef Kind);
+  struct KnownEventParam {
+    const char *Type;
+    const char *Name;
+    bool Indexed;
+  };
+  struct KnownEventSpec {
+    const char *Name;
+    std::vector<KnownEventParam> Params;
+    unsigned DataWords;
+  };
+  static std::optional<KnownEventSpec>
+  lookupKnownEvent(const llvm::Instruction &I);
   static std::optional<std::string>
   getEventName(const llvm::Instruction &I, llvm::StringRef Kind);
   static std::vector<ExprPtr> getEventTopicArguments(const llvm::Instruction &I);

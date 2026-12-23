@@ -4500,6 +4500,122 @@ const std::set<std::string> &BodyBuilder::usedIntrinsics() {
   return ActiveIntrinsicUses;
 }
 
+std::optional<BodyBuilder::KnownEventSpec>
+BodyBuilder::lookupKnownEvent(const llvm::Instruction &I) {
+  const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+  if (Call == nullptr || !Call->getCalledFunction() ||
+      !Call->getCalledFunction()->getName().starts_with("evm_log") ||
+      Call->getCalledFunction()->getName().size() != 8 ||
+      Call->arg_size() < 4) {
+    return std::nullopt;
+  }
+  const auto *Topic0 =
+      llvm::dyn_cast<llvm::ConstantInt>(Call->getArgOperand(3));
+  const auto *LenCI =
+      llvm::dyn_cast<llvm::ConstantInt>(Call->getArgOperand(2));
+  if (Topic0 == nullptr || LenCI == nullptr || LenCI->getValue().ugt(512)) {
+    return std::nullopt;
+  }
+  std::uint64_t Len = LenCI->getZExtValue();
+  if (Len % 32 != 0) {
+    return std::nullopt;
+  }
+  unsigned DataWords = static_cast<unsigned>(Len / 32);
+  unsigned IndexedCount = Call->arg_size() - 4;
+
+  llvm::SmallString<64> Hex;
+  Topic0->getValue().toString(Hex, 16, /*isSigned=*/false);
+  std::string TopicHex(Hex.size() < 64 ? 64 - Hex.size() : 0, '0');
+  for (char C : Hex) {
+    TopicHex.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(C))));
+  }
+
+  struct Entry {
+    const char *TopicHex;
+    unsigned IndexedCount;
+    unsigned DataWords;
+    const char *Name;
+    std::initializer_list<KnownEventParam> Params;
+  };
+  static const Entry kKnownEvents[] = {
+      {"DDF252AD1BE2C89B69C2B068FC378DAA952BA7F163C4A11628F55A4DF523B3EF", 2, 1,
+       "Transfer",
+       {{"address", "from", true}, {"address", "to", true}, {"uint256", "value", false}}},
+      {"DDF252AD1BE2C89B69C2B068FC378DAA952BA7F163C4A11628F55A4DF523B3EF", 3, 0,
+       "Transfer",
+       {{"address", "from", true}, {"address", "to", true}, {"uint256", "tokenId", true}}},
+      {"8C5BE1E5EBEC7D5BD14F71427D1E84F3DD0314C0F7B2291E5B200AC8C7C3B925", 2, 1,
+       "Approval",
+       {{"address", "owner", true}, {"address", "spender", true}, {"uint256", "value", false}}},
+      {"8C5BE1E5EBEC7D5BD14F71427D1E84F3DD0314C0F7B2291E5B200AC8C7C3B925", 3, 0,
+       "Approval",
+       {{"address", "owner", true}, {"address", "approved", true}, {"uint256", "tokenId", true}}},
+      {"17307EAB39AB6107E8899845AD3D59BD9653F200F220920489CA2B5937696C31", 2, 1,
+       "ApprovalForAll",
+       {{"address", "owner", true}, {"address", "operator", true}, {"bool", "approved", false}}},
+      {"8BE0079C531659141344CD1FD0A4F28419497F9722A3DAAFE3B4186F6B6457E0", 2, 0,
+       "OwnershipTransferred",
+       {{"address", "previousOwner", true}, {"address", "newOwner", true}}},
+      {"38D16B8CAC22D99FC7C124B9CD0DE2D3FA1FAEF420BFE791D8C362D765E22700", 2, 0,
+       "OwnershipTransferStarted",
+       {{"address", "previousOwner", true}, {"address", "newOwner", true}}},
+      {"C7F505B2F371AE2175EE4913F4499E1F2633A7B5936321EED1CDAEB6115181D2", 0, 1,
+       "Initialized",
+       {{"uint64", "version", false}}},
+      {"7F26B83FF96E1F2B6A682F133852F6798A09C465DA95921460CEFB3847402498", 0, 1,
+       "Initialized",
+       {{"uint8", "version", false}}},
+      {"BC7CD75A20EE27FD9ADEBAB32041F755214DBC6BFFA90CC0225B39DA2E5C2D3B", 1, 0,
+       "Upgraded",
+       {{"address", "implementation", true}}},
+      {"1CF3B03A6CF19FA2BABA4DF148E9DCABEDEA7F8A5C07840E207E5C089BE95D3E", 1, 0,
+       "BeaconUpgraded",
+       {{"address", "beacon", true}}},
+      {"7E644D79422F17C01E4894B5F4F588D331EBFA28653D42AE832DC59E38C9798F", 0, 2,
+       "AdminChanged",
+       {{"address", "previousAdmin", false}, {"address", "newAdmin", false}}},
+      {"62E78CEA01BEE320CD4E420270B5EA74000D11B0C9F74754EBDBFC544B05A258", 0, 1,
+       "Paused",
+       {{"address", "account", false}}},
+      {"5DB9EE0A495BF2E6FF9C91A7834C1BA4FDD244A5E8AA4E537BD38AEAE4B073AA", 0, 1,
+       "Unpaused",
+       {{"address", "account", false}}},
+      {"2F8788117E7EFF1D82E926EC794901D17C78024A50270940304540A733656F0D", 3, 0,
+       "RoleGranted",
+       {{"bytes32", "role", true}, {"address", "account", true}, {"address", "sender", true}}},
+      {"F6391F5C32D9C69D2A47EA670B442974B53935D1EDC7FD64EB21E047A839171B", 3, 0,
+       "RoleRevoked",
+       {{"bytes32", "role", true}, {"address", "account", true}, {"address", "sender", true}}},
+      {"BD79B86FFE0AB8E8776151514217CD7CACD52C909F66475C3AF44E129F0B00FF", 3, 0,
+       "RoleAdminChanged",
+       {{"bytes32", "role", true}, {"bytes32", "previousAdminRole", true}, {"bytes32", "newAdminRole", true}}},
+      {"C3D58168C5AE7397731D063D5BBF3D657854427343F4C083240F7AACAA2D0F62", 3, 2,
+       "TransferSingle",
+       {{"address", "operator", true}, {"address", "from", true}, {"address", "to", true}, {"uint256", "id", false}, {"uint256", "value", false}}},
+      {"9D8F7706EA1113D1A167B526ECA956215946DD36CC7DF39EB16180222D8B5DF7", 1, 1,
+       "ExcludeFromFees",
+       {{"address", "account", true}, {"bool", "isExcluded", false}}},
+      {"17BBFB9A6069321B6DED73BD96327C9E6B7212A5CD51FF219CD61370ACAFB561", 0, 3,
+       "SwapAndLiquify",
+       {{"uint256", "tokensSwapped", false}, {"uint256", "ethReceived", false}, {"uint256", "tokensIntoLiqudity", false}}},
+      {"E1FFFCC4923D04B559F4D29A8BFC6CDA04EB5B0D3C460751C2402C5C5CC9109C", 1, 1,
+       "Deposit",
+       {{"address", "dst", true}, {"uint256", "wad", false}}},
+      {"7FCF532C15F0A6DB0BD6D0E038BEA71D30D808C7D98CB3BF7268A95BF5081B65", 1, 1,
+       "Withdrawal",
+       {{"address", "src", true}, {"uint256", "wad", false}}},
+  };
+  for (const Entry &E : kKnownEvents) {
+    if (E.IndexedCount == IndexedCount && E.DataWords == DataWords &&
+        TopicHex == E.TopicHex) {
+      return KnownEventSpec{
+          E.Name, std::vector<KnownEventParam>(E.Params.begin(), E.Params.end()),
+          E.DataWords};
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<std::string>
 BodyBuilder::getEventName(const llvm::Instruction &I, llvm::StringRef Kind) {
   const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
@@ -4511,6 +4627,9 @@ BodyBuilder::getEventName(const llvm::Instruction &I, llvm::StringRef Kind) {
   }
   if (Kind.empty()) {
     return std::nullopt;
+  }
+  if (std::optional<KnownEventSpec> Known = lookupKnownEvent(I)) {
+    return std::string(Known->Name);
   }
 
   std::string Name = ("Event_" + Kind).str();
@@ -4577,6 +4696,78 @@ Statement BodyBuilder::formatRevertStatement(const llvm::Instruction &I,
 
 Statement BodyBuilder::formatEventStatement(const llvm::Instruction &I,
                                             llvm::StringRef Kind) {
+  if (std::optional<KnownEventSpec> Known = lookupKnownEvent(I)) {
+    const auto *Call = llvm::cast<llvm::CallBase>(&I);
+    std::vector<ExprPtr> TopicArgs = getEventTopicArguments(I);
+    std::vector<ExprPtr> DataArgs;
+    bool DataUnresolved = false;
+    if (Known->DataWords > 0) {
+      ExprPtr OffsetExpr = wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
+                                           *Call->getArgOperand(1));
+      if (containsUnresolvedValue(OffsetExpr) ||
+          containsBareDynamicValue(OffsetExpr)) {
+        DataUnresolved = true;
+        for (unsigned W = 0; W < Known->DataWords; ++W) {
+          DataArgs.push_back(makeExpr(LiteralExpr{"0", ""}));
+        }
+      } else {
+        recordIntrinsicUse("__evm_mload");
+        for (unsigned W = 0; W < Known->DataWords; ++W) {
+          ExprPtr WordOff =
+              W == 0 ? OffsetExpr
+                     : makeBinaryExpr(
+                           OffsetExpr, "+",
+                           makeExpr(LiteralExpr{std::to_string(W * 32), ""}),
+                           11);
+          DataArgs.push_back(makeExpr(CallExpr{
+              makeExpr(IdentifierExpr{"__evm_mload"}), {std::move(WordOff)}, {}}));
+        }
+      }
+    }
+    auto toWord = [](ExprPtr E) -> ExprPtr {
+      E = wordCastAddressExpr(std::move(E));
+      if (isBoolValuedExpr(E)) {
+        E = makeExpr(ConditionalExpr{std::move(E), makeExpr(LiteralExpr{"1", ""}),
+                                     makeExpr(LiteralExpr{"0", ""})});
+      }
+      return E;
+    };
+    std::vector<ExprPtr> Args;
+    Args.reserve(Known->Params.size());
+    std::size_t TopicIdx = 0;
+    std::size_t DataIdx = 0;
+    for (const KnownEventParam &Param : Known->Params) {
+      ExprPtr Arg = Param.Indexed ? TopicArgs[TopicIdx++] : DataArgs[DataIdx++];
+      llvm::StringRef Type(Param.Type);
+      if (Type == "address") {
+        if (!isMsgSenderExpr(Arg)) {
+          Arg = toWord(std::move(Arg));
+          Arg = makeExpr(CallExpr{
+              makeExpr(IdentifierExpr{"address"}),
+              {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
+                                 {std::move(Arg)}, {}})},
+              {}});
+        }
+      } else if (Type == "uint256") {
+        Arg = toWord(std::move(Arg));
+      } else if (Type == "bool") {
+        if (!isBoolValuedExpr(Arg)) {
+          Arg = toWord(std::move(Arg));
+          Arg = makeBinaryExpr(std::move(Arg), "!=",
+                               makeExpr(LiteralExpr{"0", ""}), 3);
+        }
+      } else {
+        Arg = toWord(std::move(Arg));
+        Arg = makeExpr(CallExpr{makeExpr(IdentifierExpr{Type.str()}),
+                                {std::move(Arg)}, {}});
+      }
+      Args.push_back(std::move(Arg));
+    }
+    return makeStmt(EmitStatement{
+        makeExpr(IdentifierExpr{std::string(Known->Name)}), std::move(Args),
+        DataUnresolved ? "TODO: recover event signature" : ""});
+  }
+
   std::string Name =
       getEventName(I, Kind).value_or(sanitizeIdentifier(("Event_" + Kind).str()));
   std::vector<ExprPtr> Args = getEventTopicArguments(I);
