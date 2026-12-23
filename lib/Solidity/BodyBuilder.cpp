@@ -2136,6 +2136,12 @@ std::optional<ExprPtr> rawMemoryLoadExpr(const llvm::LoadInst &Load) {
   if (!Load.getType()->isIntegerTy(256)) {
     return std::nullopt;
   }
+  if (llvm::isa<llvm::ConstantPointerNull>(Load.getPointerOperand())) {
+    recordIntrinsicUse("__evm_mload");
+    return makeExpr(CallExpr{makeExpr(IdentifierExpr{"__evm_mload"}),
+                             {makeExpr(LiteralExpr{"0", ""})},
+                             {}});
+  }
   const llvm::Value *Offset = memoryOffsetOfPointer(Load.getPointerOperand());
   if (Offset == nullptr || dependsOnPointerAddress(*Offset)) {
     return std::nullopt;

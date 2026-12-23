@@ -531,6 +531,10 @@ Contract Reader::readContract(const llvm::Module &M,
           Rendered.Body.has_value() &&
           BodyBuilder::blockIsFullyRecovered(*Rendered.Body);
       if (!BodyFullyRecovered) {
+        if (std::getenv("NOTDEC_HELPER_DEBUG") != nullptr) {
+          llvm::errs() << "[helper-drop] " << F->getName()
+                       << " hasBody=" << Rendered.Body.has_value() << "\n";
+        }
         Dirty.push_back(F);
       } else {
         RenderedHelpers.push_back(std::move(Rendered));
