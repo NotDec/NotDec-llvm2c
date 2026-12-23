@@ -1045,6 +1045,184 @@ void testCounterexampleExplanationFoldedAction() {
   CHECK(FirstLine.find("action " + RawAction) == std::string::npos);
 }
 
+void testFoldCleanInspectApplyRegionStrategy() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 3}, 10, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 3}, 11, false));
+  Cfg.addBlock(makeBlock(2, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBlock(3, {}, TerminatorKind::Return, true));
+
+  RegionTree Tree;
+  Region Root;
+  Root.Kind = RegionKind::Root;
+  Root.Head = 0;
+  Root.Blocks = {0, 1, 2, 3};
+  RegionId RootId = Tree.addRegion(std::move(Root));
+  Region Loop;
+  Loop.Kind = RegionKind::NaturalLoop;
+  Loop.Head = 1;
+  Loop.Latch = 2;
+  Loop.Follow = 3;
+  Loop.Blocks = {1, 2};
+  Loop.Successors = {3};
+  RegionId LoopId = Tree.addRegion(std::move(Loop));
+  Tree.getRegion(RootId)->Children.push_back(LoopId);
+  Tree.setRoot(RootId);
+
+  // The root view folds the clean child loop whose head is an entry branch
+  // block inside R1, even though the parent branch block B0 is outside R1.
+  RegionView RootView =
+      extractRegionViewForRegion(Cfg, Tree, RootId, 0, true);
+  CHECK(RootView.FoldedRegions.size() == 1);
+  CHECK(RootView.FoldedRegions.size() == 1 &&
+        RootView.FoldedRegions[0] == LoopId);
+  CHECK(RootView.AllowedRegions.count(LoopId) == 1);
+  CHECK(RootView.AllowedBlocks.count(0) == 1);
+  CHECK(RootView.AllowedBlocks.count(3) == 1);
+  CHECK(RootView.AllowedBlocks.count(1) == 0);
+  CHECK(RootView.AllowedBlocks.count(2) == 0);
+
+  RegionCheckResult Outer = verifyRegionSkeleton(
+      Cfg, RootView, "B0;\nif (c0) {\n  R1;\n}\nB3;\nreturn;\n");
+  CHECK(Outer.Ok);
+  CHECK(Outer.Verify.Equivalent);
+  CHECK(Outer.Metrics.GotoCount == 0);
+  CHECK(Outer.Metrics.RegionReferenceCount == 1);
+
+  // Simulate the CBackend inspect/apply path: a target-block extraction is
+  // rebuilt with extractRegionViewForRegion so both paths fold the same
+  // regions, including when --cfg-block points inside the folded child and
+  // --cfg-expand-level selects the parent region.
+  RegionView TargetView = extractRegionView(Cfg, Tree, 0, 0, true);
+  RegionView RebuiltView = extractRegionViewForRegion(
+      Cfg, Tree, TargetView.Region, 0, true);
+  CHECK(RebuiltView.Region == RootView.Region);
+  CHECK(RebuiltView.FoldedRegions == RootView.FoldedRegions);
+  CHECK(RebuiltView.AllowedRegions == RootView.AllowedRegions);
+  CHECK(RebuiltView.AllowedBlocks == RootView.AllowedBlocks);
+  CHECK(RebuiltView.Nodes.size() == RootView.Nodes.size());
+
+  RegionView Expanded = extractRegionView(Cfg, Tree, 1, 1, true);
+  CHECK(Expanded.Region == RootId);
+  // The target-path exemption keeps the target block out of a folded child
+  // during the first pass; the region-based rebuild used by inspect/apply must
+  // fold R1 exactly like the driver's override view.
+  RegionView ExpandedRebuilt = extractRegionViewForRegion(
+      Cfg, Tree, Expanded.Region, 0, true);
+  CHECK(ExpandedRebuilt.Region == RootView.Region);
+  CHECK(ExpandedRebuilt.FoldedRegions == RootView.FoldedRegions);
+  CHECK(ExpandedRebuilt.AllowedRegions == RootView.AllowedRegions);
+  CHECK(ExpandedRebuilt.AllowedBlocks == RootView.AllowedBlocks);
+  CHECK(verifyRegionSkeleton(
+            Cfg, ExpandedRebuilt,
+            "B0;\nif (c0) {\n  R1;\n}\nB3;\nreturn;\n")
+            .Ok);
+
+  // Selecting the child region itself keeps its entry branch block visible
+  // and does not fold the region away.
+  RegionView ChildView = extractRegionView(Cfg, Tree, 1, 0, true);
+  CHECK(ChildView.Region == LoopId);
+  CHECK(ChildView.FoldedRegions.empty());
+  CHECK(ChildView.AllowedBlocks.count(1) == 1);
+  CHECK(ChildView.AllowedBlocks.count(2) == 1);
+  CHECK(ChildView.Conditions.size() == 1);
+  CHECK(ChildView.Conditions[0].SourceBlock == BlockId{1});
+
+  // Disabling folding keeps the child blocks visible in both strategies.
+  RegionView Unfolded = extractRegionViewForRegion(Cfg, Tree, RootId, 0,
+                                                   false);
+  CHECK(Unfolded.FoldedRegions.empty());
+  CHECK(Unfolded.AllowedRegions.empty());
+  CHECK(Unfolded.AllowedBlocks.count(1) == 1);
+  CHECK(Unfolded.AllowedBlocks.count(2) == 1);
+  CHECK(!verifyRegionSkeleton(Cfg, Unfolded,
+                              "B0;\nif (c0) {\n  R1;\n}\nB3;\nreturn;\n")
+             .Ok);
+}
+
+void testSkeletonTreeControlBlockResolution() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 10, true));
+  Cfg.addBlock(makeBlock(1, {2}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBlock(2, {}, TerminatorKind::Return, true));
+
+  const std::string Source =
+      "if (!c0) {\n"
+      "  B1;\n"
+      "}\n"
+      "int state = 0;\n"
+      "if (state == 1) {\n"
+      "  B1;\n"
+      "}\n"
+      "if (c0 && c0) {\n"
+      "  B1;\n"
+      "}\n"
+      "switch (s0) {\n"
+      "  case 0:\n"
+      "    B2;\n"
+      "    break;\n"
+      "  default:\n"
+      "    B2;\n"
+      "    break;\n"
+      "}\n";
+  skeleton::SkeletonParseResult Parsed = skeleton::parseSkeleton(Source);
+  CHECK(Parsed.ok());
+
+  skeleton::StructuredTreeBuildOptions Options;
+  Options.ResolveCondBlock = [](skeleton::CondId Id) -> BlockId {
+    return Id == 0 ? BlockId{0} : InvalidBlockId;
+  };
+  Options.ResolveSwitchBlock = [](skeleton::SwitchId Id) -> BlockId {
+    return Id == 0 ? BlockId{2} : InvalidBlockId;
+  };
+  skeleton::StructuredTreeBuildResult Result =
+      skeleton::buildStructuredTree(Parsed.Program, Cfg, Options);
+  CHECK(Result.ok());
+  const StructuredNode *Root = Result.Tree.getNode(Result.Root);
+  CHECK(Root != nullptr);
+  if (Root != nullptr) {
+    CHECK(Root->Children.size() == 4);
+    if (Root->Children.size() == 4) {
+      const StructuredNode *NegatedIf =
+          Result.Tree.getNode(Root->Children[0]);
+      const StructuredNode *IndicatorIf =
+          Result.Tree.getNode(Root->Children[1]);
+      const StructuredNode *CompoundIf =
+          Result.Tree.getNode(Root->Children[2]);
+      const StructuredNode *SwitchNode =
+          Result.Tree.getNode(Root->Children[3]);
+      CHECK(NegatedIf != nullptr &&
+            NegatedIf->Kind == StructuredNodeKind::If);
+      CHECK(NegatedIf != nullptr && NegatedIf->Block == BlockId{0});
+      CHECK(IndicatorIf != nullptr &&
+            IndicatorIf->Kind == StructuredNodeKind::If);
+      CHECK(IndicatorIf != nullptr &&
+            IndicatorIf->Block == InvalidBlockId);
+      CHECK(CompoundIf != nullptr &&
+            CompoundIf->Kind == StructuredNodeKind::If);
+      CHECK(CompoundIf != nullptr &&
+            CompoundIf->Block == InvalidBlockId);
+      CHECK(SwitchNode != nullptr &&
+            SwitchNode->Kind == StructuredNodeKind::Switch);
+      CHECK(SwitchNode != nullptr && SwitchNode->Block == BlockId{2});
+    }
+  }
+
+  skeleton::StructuredTreeBuildResult DefaultResult =
+      skeleton::buildStructuredTree(Parsed.Program, Cfg);
+  CHECK(DefaultResult.ok());
+  const StructuredNode *DefaultRoot =
+      DefaultResult.Tree.getNode(DefaultResult.Root);
+  CHECK(DefaultRoot != nullptr);
+  if (DefaultRoot != nullptr && DefaultRoot->Children.size() == 4) {
+    for (NodeId Child : DefaultRoot->Children) {
+      const StructuredNode *Node =
+          DefaultResult.Tree.getNode(Child);
+      CHECK(Node != nullptr && Node->Block == InvalidBlockId);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // structuring.json config
 // ---------------------------------------------------------------------------
@@ -1332,6 +1510,10 @@ int main() {
       {"structuring_config_rejects_invalid_schema",
        testStructuringConfigRejectsInvalidSchema},
       {"fold_clean_config_round_trip", testFoldCleanConfigRoundTrip},
+      {"fold_clean_inspect_apply_region_strategy",
+       testFoldCleanInspectApplyRegionStrategy},
+      {"skeleton_tree_control_block_resolution",
+       testSkeletonTreeControlBlockResolution},
   };
 
   auto TotalStart = std::chrono::steady_clock::now();

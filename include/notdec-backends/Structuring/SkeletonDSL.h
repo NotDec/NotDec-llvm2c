@@ -270,6 +270,8 @@ using MaterializeMapper =
     std::function<std::optional<PayloadRef>(const MaterializationRequest &)>;
 using RegionMapper =
     std::function<NodeId(RegionId, StructuredTree &, const StructuredCFG &)>;
+using CondBlockResolver = std::function<BlockId(CondId)>;
+using SwitchBlockResolver = std::function<BlockId(SwitchId)>;
 
 struct StructuredTreeBuildOptions {
   BlockPayloadMapper BlockPayloads;
@@ -278,6 +280,12 @@ struct StructuredTreeBuildOptions {
   SwitchCasePayloadMapper SwitchCasePayload;
   MaterializeMapper Materialize;
   RegionMapper BuildRegion;
+  // Optional source-block resolvers for control-node metadata. An If with a
+  // single CondRef (ignoring outer logical nots) resolves Node.Block through
+  // ResolveCondBlock; indicator and compound conditions leave it invalid.
+  // Switch always resolves Node.Block through ResolveSwitchBlock.
+  CondBlockResolver ResolveCondBlock;
+  SwitchBlockResolver ResolveSwitchBlock;
   // When true, B<id> must name a block present in the StructuredCFG.
   bool RequireBlockInCFG = true;
   // Validation run before building the tree.

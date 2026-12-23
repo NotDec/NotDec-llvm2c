@@ -1274,6 +1274,31 @@ bool isControlNodeKind(st::StructuredNodeKind Kind) {
   }
 }
 
+// A control node whose Block metadata names a block outside the target region
+// is only wrapping the region from its parent Sequence (for example
+// Sequence[BasicBlock(B_parent), If(Block=B_parent, Then=Subtree(R))], where
+// collectMatchedBlocks skips B_parent because a sibling BasicBlock owns it).
+// An If/Switch with no Block metadata is a synthetic guard (indicator,
+// compound, or otherwise unowned condition) and is likewise not the region
+// subtree. Such nodes must never be selected as the subtree for the target
+// region; otherwise reusing R<id> copies the parent If/Switch around R and
+// re-evaluates its condition. Loop nodes keep the explicit-block check because
+// their block metadata is only an entry marker and may legitimately be
+// invalid while the body owns the target blocks.
+bool isExternalRegionControlWrapper(const st::StructuredNode *Node,
+                                    const std::set<st::BlockId> &Wanted) {
+  if (Node == nullptr || !isControlNodeKind(Node->Kind)) {
+    return false;
+  }
+  if (Node->Kind == st::StructuredNodeKind::If ||
+      Node->Kind == st::StructuredNodeKind::Switch) {
+    return Node->Block == st::InvalidBlockId ||
+           Wanted.count(Node->Block) == 0;
+  }
+  return Node->Block != st::InvalidBlockId &&
+         Wanted.count(Node->Block) == 0;
+}
+
 // Collects blocks owned by rendering a subtree. Only BasicBlock nodes own
 // blocks directly; control-node Block metadata is used solely as an entry
 // marker when the corresponding header block is not already rendered as a
@@ -1470,8 +1495,20 @@ SubtreeMatchStatus locateRegionSubtree(const st::StructuredTree &Tree,
           }
           collectMatchedBlocks(Tree, Node->Children[End - 1], Node,
                                UnionBlocks, UnionOrdered, SliceVisited);
-          if (UnionBlocks == Wanted && !UnionOrdered.empty() &&
-              UnionOrdered.front() == RegionEntry) {
+          if (UnionBlocks != Wanted || UnionOrdered.empty() ||
+              UnionOrdered.front() != RegionEntry) {
+            continue;
+          }
+          bool HasExternalWrapper = false;
+          for (std::size_t Index = Begin; Index < End; ++Index) {
+            const st::StructuredNode *SliceNode =
+                Tree.getNode(Node->Children[Index]);
+            if (isExternalRegionControlWrapper(SliceNode, Wanted)) {
+              HasExternalWrapper = true;
+              break;
+            }
+          }
+          if (!HasExternalWrapper) {
             MatchingSlices.push_back({Begin, End});
           }
         }
@@ -1498,6 +1535,10 @@ SubtreeMatchStatus locateRegionSubtree(const st::StructuredTree &Tree,
         }
         RawCandidates.push_back(std::move(Candidate));
       }
+      continue;
+    }
+
+    if (isExternalRegionControlWrapper(Node, Wanted)) {
       continue;
     }
 
@@ -2064,10 +2105,22 @@ public:
     if (!TreeInitialized) {
       Tree = Structurer->structure(SharedCfg);
     }
-    for (const st::StructuredNode &N : Tree.nodes()) {
-      if (N.Kind == st::StructuredNodeKind::Label &&
-          N.Block != st::InvalidBlockId) {
-        LabelNodeBlocks.insert(N.Block);
+    {
+      // Replaced subtrees stay in Tree.nodes(), so scan only nodes reachable
+      // from the current root; otherwise an orphaned Label node suppresses the
+      // synthetic entry label that a remaining Goto still targets.
+      std::map<st::NodeId, st::NodeId> ReachableParents;
+      std::vector<st::NodeId> ReachableOrder;
+      std::set<st::NodeId> ReachableVisited;
+      buildSubtreeParentMap(Tree, Tree.root(), st::InvalidNodeId,
+                            ReachableParents, ReachableOrder,
+                            ReachableVisited);
+      for (st::NodeId Id : ReachableOrder) {
+        const st::StructuredNode *N = Tree.getNode(Id);
+        if (N != nullptr && N->Kind == st::StructuredNodeKind::Label &&
+            N->Block != st::InvalidBlockId) {
+          LabelNodeBlocks.insert(N->Block);
+        }
       }
     }
     collectGotoTargets(Tree, Tree.root(), {});
@@ -2511,6 +2564,16 @@ private:
           "switch s" + std::to_string(Id) + " case " +
               std::to_string(Value));
       return CaseIt->second;
+    };
+    Options.ResolveCondBlock = [&View](sk::CondId Id) -> st::BlockId {
+      auto It = View.CondSourceBlocks.find(Id);
+      return It == View.CondSourceBlocks.end() ? st::InvalidBlockId
+                                                : It->second;
+    };
+    Options.ResolveSwitchBlock = [&View](sk::SwitchId Id) -> st::BlockId {
+      auto It = View.SwitchSourceBlocks.find(Id);
+      return It == View.SwitchSourceBlocks.end() ? st::InvalidBlockId
+                                                  : It->second;
     };
     Options.Materialize =
         [this, &View](const sk::MaterializationRequest &Request)

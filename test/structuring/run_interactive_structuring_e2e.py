@@ -205,6 +205,48 @@ if (c0) {
 """
 
 
+PARENT_FOLD_IR = r"""
+declare void @tick()
+
+define void @parent_fold(i32 %x, i32 %y) {
+entry:
+  %c0 = icmp eq i32 %x, 0
+  br i1 %c0, label %loop, label %after
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %latch ]
+  call void @tick()
+  %next = add i32 %i, 1
+  %c1 = icmp slt i32 %next, %y
+  br i1 %c1, label %latch, label %after
+
+latch:
+  %c2 = icmp eq i32 %next, 3
+  br i1 %c2, label %loop, label %after
+
+after:
+  ret void
+}
+"""
+
+ORPHAN_LABEL_IR = r"""
+define i32 @label_reachability(i32 %x) {
+entry:
+  %c0 = icmp eq i32 %x, 0
+  br i1 %c0, label %left, label %right
+left:
+  %a = add i32 %x, 1
+  br label %join
+right:
+  %b = add i32 %x, 2
+  br label %join
+join:
+  %r = add i32 %x, 3
+  ret i32 %r
+}
+"""
+
+
 def resolve_notdec_llvm2c(exe: Path) -> Path:
     if exe.exists():
         return exe
@@ -1139,6 +1181,686 @@ def main() -> int:
             failures.append(
                 "empty overrides array changed rendered output bytes"
             )
+
+        # 16. A folded clean child region R<id> whose parent is an If at an
+        #     external block B_parent must reuse Subtree(R), not the parent
+        #     If(Block=B_parent, Then=...), and must not duplicate the parent
+        #     condition wrapper when rendering B_parent; if (c0) { R<id>; }.
+        parent_fold_ir = work / "parent-fold.ll"
+        parent_fold_ir.write_text(PARENT_FOLD_IR.strip() + "\n")
+        parent_inspect = run_cmd(
+            [
+                str(exe),
+                "--cfg-inspect=parent_fold",
+                "--cfg-format=dot",
+                str(parent_fold_ir),
+            ]
+        )
+        parent_inspect_out = parent_inspect.stdout + parent_inspect.stderr
+        if parent_inspect.returncode != 0:
+            failures.append(
+                f"parent-fold inspect failed:\n{parent_inspect_out}"
+            )
+        folded_region_id = None
+        folded_region_match = re.search(
+            r"\|\s*R(\d+)\s*\|\s*folded region", parent_inspect_out
+        )
+        if folded_region_match is None:
+            failures.append(
+                "parent-fold inspect did not fold the child loop region:\n"
+                + parent_inspect_out
+            )
+        else:
+            folded_region_id = int(folded_region_match.group(1))
+            parent_skeleton = (
+                "B0;\n"
+                "if (c0) {\n"
+                f"  R{folded_region_id};\n"
+                "}\n"
+                "B3;\n"
+                "return;\n"
+            )
+            parent_dsl = work / "parent-fold.dsl"
+            parent_dsl.write_text(parent_skeleton)
+            parent_check = run_cmd(
+                [
+                    str(exe),
+                    "--cfg-check=parent_fold",
+                    f"--cfg-skeleton={parent_dsl}",
+                    str(parent_fold_ir),
+                ]
+            )
+            parent_check_out = parent_check.stdout + parent_check.stderr
+            if parent_check.returncode != 0 or "EQUIVALENT" not in parent_check_out:
+                failures.append(
+                    "parent-fold skeleton check failed:\n" + parent_check_out
+                )
+            parent_config = work / "parent-fold.json"
+            parent_config.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "functions": {
+                            "parent_fold": {
+                                "overrides": [
+                                    {
+                                        "region_entry": 0,
+                                        "region_exit": None,
+                                        "blocks": [0, 1, 2, 3],
+                                        "fold_clean": True,
+                                        "skeleton": parent_skeleton,
+                                    }
+                                ]
+                            }
+                        },
+                    },
+                    indent=2,
+                )
+            )
+            parent_output = work / "parent-fold.c"
+            parent_run = run_cmd(
+                [
+                    str(exe),
+                    f"--structuring-config={parent_config}",
+                    str(parent_fold_ir),
+                    "-o",
+                    str(parent_output),
+                ]
+            )
+            parent_out = parent_run.stdout + parent_run.stderr
+            if parent_run.returncode != 0:
+                failures.append(
+                    f"parent-fold render failed:\n{parent_out}"
+                )
+            if not parent_output.exists():
+                failures.append("parent-fold render did not write output C")
+            else:
+                body = function_body(
+                    parent_output.read_text(), "parent_fold"
+                )
+                condition_uses = len(re.findall(r"x == 0", body))
+                if condition_uses != 1:
+                    failures.append(
+                        "parent-fold rendered duplicated parent condition "
+                        f"({condition_uses} occurrences of 'x == 0'):\n{body}"
+                    )
+                if not re.search(r"\b(?:do|while)\b", body):
+                    failures.append(
+                        "parent-fold render lost the folded loop:\n" + body
+                    )
+                if "return;" not in body:
+                    failures.append(
+                        "parent-fold render lost the trailing return:\n" + body
+                    )
+                if (
+                    "goto " in body
+                    or "structured_block_" in body
+                ):
+                    failures.append(
+                        "parent-fold render contains goto or labels:\n" + body
+                    )
+                clang = resolve_clang()
+                if clang is None:
+                    failures.append(
+                        "clang executable not found for syntax check"
+                    )
+                else:
+                    parent_clang = run_cmd(
+                        [str(clang), "-fsyntax-only", str(parent_output)]
+                    )
+                    if parent_clang.returncode != 0:
+                        failures.append(
+                            "parent-fold output is invalid C:\n"
+                            + parent_clang.stdout
+                            + parent_clang.stderr
+                        )
+
+        # 17. Two overrides in one structuring.json: a root override whose
+        #     skeleton keeps the child loop folded as R<id> inside
+        #     `if (c0) { R<id>; }`, followed by a child override on R<id>.
+        #     Replacing the child subtree must not select the parent If as the
+        #     match, so the outer `if (c0)` condition stays exactly once.
+        if folded_region_id is not None:
+            multi_child_skeleton = (
+                "while (true) {\n"
+                "  B1;\n"
+                "  if (!c0) {\n"
+                "    break;\n"
+                "  }\n"
+                "  B2;\n"
+                "  if (!c1) {\n"
+                "    break;\n"
+                "  }\n"
+                "}\n"
+            )
+            multi_config = work / "multi-override.json"
+            multi_config.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "functions": {
+                            "parent_fold": {
+                                "overrides": [
+                                    {
+                                        "region_entry": 0,
+                                        "region_exit": None,
+                                        "blocks": [0, 1, 2, 3],
+                                        "fold_clean": True,
+                                        "skeleton": parent_skeleton,
+                                    },
+                                    {
+                                        "region_entry": 1,
+                                        "region_exit": 3,
+                                        "blocks": [1, 2],
+                                        "fold_clean": True,
+                                        "skeleton": multi_child_skeleton,
+                                    },
+                                ]
+                            }
+                        },
+                    },
+                    indent=2,
+                )
+            )
+            multi_output = work / "multi-override.c"
+            multi_run = run_cmd(
+                [
+                    str(exe),
+                    f"--structuring-config={multi_config}",
+                    str(parent_fold_ir),
+                    "-o",
+                    str(multi_output),
+                ]
+            )
+            multi_out = multi_run.stdout + multi_run.stderr
+            if multi_run.returncode != 0:
+                failures.append(
+                    f"multi-override render failed:\n{multi_out}"
+                )
+            if not multi_output.exists():
+                failures.append("multi-override render did not write output C")
+            else:
+                body = function_body(
+                    multi_output.read_text(), "parent_fold"
+                )
+                condition_uses = len(re.findall(r"x == 0", body))
+                if condition_uses != 1:
+                    failures.append(
+                        "multi-override render deleted or duplicated the "
+                        f"outer condition ({condition_uses} occurrences of "
+                        f"'x == 0'):\n{body}"
+                    )
+                if "while (1)" not in body:
+                    failures.append(
+                        "multi-override render did not apply child override:\n"
+                        + body
+                    )
+                if "goto " in body or "structured_block_" in body:
+                    failures.append(
+                        "multi-override render contains goto or labels:\n"
+                        + body
+                    )
+                clang = resolve_clang()
+                if clang is None:
+                    failures.append(
+                        "clang executable not found for syntax check"
+                    )
+                else:
+                    multi_clang = run_cmd(
+                        [str(clang), "-fsyntax-only", str(multi_output)]
+                    )
+                    if multi_clang.returncode != 0:
+                        failures.append(
+                            "multi-override output is invalid C:\n"
+                            + multi_clang.stdout
+                            + multi_clang.stderr
+                        )
+
+        # 18. The parent_fold root skeleton also goes through the full
+        #     --cfg-apply chain (validate, persist, preview, render).
+        if folded_region_id is not None:
+            parent_apply_config = work / "parent-fold-apply.json"
+            parent_apply_preview = work / "parent-fold-apply-preview.c"
+            parent_apply = run_cmd(
+                [
+                    str(exe),
+                    "--cfg-apply=parent_fold",
+                    f"--cfg-skeleton={parent_dsl}",
+                    f"--structuring-config={parent_apply_config}",
+                    "-o",
+                    str(parent_apply_preview),
+                    str(parent_fold_ir),
+                ]
+            )
+            parent_apply_out = parent_apply.stdout + parent_apply.stderr
+            if parent_apply.returncode != 0:
+                failures.append(
+                    f"parent-fold apply failed:\n{parent_apply_out}"
+                )
+            if not parent_apply_config.exists():
+                failures.append(
+                    "parent-fold apply did not create structuring.json"
+                )
+            else:
+                apply_doc = json.loads(parent_apply_config.read_text())
+                apply_overrides = (
+                    apply_doc.get("functions", {})
+                    .get("parent_fold", {})
+                    .get("overrides", [])
+                )
+                if len(apply_overrides) != 1:
+                    failures.append(
+                        "parent-fold apply expected one override, got "
+                        f"{apply_overrides!r}"
+                    )
+                else:
+                    applied = apply_overrides[0]
+                    if (
+                        applied.get("region_entry") != 0
+                        or applied.get("region_exit") is not None
+                        or applied.get("fold_clean") is not True
+                        or f"R{folded_region_id};" not in applied.get(
+                            "skeleton", ""
+                        )
+                    ):
+                        failures.append(
+                            "parent-fold apply persisted unexpected override: "
+                            f"{applied!r}"
+                        )
+            if not parent_apply_preview.exists():
+                failures.append(
+                    "parent-fold apply did not write preview C"
+                )
+            else:
+                body = function_body(
+                    parent_apply_preview.read_text(), "parent_fold"
+                )
+                condition_uses = len(re.findall(r"x == 0", body))
+                if condition_uses != 1:
+                    failures.append(
+                        "parent-fold apply preview deleted or duplicated the "
+                        f"outer condition ({condition_uses} occurrences of "
+                        f"'x == 0'):\n{body}"
+                    )
+                if not re.search(r"\b(?:do|while)\b", body):
+                    failures.append(
+                        "parent-fold apply preview lost the folded loop:\n"
+                        + body
+                    )
+                if "goto " in body or "structured_block_" in body:
+                    failures.append(
+                        "parent-fold apply preview contains goto or labels:\n"
+                        + body
+                    )
+            parent_apply_render = work / "parent-fold-apply-render.c"
+            parent_apply_render_run = run_cmd(
+                [
+                    str(exe),
+                    f"--structuring-config={parent_apply_config}",
+                    str(parent_fold_ir),
+                    "-o",
+                    str(parent_apply_render),
+                ]
+            )
+            parent_apply_render_out = (
+                parent_apply_render_run.stdout
+                + parent_apply_render_run.stderr
+            )
+            if parent_apply_render_run.returncode != 0:
+                failures.append(
+                    "parent-fold apply config render failed:\n"
+                    + parent_apply_render_out
+                )
+            elif not parent_apply_render.exists():
+                failures.append(
+                    "parent-fold apply config render did not write output C"
+                )
+            else:
+                body = function_body(
+                    parent_apply_render.read_text(), "parent_fold"
+                )
+                condition_uses = len(re.findall(r"x == 0", body))
+                if condition_uses != 1:
+                    failures.append(
+                        "parent-fold apply config render deleted or duplicated "
+                        f"the outer condition ({condition_uses} occurrences of "
+                        f"'x == 0'):\n{body}"
+                    )
+                clang = resolve_clang()
+                if clang is None:
+                    failures.append(
+                        "clang executable not found for syntax check"
+                    )
+                else:
+                    parent_apply_clang = run_cmd(
+                        [
+                            str(clang),
+                            "-fsyntax-only",
+                            str(parent_apply_render),
+                        ]
+                    )
+                    if parent_apply_clang.returncode != 0:
+                        failures.append(
+                            "parent-fold apply render is invalid C:\n"
+                            + parent_apply_clang.stdout
+                            + parent_apply_clang.stderr
+                        )
+
+        # 19. Selecting a block inside the folded child with --cfg-expand=1
+        #     must fold the same child R<id> for --cfg-inspect/--cfg-check and
+        #     --cfg-apply; the override is the parent region with an external
+        #     exit and a skeleton that omits the exit block.
+        if folded_region_id is not None:
+            folded_child_block = 2
+            cfg_block_inspect = run_cmd(
+                [
+                    str(exe),
+                    "--cfg-inspect=parent_fold",
+                    "--cfg-format=dot",
+                    f"--cfg-block={folded_child_block}",
+                    "--cfg-expand=1",
+                    str(parent_fold_ir),
+                ]
+            )
+            cfg_block_inspect_out = (
+                cfg_block_inspect.stdout + cfg_block_inspect.stderr
+            )
+            if cfg_block_inspect.returncode != 0:
+                failures.append(
+                    "cfg-block inspect failed:\n"
+                    + cfg_block_inspect_out
+                )
+            cfg_block_match = re.search(
+                r"\|\s*R(\d+)\s*\|\s*folded region",
+                cfg_block_inspect_out,
+            )
+            if cfg_block_match is None:
+                failures.append(
+                    "cfg-block inspect did not fold the child loop region:\n"
+                    + cfg_block_inspect_out
+                )
+            else:
+                cfg_block_region_id = int(cfg_block_match.group(1))
+                if cfg_block_region_id != folded_region_id:
+                    failures.append(
+                        "cfg-block inspect folded a different region "
+                        f"(R{cfg_block_region_id} vs R{folded_region_id})"
+                    )
+                if re.search(
+                    r"^\| B(?:1|2) \| block", cfg_block_inspect_out, re.M
+                ):
+                    failures.append(
+                        "cfg-block inspect left child loop blocks unfolded:\n"
+                        + cfg_block_inspect_out
+                    )
+                cfg_block_skeleton = (
+                    "B0;\n"
+                    "if (c0) {\n"
+                    f"  R{cfg_block_region_id};\n"
+                    "}\n"
+                )
+                cfg_block_dsl = work / "parent-fold-cfg-block.dsl"
+                cfg_block_dsl.write_text(cfg_block_skeleton)
+                cfg_block_check = run_cmd(
+                    [
+                        str(exe),
+                        "--cfg-check=parent_fold",
+                        f"--cfg-skeleton={cfg_block_dsl}",
+                        f"--cfg-block={folded_child_block}",
+                        "--cfg-expand=1",
+                        str(parent_fold_ir),
+                    ]
+                )
+                cfg_block_check_out = (
+                    cfg_block_check.stdout + cfg_block_check.stderr
+                )
+                if (
+                    cfg_block_check.returncode != 0
+                    or "EQUIVALENT" not in cfg_block_check_out
+                ):
+                    failures.append(
+                        "cfg-block skeleton check failed:\n"
+                        + cfg_block_check_out
+                    )
+                cfg_block_config = work / "parent-fold-cfg-block.json"
+                cfg_block_preview = work / "parent-fold-cfg-block.c"
+                cfg_block_apply = run_cmd(
+                    [
+                        str(exe),
+                        "--cfg-apply=parent_fold",
+                        f"--cfg-skeleton={cfg_block_dsl}",
+                        f"--cfg-block={folded_child_block}",
+                        "--cfg-expand=1",
+                        f"--structuring-config={cfg_block_config}",
+                        "-o",
+                        str(cfg_block_preview),
+                        str(parent_fold_ir),
+                    ]
+                )
+                cfg_block_apply_out = (
+                    cfg_block_apply.stdout + cfg_block_apply.stderr
+                )
+                if cfg_block_apply.returncode != 0:
+                    failures.append(
+                        "cfg-block apply failed:\n"
+                        + cfg_block_apply_out
+                    )
+                if not cfg_block_config.exists():
+                    failures.append(
+                        "cfg-block apply did not create structuring.json"
+                    )
+                else:
+                    block_doc = json.loads(cfg_block_config.read_text())
+                    block_overrides = (
+                        block_doc.get("functions", {})
+                        .get("parent_fold", {})
+                        .get("overrides", [])
+                    )
+                    if len(block_overrides) != 1:
+                        failures.append(
+                            "cfg-block apply expected one override, got "
+                            f"{block_overrides!r}"
+                        )
+                    else:
+                        applied = block_overrides[0]
+                        if (
+                            applied.get("region_entry") != 0
+                            or applied.get("region_exit") != 3
+                            or set(applied.get("blocks", [])) != {0, 1, 2}
+                            or applied.get("fold_clean") is not True
+                            or applied.get("skeleton") != cfg_block_skeleton
+                        ):
+                            failures.append(
+                                "cfg-block apply persisted unexpected "
+                                f"override: {applied!r}"
+                            )
+                if not cfg_block_preview.exists():
+                    failures.append(
+                        "cfg-block apply did not write preview C"
+                    )
+                else:
+                    body = function_body(
+                        cfg_block_preview.read_text(), "parent_fold"
+                    )
+                    condition_uses = len(re.findall(r"x == 0", body))
+                    if condition_uses != 1:
+                        failures.append(
+                            "cfg-block preview deleted or duplicated the "
+                            "outer condition "
+                            f"({condition_uses} occurrences of "
+                            f"'x == 0'):\n{body}"
+                        )
+                    if not re.search(r"\b(?:do|while)\b", body):
+                        failures.append(
+                            "cfg-block preview lost the folded loop:\n" + body
+                        )
+                    if "goto " in body or "structured_block_" in body:
+                        failures.append(
+                            "cfg-block preview contains goto or labels:\n"
+                            + body
+                        )
+                cfg_block_render = work / "parent-fold-cfg-block-render.c"
+                cfg_block_render_run = run_cmd(
+                    [
+                        str(exe),
+                        f"--structuring-config={cfg_block_config}",
+                        str(parent_fold_ir),
+                        "-o",
+                        str(cfg_block_render),
+                    ]
+                )
+                cfg_block_render_out = (
+                    cfg_block_render_run.stdout
+                    + cfg_block_render_run.stderr
+                )
+                if cfg_block_render_run.returncode != 0:
+                    failures.append(
+                        "cfg-block applied config render failed:\n"
+                        + cfg_block_render_out
+                    )
+                elif not cfg_block_render.exists():
+                    failures.append(
+                        "cfg-block applied config render did not write output C"
+                    )
+                else:
+                    body = function_body(
+                        cfg_block_render.read_text(), "parent_fold"
+                    )
+                    condition_uses = len(re.findall(r"x == 0", body))
+                    if condition_uses != 1:
+                        failures.append(
+                            "cfg-block applied render deleted or duplicated "
+                            f"the outer condition ({condition_uses} "
+                            f"occurrences of 'x == 0'):\n{body}"
+                        )
+                    clang = resolve_clang()
+                    if clang is None:
+                        failures.append(
+                            "clang executable not found for syntax check"
+                        )
+                    else:
+                        cfg_block_clang = run_cmd(
+                            [
+                                str(clang),
+                                "-fsyntax-only",
+                                str(cfg_block_render),
+                            ]
+                        )
+                        if cfg_block_clang.returncode != 0:
+                            failures.append(
+                                "cfg-block applied render is invalid C:\n"
+                                + cfg_block_clang.stdout
+                                + cfg_block_clang.stderr
+                            )
+
+        # 20. Replacing a subtree that holds an explicit Label node leaves that
+        #     Label node orphaned in Tree.nodes() while a remaining Goto still
+        #     targets the same block. LabelNodeBlocks must only consider nodes
+        #     reachable from the current root, otherwise the synthetic target
+        #     label is suppressed and the rendered goto has no label definition.
+        orphan_ir = work / "orphan-label.ll"
+        orphan_ir.write_text(ORPHAN_LABEL_IR.strip() + "\n")
+        orphan_root_skeleton = (
+            "B0;\n"
+            "if (c0) {\n"
+            "  goto L;\n"
+            "}\n"
+            "goto M;\n"
+            "L: B2;\n"
+            "goto End;\n"
+            "M: B1;\n"
+            "End: B3;\n"
+            "return;\n"
+        )
+        orphan_child_skeleton = "B2;\n"
+        orphan_config = work / "orphan-label.json"
+        orphan_config.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "functions": {
+                        "label_reachability": {
+                            "overrides": [
+                                {
+                                    "region_entry": 0,
+                                    "region_exit": None,
+                                    "blocks": [0, 1, 2, 3],
+                                    "fold_clean": True,
+                                    "skeleton": orphan_root_skeleton,
+                                },
+                                {
+                                    "region_entry": 2,
+                                    "region_exit": 3,
+                                    "blocks": [2],
+                                    "fold_clean": True,
+                                    "skeleton": orphan_child_skeleton,
+                                },
+                            ]
+                        }
+                    },
+                },
+                indent=2,
+            )
+        )
+        orphan_output = work / "orphan-label.c"
+        orphan_run = run_cmd(
+            [
+                str(exe),
+                f"--structuring-config={orphan_config}",
+                str(orphan_ir),
+                "-o",
+                str(orphan_output),
+            ]
+        )
+        orphan_out = orphan_run.stdout + orphan_run.stderr
+        if orphan_run.returncode != 0:
+            failures.append(
+                f"orphan-label render failed:\n{orphan_out}"
+            )
+        if not orphan_output.exists():
+            failures.append(
+                "orphan-label render did not write output C"
+            )
+        else:
+            body = function_body(
+                orphan_output.read_text(), "label_reachability"
+            )
+            goto_targets = set(
+                re.findall(r"goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", body)
+            )
+            if "structured_block_2" not in goto_targets:
+                failures.append(
+                    "orphan-label render did not keep the goto to the "
+                    "replaced block:\n" + body
+                )
+            for target in goto_targets:
+                if not re.search(
+                    rf"(?<![A-Za-z0-9_]){re.escape(target)}\s*:", body
+                ):
+                    failures.append(
+                        f"orphan-label render left goto to undefined label "
+                        f"{target}:\n{body}"
+                    )
+            if "structured_block_2:" not in body:
+                failures.append(
+                    "orphan-label render did not define the target label:\n"
+                    + body
+                )
+            clang = resolve_clang()
+            if clang is None:
+                failures.append(
+                    "clang executable not found for syntax check"
+                )
+            else:
+                orphan_clang = run_cmd(
+                    [str(clang), "-fsyntax-only", str(orphan_output)]
+                )
+                if orphan_clang.returncode != 0:
+                    failures.append(
+                        "orphan-label output is invalid C:\n"
+                        + orphan_clang.stdout
+                        + orphan_clang.stderr
+                    )
 
     if failures:
         print("\n".join(failures))

@@ -2119,12 +2119,23 @@ private:
 
   NodeId buildIf(const Statement &Stmt) {
     MappedCondition Mapped = mapCondition(Stmt.Condition, false);
+    BlockId CondBlock = InvalidBlockId;
+    if (Options.ResolveCondBlock && Stmt.Condition) {
+      const Condition *Core = Stmt.Condition.get();
+      while (Core != nullptr && Core->Kind == ConditionKind::Not) {
+        Core = Core->Left.get();
+      }
+      if (Core != nullptr && Core->Kind == ConditionKind::CondRef) {
+        CondBlock = Options.ResolveCondBlock(Core->Cond);
+      }
+    }
     const NodeId ThenId =
         Stmt.Body ? buildStatement(*Stmt.Body) : InvalidNodeId;
     const NodeId ElseId =
         Stmt.Else ? buildStatement(*Stmt.Else) : InvalidNodeId;
     StructuredNode Node;
     Node.Kind = StructuredNodeKind::If;
+    Node.Block = CondBlock;
     Node.Condition = Mapped.Payload;
     Node.ConditionNegated = Mapped.Negated;
     Node.Then = ThenId;
@@ -2166,6 +2177,9 @@ private:
     ++Result.SwitchReferenceCounts[Stmt.Switch];
     StructuredNode Node;
     Node.Kind = StructuredNodeKind::Switch;
+    if (Options.ResolveSwitchBlock) {
+      Node.Block = Options.ResolveSwitchBlock(Stmt.Switch);
+    }
     Node.Condition =
         Options.SwitchPayload
             ? Options.SwitchPayload(Stmt.Switch, Cfg)
