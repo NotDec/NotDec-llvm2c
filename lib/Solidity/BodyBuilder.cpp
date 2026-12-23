@@ -611,11 +611,9 @@ BodyCompletion analyzeBodyCompletion(const StructuredCFG &Cfg,
   case StructuredNodeKind::Sequence: {
     BodyCompletion Result;
     for (structuring::NodeId Child : Node->Children) {
-      Result.HasGoto |= analyzeBodyCompletion(Cfg, Tree, Child).HasGoto;
-    }
-    if (!Node->Children.empty()) {
-      Result.ReachesExit =
-          analyzeBodyCompletion(Cfg, Tree, Node->Children.back()).ReachesExit;
+      BodyCompletion ChildResult = analyzeBodyCompletion(Cfg, Tree, Child);
+      Result.HasGoto |= ChildResult.HasGoto;
+      Result.ReachesExit = ChildResult.ReachesExit;
     }
     return Result;
   }

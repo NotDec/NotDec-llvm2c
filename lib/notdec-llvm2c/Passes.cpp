@@ -1020,6 +1020,13 @@ llvm::PreservedAnalyses RetDupPass::run(llvm::Function &F,
 
 namespace {
 
+bool isEvmModule(const llvm::Module &M) {
+  if (llvm::StringRef(M.getTargetTriple().str()).starts_with("evm")) {
+    return true;
+  }
+  return M.getNamedMetadata("notdec.evm") != nullptr;
+}
+
 bool isColdTailTerminator(llvm::Instruction *Term, llvm::BasicBlock *BB) {
   using namespace llvm;
   if (isa<UnreachableInst>(Term)) {
@@ -1221,7 +1228,13 @@ llvm::PreservedAnalyses ColdTailDupPass::run(llvm::Function &F,
 
   // 先把内容相同（仅块内 SSA 名字不同）的无 PHI 冷退出块合并成一份，再由下面
   // 的复制逻辑只处理带 PHI 的冷块，避免共享错误退出路径被展开成多份。
-  bool Changed = mergeIdenticalColdBlocks(F);
+  // EVM 模块跳过该合并：独立 guard 的 revert() 块合并后会破坏 Solidity
+  // require(...) 折叠。
+  bool Changed = false;
+  if (const llvm::Module *M = F.getParent(); M != nullptr &&
+                                                 !isEvmModule(*M)) {
+    Changed = mergeIdenticalColdBlocks(F);
+  }
   std::vector<BasicBlock *> Blocks;
   DenseMap<const BasicBlock *, unsigned> InitialPredCounts;
   DenseSet<const BasicBlock *> InitialSelfLoops;

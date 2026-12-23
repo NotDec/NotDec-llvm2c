@@ -531,6 +531,12 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
       ElseId = FalseId;
       FollowId = TrueNode->Succs[0];
       Pattern = 3;
+    } else if (TrueNode->Preds.size() == 1 && FalseNode->Preds.size() == 1 &&
+               IsTerminalNode(TrueNode) && IsTerminalNode(FalseNode)) {
+      ThenId = TrueId;
+      ElseId = FalseId;
+      HasTerminalElse = true;
+      Pattern = 6;
     } else if (TrueNode->Preds.size() == 1 &&
                IsTerminalNode(TrueNode) &&
                (FalseNode->Succs.empty() ||
@@ -550,12 +556,6 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
       FollowId = TrueId;
       NegateCondition = true;
       Pattern = 5;
-    } else if (TrueNode->Preds.size() == 1 && FalseNode->Preds.size() == 1 &&
-               IsTerminalNode(TrueNode) && IsTerminalNode(FalseNode)) {
-      ThenId = TrueId;
-      ElseId = FalseId;
-      HasTerminalElse = true;
-      Pattern = 6;
     } else {
       continue;
     }
