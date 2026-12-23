@@ -24,6 +24,7 @@
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Metadata.h>
+#include <llvm/IR/Module.h>
 
 namespace notdec::backend::solidity {
 
@@ -1826,19 +1827,17 @@ bool isHostAllocationPointer(const llvm::Value *V) {
          Callee->getName() == "calloc_unbounded";
 }
 
-std::optional<ExprPtr> allocBaseExpr(const llvm::Value &V) {
-  const auto *PtrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(&V);
-  if (PtrToInt == nullptr ||
-      !isHostAllocationPointer(PtrToInt->getOperand(0))) {
+std::optional<ExprPtr> allocBaseForPointer(const llvm::Value *Ptr) {
+  if (Ptr == nullptr || !isHostAllocationPointer(Ptr)) {
     return std::nullopt;
   }
-  // The same instruction always maps to the same index, so a helper body that
+  // The same pointer always maps to the same index, so a helper body that
   // is re-rendered during the emittability fixed point stays identical.
-  auto It = ActiveAllocBases.find(&V);
+  auto It = ActiveAllocBases.find(Ptr);
   unsigned Index = 0;
   if (It == ActiveAllocBases.end()) {
     Index = NextAllocBase++;
-    ActiveAllocBases.emplace(&V, Index);
+    ActiveAllocBases.emplace(Ptr, Index);
   } else {
     Index = It->second;
   }
@@ -1846,6 +1845,14 @@ std::optional<ExprPtr> allocBaseExpr(const llvm::Value &V) {
   return makeExpr(CallExpr{
       makeExpr(IdentifierExpr{"__evm_alloc_base"}),
       {makeExpr(LiteralExpr{std::to_string(Index), ""})}, {}});
+}
+
+std::optional<ExprPtr> allocBaseExpr(const llvm::Value &V) {
+  const auto *PtrToInt = llvm::dyn_cast<llvm::PtrToIntInst>(&V);
+  if (PtrToInt == nullptr) {
+    return std::nullopt;
+  }
+  return allocBaseForPointer(PtrToInt->getOperand(0));
 }
 
 // Low-level escapes for the remaining environment/state opcodes that have no
@@ -1973,6 +1980,49 @@ std::optional<ExprPtr> rawMemoryLoadExpr(const llvm::LoadInst &Load) {
   return makeExpr(CallExpr{
       makeExpr(IdentifierExpr{"__evm_mload"}),
       {wordOperandExpr(std::move(OffsetExpr), *Offset)}, {}});
+}
+
+std::optional<ExprPtr> rawAllocLoadExpr(const llvm::LoadInst &Load) {
+  if (!Load.getType()->isIntegerTy(256)) {
+    return std::nullopt;
+  }
+  const llvm::Value *Ptr = Load.getPointerOperand()->stripPointerCasts();
+  ExprPtr Addr = nullptr;
+  if (auto Base = allocBaseForPointer(Ptr)) {
+    Addr = std::move(*Base);
+  } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr)) {
+    const llvm::Value *BasePtr = GEP->getPointerOperand()->stripPointerCasts();
+    if (auto Base = allocBaseForPointer(BasePtr)) {
+      llvm::APInt ConstOff(64, 0);
+      if (GEP->accumulateConstantOffset(Load.getModule()->getDataLayout(),
+                                       ConstOff) &&
+          !ConstOff.isNegative()) {
+        if (ConstOff == 0) {
+          Addr = std::move(*Base);
+        } else {
+          Addr = makeExpr(BinaryExpr{
+              std::move(*Base), "+",
+              makeExpr(LiteralExpr{
+                  std::to_string(ConstOff.getZExtValue()), ""})});
+        }
+      } else if (GEP->getNumIndices() == 1 &&
+                 GEP->getSourceElementType()->isIntegerTy(8)) {
+        ExprPtr OffExpr = valueExpr(*GEP->getOperand(1));
+        if (!containsBareDynamicValue(OffExpr) &&
+            !containsUnresolvedValue(OffExpr)) {
+          Addr = makeExpr(BinaryExpr{
+              std::move(*Base), "+",
+              wordOperandExpr(std::move(OffExpr), *GEP->getOperand(1))});
+        }
+      }
+    }
+  }
+  if (Addr == nullptr) {
+    return std::nullopt;
+  }
+  recordIntrinsicUse("__evm_mload");
+  return makeExpr(
+      CallExpr{makeExpr(IdentifierExpr{"__evm_mload"}), {std::move(Addr)}, {}});
 }
 
 // Low-level escape: a calldata word read the pass marked raw.  The rewritten
@@ -2964,6 +3014,9 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       return *Raw;
     }
     if (std::optional<ExprPtr> Raw = rawMemoryLoadExpr(*Load)) {
+      return *Raw;
+    }
+    if (std::optional<ExprPtr> Raw = rawAllocLoadExpr(*Load)) {
       return *Raw;
     }
     if (std::optional<unsigned> ArgIndex = matchCalldataArgumentIndex(*Load)) {
