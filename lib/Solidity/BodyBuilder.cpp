@@ -1519,6 +1519,93 @@ bool rendersAsContainerStateVariable(const ExprPtr &Expr) {
 
 std::optional<ExprPtr> storageRefExpr(const llvm::Value &V);
 
+std::optional<ExprPtr> storageSlotAddressExpr(const llvm::Value &V) {
+  const auto *Call = llvm::dyn_cast<llvm::CallBase>(&V);
+  if (Call == nullptr || Call->getCalledFunction() == nullptr) {
+    return std::nullopt;
+  }
+  llvm::StringRef Name = Call->getCalledFunction()->getName();
+  if (Name == "evm.storage.slot" && Call->arg_size() >= 1) {
+    ExprPtr Slot = wordOperandExpr(valueExpr(*Call->getArgOperand(0)),
+                                   *Call->getArgOperand(0));
+    if (containsUnresolvedValue(Slot) || containsBareDynamicValue(Slot)) {
+      return std::nullopt;
+    }
+    return Slot;
+  }
+  if (Name == "evm.storage.map.value" && Call->arg_size() >= 2) {
+    std::optional<ExprPtr> BaseAddr =
+        storageSlotAddressExpr(*Call->getArgOperand(0));
+    if (!BaseAddr.has_value()) {
+      return std::nullopt;
+    }
+    ExprPtr Key = wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
+                                  *Call->getArgOperand(1));
+    if (containsUnresolvedValue(Key) || containsBareDynamicValue(Key)) {
+      return std::nullopt;
+    }
+    ExprPtr Encoded = makeExpr(CallExpr{
+        makeExpr(MemberAccessExpr{makeExpr(IdentifierExpr{"abi"}), "encode"}),
+        {std::move(Key), std::move(*BaseAddr)},
+        {}});
+    ExprPtr Hash = makeExpr(CallExpr{
+        makeExpr(IdentifierExpr{"keccak256"}), {std::move(Encoded)}, {}});
+    return makeExpr(CallExpr{
+        makeExpr(IdentifierExpr{"uint256"}), {std::move(Hash)}, {}});
+  }
+  if (Name == "evm.storage.dynamic_array.elem" && Call->arg_size() >= 2) {
+    std::optional<ExprPtr> BaseAddr =
+        storageSlotAddressExpr(*Call->getArgOperand(0));
+    if (!BaseAddr.has_value()) {
+      return std::nullopt;
+    }
+    ExprPtr Idx = wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
+                                  *Call->getArgOperand(1));
+    if (containsUnresolvedValue(Idx) || containsBareDynamicValue(Idx)) {
+      return std::nullopt;
+    }
+    ExprPtr Encoded = makeExpr(CallExpr{
+        makeExpr(MemberAccessExpr{makeExpr(IdentifierExpr{"abi"}), "encode"}),
+        {std::move(*BaseAddr)},
+        {}});
+    ExprPtr Hash = makeExpr(CallExpr{
+        makeExpr(IdentifierExpr{"keccak256"}), {std::move(Encoded)}, {}});
+    ExprPtr DataBase = makeExpr(CallExpr{
+        makeExpr(IdentifierExpr{"uint256"}), {std::move(Hash)}, {}});
+    return makeBinaryExpr(std::move(DataBase), "+", std::move(Idx), 11);
+  }
+  if (Name == "evm.storage.static_array.elem" && Call->arg_size() >= 2) {
+    std::optional<ExprPtr> BaseAddr =
+        storageSlotAddressExpr(*Call->getArgOperand(0));
+    if (!BaseAddr.has_value()) {
+      return std::nullopt;
+    }
+    ExprPtr Idx = wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
+                                  *Call->getArgOperand(1));
+    if (containsUnresolvedValue(Idx) || containsBareDynamicValue(Idx)) {
+      return std::nullopt;
+    }
+    return makeBinaryExpr(std::move(*BaseAddr), "+", std::move(Idx), 11);
+  }
+  if (Name == "evm.storage.field" && Call->arg_size() >= 1) {
+    std::optional<ExprPtr> BaseAddr =
+        storageSlotAddressExpr(*Call->getArgOperand(0));
+    if (!BaseAddr.has_value()) {
+      return std::nullopt;
+    }
+    if (Call->arg_size() >= 2) {
+      ExprPtr Off = wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
+                                    *Call->getArgOperand(1));
+      if (containsUnresolvedValue(Off) || containsBareDynamicValue(Off)) {
+        return std::nullopt;
+      }
+      return makeBinaryExpr(std::move(*BaseAddr), "+", std::move(Off), 11);
+    }
+    return BaseAddr;
+  }
+  return std::nullopt;
+}
+
 std::optional<ExprPtr> storageHelperExpr(const llvm::CallBase &Call) {
   const llvm::Function *Callee = Call.getCalledFunction();
   if (Callee == nullptr) {
@@ -1546,6 +1633,15 @@ std::optional<ExprPtr> storageHelperExpr(const llvm::CallBase &Call) {
       Call.arg_size() >= 1) {
     std::optional<ExprPtr> Base = storageRefExpr(*Call.getArgOperand(0));
     if (!Base.has_value()) {
+      if (Name == "evm.storage.load") {
+        if (std::optional<ExprPtr> Addr =
+                storageSlotAddressExpr(*Call.getArgOperand(0))) {
+          recordIntrinsicUse("__evm_sload");
+          return makeExpr(CallExpr{makeExpr(IdentifierExpr{"__evm_sload"}),
+                                   {std::move(*Addr)},
+                                   {}});
+        }
+      }
       return std::nullopt;
     }
     StorageContainerShape Shape =
