@@ -247,6 +247,9 @@ struct StructuringOverride {
   BlockId RegionExit = InvalidBlockId;
   std::vector<BlockId> Blocks;
   std::string Skeleton;
+  // Whether clean single-entry/single-exit child regions are folded into
+  // R<id> supernodes when extracting this override's region view.
+  bool FoldClean = true;
 
   bool operator==(const StructuringOverride &Other) const;
   bool operator!=(const StructuringOverride &Other) const {

@@ -1,11 +1,24 @@
 #include "notdec-llvm2c/Interface.h"
 
+#include <llvm/ADT/SmallString.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/IRReader/IRReader.h>
+#include <llvm/Passes/StandardInstrumentations.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils.h>
 
+#include <algorithm>
+
+#include "notdec-backends/Structuring/InteractiveStructuring.h"
+#include "notdec-backends/Structuring/RegionIdentifier.h"
+#include "notdec-llvm2c/ASTPrinter/DeclPrinter.h"
+#include "notdec-llvm2c/ASTPrinter/StmtPrinter.h"
 #include "notdec-llvm2c/StructuralAnalysis.h"
+#include "notdec-llvm2c/StructuringDriver.h"
 #include "notdec-llvm2c/TypeManager.h"
 #include "notdec-llvm2c/Utils.h"
 
@@ -244,7 +257,597 @@ bool isStaleValue(const ExtValuePtr &Value,
   return false;
 }
 
+namespace st = notdec::backend::structuring;
+namespace sk = notdec::backend::structuring::skeleton;
+namespace inter = notdec::backend::structuring::interactive;
+
+struct InteractiveSessionArtifacts {
+  st::StructuredCFG Cfg;
+  st::RegionTree Regions;
+  std::map<st::BlockId, std::string> BlockSummaries;
+  std::map<st::PayloadId, std::string> PayloadTexts;
+  std::string FunctionC;
+};
+
+std::string normalizeSingleLine(std::string Text) {
+  std::string Out;
+  bool PendingSpace = false;
+  for (char Ch : Text) {
+    if (Ch == '\n' || Ch == '\r' || Ch == '\t') {
+      PendingSpace = !Out.empty();
+      continue;
+    }
+    if (Ch == ' ') {
+      if (!Out.empty()) {
+        PendingSpace = true;
+      }
+      continue;
+    }
+    if (PendingSpace) {
+      Out.push_back(' ');
+      PendingSpace = false;
+    }
+    Out.push_back(Ch);
+  }
+  return Out;
+}
+
+std::string printPayloadWithStmtPrinter(clang::Stmt *Stmt,
+                                        clang::ASTContext &Ctx,
+                                        bool ExprOnly) {
+  if (Stmt == nullptr) {
+    return {};
+  }
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  clang::PrintingPolicy Policy = Ctx.getPrintingPolicy();
+  StmtPrinter Printer(OS, nullptr, Policy, 0, "\n", &Ctx, MyPrintingPolicy());
+  if (ExprOnly) {
+    if (auto *Expr = llvm::dyn_cast<clang::Expr>(Stmt)) {
+      Printer.PrintExpr(Expr);
+    } else {
+      Printer.PrintStmt(Stmt);
+    }
+  } else {
+    Printer.PrintStmt(Stmt);
+  }
+  OS.flush();
+  return Text;
+}
+
+std::string summarizeStatementList(
+    const std::vector<st::PayloadRef> &Statements,
+    const std::vector<clang::Stmt *> &Payloads,
+    clang::ASTContext &Ctx) {
+  std::vector<std::string> Lines;
+  bool Truncated = false;
+  for (st::PayloadRef Ref : Statements) {
+    if (!Ref.isValid() || Ref.Id >= Payloads.size()) {
+      continue;
+    }
+    std::string Printed =
+        normalizeSingleLine(printPayloadWithStmtPrinter(
+            Payloads[Ref.Id], Ctx, /*ExprOnly=*/false));
+    if (Printed.empty()) {
+      continue;
+    }
+    if (Lines.size() >= 3) {
+      Truncated = true;
+      break;
+    }
+    Lines.push_back(std::move(Printed));
+  }
+  if (Lines.empty()) {
+    return "empty";
+  }
+  std::string Out;
+  for (std::size_t I = 0; I < Lines.size(); ++I) {
+    if (I != 0) {
+      Out += "\n";
+    }
+    Out += Lines[I];
+  }
+  if (Truncated) {
+    Out += " ...";
+  }
+  return Out;
+}
+
+bool runSingleFunctionSession(const std::string &InputPath, Options Opts,
+                              const std::string &FunctionName,
+                              InteractiveSessionArtifacts &Artifacts,
+                              std::string &Error) {
+  llvm::LLVMContext CtxIR;
+  llvm::SMDiagnostic ParseErr;
+  std::unique_ptr<llvm::Module> M =
+      llvm::parseIRFile(InputPath, ParseErr, CtxIR);
+  if (!M) {
+    llvm::raw_string_ostream OS(Error);
+    ParseErr.print("IR parsing failed: ", OS);
+    OS.flush();
+    return false;
+  }
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager SCCAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::StandardInstrumentations SI(CtxIR, ::llvm::DebugFlag, false,
+                                    llvm::PrintPassOptions{.SkipAnalyses = true});
+  SI.registerCallbacks(PIC, &MAM);
+  llvm::PassBuilder PB(nullptr, llvm::PipelineTuningOptions(), std::nullopt,
+                       &PIC);
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(SCCAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, SCCAM, MAM);
+
+  if (llvm::verifyModule(*M, &llvm::errs())) {
+    Error = "input module does not verify";
+    return false;
+  }
+  if (!Opts.noDemoteSSA &&
+      Opts.sailrDephicationMode == SAILRDephicationMode::LegacyDemoteSSA) {
+    demoteSSA(*M, MAM);
+  }
+  if (Opts.canonicalizeGEP) {
+    llvm::ModulePassManager GEPMPM;
+    GEPMPM.addPass(
+        llvm::createModuleToFunctionPassAdaptor(CanonicalizeGEPPass()));
+    GEPMPM.run(*M, MAM);
+  }
+
+  std::string Triple = M->getTargetTriple().str();
+  std::shared_ptr<clang::ASTUnit> AST = buildAST(M->getName(), Triple);
+  std::error_code EC;
+  llvm::raw_fd_ostream NullOS("/dev/null", EC, llvm::sys::fs::OF_None);
+  if (EC) {
+    Error = "cannot open /dev/null: " + EC.message();
+    return false;
+  }
+  std::shared_ptr<ASTManager> AM = std::make_shared<ASTManager>(NullOS, AST);
+  CodegenDiagnostics Diags;
+  std::shared_ptr<ClangTypeResult> CT = nullptr;
+  SAContext SA(*M, MAM, AM, Opts, CT, Diags);
+  SA.createDecls();
+
+  llvm::Function *F = M->getFunction(FunctionName);
+  if (F == nullptr) {
+    Error = "function '" + FunctionName + "' not found in input IR";
+    return false;
+  }
+  if (F->isDeclaration()) {
+    Error = "function '" + FunctionName + "' is only a declaration";
+    return false;
+  }
+
+  InteractiveCFGCapture Capture;
+  Capture.Active = true;
+  Capture.FunctionName = FunctionName;
+  setActiveInteractiveCFGCapture(&Capture);
+  SAFuncContext *FCtxPtr = nullptr;
+  try {
+    SAFuncContext &FCtx = SA.getFuncContext(*F);
+    FCtxPtr = &FCtx;
+    FCtx.run();
+  } catch (const std::exception &E) {
+    setActiveInteractiveCFGCapture(nullptr);
+    Error = E.what();
+    return false;
+  }
+  setActiveInteractiveCFGCapture(nullptr);
+  if (!Capture.Captured) {
+    Error = "structuring driver did not capture the function CFG";
+    return false;
+  }
+
+  Artifacts.Cfg = std::move(Capture.Cfg);
+  Artifacts.Regions = std::move(Capture.Regions);
+  const std::vector<clang::Stmt *> &Payloads = Capture.Payloads;
+  clang::ASTContext &ClangCtx = SA.getASTContext();
+  for (std::size_t I = 0; I < Payloads.size(); ++I) {
+    Artifacts.PayloadTexts[I] =
+        normalizeSingleLine(printPayloadWithStmtPrinter(
+            Payloads[I], ClangCtx, /*ExprOnly=*/true));
+  }
+  for (const st::CFGBlock &Block : Artifacts.Cfg.blocks()) {
+    const st::CFGBlock *Body = Artifacts.Cfg.getBodyBlock(Block.Id);
+    if (Body == nullptr) {
+      Body = &Block;
+    }
+    Artifacts.BlockSummaries[Block.Id] =
+        summarizeStatementList(Body->Statements, Payloads, ClangCtx);
+  }
+
+  clang::FunctionDecl *FD = FCtxPtr != nullptr ? FCtxPtr->getFunctionDecl()
+                                               : nullptr;
+  if (FD != nullptr && FD->doesThisDeclarationHaveABody()) {
+    std::string Text;
+    llvm::raw_string_ostream OS(Text);
+    clang::PrintingPolicy Policy = ClangCtx.getPrintingPolicy();
+    DeclPrinter DP(OS, Policy, ClangCtx, 0, MyPrintingPolicy(), nullptr);
+    DP.VisitFunctionDecl(FD);
+    OS.flush();
+    Artifacts.FunctionC = std::move(Text);
+  }
+  return true;
+}
+
+bool buildInteractiveView(const InteractiveSessionArtifacts &Artifacts,
+                          const InteractiveStructuringRequest &Request,
+                          inter::RegionView &View, std::string &Error) {
+  inter::RegionViewCallbacks Callbacks;
+  Callbacks.RenderBlockSummary =
+      [&Artifacts](st::BlockId Id,
+                   const st::StructuredCFG &) -> std::string {
+    auto It = Artifacts.BlockSummaries.find(Id);
+    return It == Artifacts.BlockSummaries.end() ? std::string("empty")
+                                                : It->second;
+  };
+  Callbacks.RenderCondition =
+      [&Artifacts](st::PayloadRef Payload,
+                   const st::StructuredCFG &) -> std::string {
+    if (!Payload.isValid()) {
+      return "none";
+    }
+    auto It = Artifacts.PayloadTexts.find(Payload.Id);
+    if (It != Artifacts.PayloadTexts.end() && !It->second.empty()) {
+      return It->second;
+    }
+    return "payload#" + std::to_string(Payload.Id);
+  };
+  if (Request.TargetBlock.has_value()) {
+    st::BlockId Id = static_cast<st::BlockId>(*Request.TargetBlock);
+    if (Artifacts.Cfg.getBlock(Id) == nullptr) {
+      Error = "block id " + std::to_string(Id) + " does not exist";
+      return false;
+    }
+    View = inter::extractRegionView(Artifacts.Cfg, Artifacts.Regions, Id,
+                                    Request.ExpandLevel, Request.FoldClean,
+                                    Callbacks);
+  } else {
+    View = inter::extractRegionViewForRegion(
+        Artifacts.Cfg, Artifacts.Regions, Artifacts.Regions.root(),
+        Request.ExpandLevel, Request.FoldClean, Callbacks);
+  }
+  return true;
+}
+
+std::string markdownCellText(std::string Text) {
+  std::string Out;
+  for (char Ch : Text) {
+    switch (Ch) {
+    case '|':
+      Out += "\\|";
+      break;
+    case '\n':
+      Out += "<br/>";
+      break;
+    case '\r':
+      break;
+    default:
+      Out.push_back(Ch);
+      break;
+    }
+  }
+  return Out;
+}
+
+const char *terminatorText(st::TerminatorKind Kind) {
+  switch (Kind) {
+  case st::TerminatorKind::Fallthrough:
+    return "Fallthrough";
+  case st::TerminatorKind::Branch:
+    return "Branch";
+  case st::TerminatorKind::Switch:
+    return "Switch";
+  case st::TerminatorKind::Return:
+    return "Return";
+  case st::TerminatorKind::Unreachable:
+    return "Unreachable";
+  }
+  return "Unknown";
+}
+
+void appendRegionViewTables(llvm::raw_ostream &Out,
+                            const inter::RegionView &View) {
+  Out << "\n### Blocks\n";
+  Out << "| Node | Kind | Source | Summary | Terminator | Condition |\n";
+  Out << "| --- | --- | --- | --- | --- | --- |\n";
+  for (const inter::RegionViewNode &Node : View.Nodes) {
+    const std::string Kind = Node.Folded ? "folded region" : "block";
+    const std::string Source =
+        Node.Folded ? "R" + std::to_string(Node.FoldedRegion)
+                    : "B" + std::to_string(Node.SourceBlock);
+    std::string ConditionRef = "-";
+    if (Node.Terminator == st::TerminatorKind::Branch &&
+        Node.Cond != sk::InvalidCondId) {
+      ConditionRef = "c" + std::to_string(Node.Cond);
+    } else if (Node.Terminator == st::TerminatorKind::Switch &&
+               Node.Switch != sk::InvalidSwitchId) {
+      ConditionRef = "s" + std::to_string(Node.Switch);
+    }
+    Out << "| " << markdownCellText(Node.Label) << " | " << Kind << " | "
+        << markdownCellText(Source) << " | "
+        << markdownCellText(Node.Summary) << " | "
+        << terminatorText(Node.Terminator) << " | " << ConditionRef << " |\n";
+  }
+  Out << "\n### Conditions\n";
+  Out << "| Ref | Payload | Source Block | Expression |\n";
+  Out << "| --- | --- | --- | --- |\n";
+  if (View.Conditions.empty()) {
+    Out << "| - | - | - | (none) |\n";
+  } else {
+    for (const inter::RegionViewCondition &Condition : View.Conditions) {
+      Out << "| c" << Condition.Id << " | payload#"
+          << Condition.Payload.Id << " | B" << Condition.SourceBlock << " | "
+          << markdownCellText(Condition.Text) << " |\n";
+    }
+  }
+  Out << "\n### Switches\n";
+  Out << "| Ref | Payload | Source Block | Expression |\n";
+  Out << "| --- | --- | --- | --- |\n";
+  if (View.Switches.empty()) {
+    Out << "| - | - | - | (none) |\n";
+  } else {
+    for (const inter::RegionViewSwitch &Switch : View.Switches) {
+      Out << "| s" << Switch.Id << " | payload#" << Switch.Payload.Id << " | B"
+          << Switch.SourceBlock << " | "
+          << markdownCellText(Switch.Text) << " |\n";
+    }
+    Out << "\n| Switch | Case Key | Payload | Target |\n";
+    Out << "| --- | --- | --- | --- |\n";
+    for (const inter::RegionViewSwitch &Switch : View.Switches) {
+      for (const inter::RegionViewSwitchCase &Case : Switch.Cases) {
+        Out << "| s" << Switch.Id << " | " << Case.Key << " | payload#"
+            << Case.Payload.Id << " | B" << Case.Target << " |\n";
+      }
+    }
+  }
+}
+
+void reportMismatch(const inter::RegionView &View,
+                    const inter::RegionCheckResult &Result,
+                    llvm::raw_ostream &OS) {
+  OS << "MISMATCH\n";
+  if (!Result.ParseDiagnostics.empty()) {
+    for (const sk::SkeletonDiagnostic &Diag : Result.ParseDiagnostics) {
+      OS << "  " << Diag.toString() << "\n";
+    }
+  }
+  if (!Result.Verify.Error.empty()) {
+    OS << "  verification error: " << Result.Verify.Error << "\n";
+  }
+  if (Result.Verify.Witness.has_value()) {
+    OS << inter::formatCounterexample(View, *Result.Verify.Witness,
+                                      Result.IndicatorNames)
+       << "\n";
+  }
+  if (Result.ParseDiagnostics.empty() && Result.Verify.Error.empty() &&
+      !Result.Verify.Witness.has_value()) {
+    OS << "  no counterexample available\n";
+  }
+}
+
+std::vector<st::BlockId>
+normalizedBlockSet(const std::vector<st::BlockId> &Blocks) {
+  std::vector<st::BlockId> Normalized = Blocks;
+  std::sort(Normalized.begin(), Normalized.end());
+  Normalized.erase(std::unique(Normalized.begin(), Normalized.end()),
+                   Normalized.end());
+  return Normalized;
+}
+
+bool sameOverrideRegion(const inter::StructuringOverride &Lhs,
+                        const inter::StructuringOverride &Rhs) {
+  return Lhs.RegionEntry == Rhs.RegionEntry &&
+         Lhs.RegionExit == Rhs.RegionExit &&
+         normalizedBlockSet(Lhs.Blocks) == normalizedBlockSet(Rhs.Blocks);
+}
+
 } // namespace
+
+int runInteractiveStructuring(const InteractiveStructuringRequest &Request,
+                              llvm::raw_ostream &Out, llvm::raw_ostream &Err) {
+  if (Request.InputPath.empty() || Request.FunctionName.empty()) {
+    Err << "Error: --cfg-inspect/--cfg-check/--cfg-apply require an input IR "
+           "and a function name\n";
+    return 1;
+  }
+  if (Request.Format != "mermaid" && Request.Format != "dot") {
+    Err << "Error: --cfg-format must be 'mermaid' or 'dot', got '"
+        << Request.Format << "'\n";
+    return 1;
+  }
+
+  Options BaseOpts = Request.BaseOpts;
+  BaseOpts.StructuringConfigPath.clear();
+  InteractiveSessionArtifacts Artifacts;
+  std::string Error;
+  if (!runSingleFunctionSession(Request.InputPath, BaseOpts,
+                                Request.FunctionName, Artifacts, Error)) {
+    Err << "Error: " << Error << "\n";
+    return 1;
+  }
+  inter::RegionView View;
+  if (!buildInteractiveView(Artifacts, Request, View, Error)) {
+    Err << "Error: " << Error << "\n";
+    return 1;
+  }
+
+  if (Request.RequestMode == InteractiveStructuringRequest::Mode::Inspect) {
+    if (Request.Format == "dot") {
+      Out << inter::formatRegionViewDot(View);
+      appendRegionViewTables(Out, View);
+    } else {
+      Out << inter::formatRegionViewMermaid(View);
+    }
+    Out << "\n### Structured C\n";
+    Out << Artifacts.FunctionC;
+    if (Artifacts.FunctionC.empty() || Artifacts.FunctionC.back() != '\n') {
+      Out << "\n";
+    }
+    return 0;
+  }
+
+  if (Request.SkeletonPath.empty()) {
+    Err << "Error: --cfg-skeleton=<file> is required for --cfg-check/"
+           "--cfg-apply\n";
+    return 1;
+  }
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> SkeletonBuffer =
+      llvm::MemoryBuffer::getFile(Request.SkeletonPath);
+  if (!SkeletonBuffer) {
+    Err << "Error: cannot read skeleton file '" << Request.SkeletonPath
+        << "': " << SkeletonBuffer.getError().message() << "\n";
+    return 1;
+  }
+  std::string Skeleton = (*SkeletonBuffer)->getBuffer().str();
+  inter::RegionCheckResult Check =
+      inter::verifyRegionSkeleton(Artifacts.Cfg, View, Skeleton);
+
+  if (Request.RequestMode == InteractiveStructuringRequest::Mode::Check) {
+    if (!Check.Ok) {
+      reportMismatch(View, Check, Out);
+      return 1;
+    }
+    Out << "EQUIVALENT\n";
+    Out << "goto_count: " << Check.Metrics.GotoCount << "\n";
+    Out << "label_count: " << Check.Metrics.LabelCount << "\n";
+    Out << "block_copies: " << Check.Metrics.BlockCopies << "\n";
+    Out << "max_nesting_depth: " << Check.Metrics.MaxNestingDepth << "\n";
+    Out << "indicator_count: " << Check.Metrics.IndicatorCount << "\n";
+    return 0;
+  }
+
+  // Apply mode: refuse to modify structuring.json unless CF-GKAT passed.
+  if (!Check.Ok) {
+    reportMismatch(View, Check, Err);
+    return 1;
+  }
+  if (Request.ConfigPath.empty()) {
+    Err << "Error: --structuring-config=<json> is required for --cfg-apply\n";
+    return 1;
+  }
+
+  inter::StructuringConfig Config;
+  if (llvm::sys::fs::exists(Request.ConfigPath)) {
+    std::optional<inter::StructuringConfig> Loaded =
+        inter::loadStructuringConfigFile(Request.ConfigPath, &Error);
+    if (!Loaded.has_value()) {
+      Err << "Error: failed to load structuring config '"
+          << Request.ConfigPath << "': " << Error << "\n";
+      return 1;
+    }
+    Config = std::move(*Loaded);
+  } else {
+    Config.Version = 1;
+  }
+
+  inter::StructuringOverride Override;
+  Override.RegionEntry = View.EntrySourceBlock != st::InvalidBlockId
+                             ? View.EntrySourceBlock
+                             : View.Entry;
+  Override.RegionExit =
+      View.Exit.has_value() ? *View.Exit : st::InvalidBlockId;
+  Override.Blocks = View.RegionBlocks;
+  Override.Skeleton = Skeleton;
+  Override.FoldClean = Request.FoldClean;
+  inter::StructuringFunctionConfig &FunctionConfig =
+      Config.Functions[Request.FunctionName];
+  bool Replaced = false;
+  for (inter::StructuringOverride &Existing : FunctionConfig.Overrides) {
+    if (sameOverrideRegion(Existing, Override)) {
+      Existing = Override;
+      Replaced = true;
+      break;
+    }
+  }
+  if (!Replaced) {
+    FunctionConfig.Overrides.push_back(std::move(Override));
+  }
+
+  // Write the proposed config to a sibling temporary file, validate it by
+  // running the real build/render path, and only then atomically rename it
+  // over the target config. Any failure removes the temporary file and leaves
+  // the existing configuration untouched.
+  llvm::SmallString<256> TempPath;
+  std::string TempModel = Request.ConfigPath + ".tmp-%%%%%%";
+  std::error_code TempEC =
+      llvm::sys::fs::createUniqueFile(TempModel, TempPath);
+  if (TempEC) {
+    Err << "Error: cannot create temporary config file for '"
+        << Request.ConfigPath << "': " << TempEC.message() << "\n";
+    return 1;
+  }
+  const std::string TempConfigPath = TempPath.str().str();
+  auto CleanupTemp = [&]() {
+    llvm::sys::fs::remove(TempConfigPath);
+  };
+  if (!inter::saveStructuringConfigFile(TempConfigPath, Config, &Error)) {
+    CleanupTemp();
+    Err << "Error: " << Error << "\n";
+    return 1;
+  }
+
+  Options PreviewOpts = Request.BaseOpts;
+  PreviewOpts.StructuringConfigPath = TempConfigPath;
+  InteractiveSessionArtifacts PreviewArtifacts;
+  if (!runSingleFunctionSession(Request.InputPath, PreviewOpts,
+                                Request.FunctionName, PreviewArtifacts,
+                                Error)) {
+    CleanupTemp();
+    Err << "Error: failed to validate structuring config before apply: "
+        << Error << "\n";
+    return 1;
+  }
+
+  if (!Request.PreviewPath.empty()) {
+    std::error_code EC;
+    llvm::raw_fd_ostream PreviewOS(Request.PreviewPath, EC,
+                                   llvm::sys::fs::OF_Text);
+    if (EC) {
+      CleanupTemp();
+      Err << "Error: cannot open preview file '" << Request.PreviewPath
+          << "': " << EC.message() << "\n";
+      return 1;
+    }
+    PreviewOS << PreviewArtifacts.FunctionC;
+    if (PreviewArtifacts.FunctionC.empty() ||
+        PreviewArtifacts.FunctionC.back() != '\n') {
+      PreviewOS << "\n";
+    }
+    PreviewOS.close();
+    if (PreviewOS.has_error()) {
+      CleanupTemp();
+      Err << "Error: failed to write preview file '" << Request.PreviewPath
+          << "'\n";
+      return 1;
+    }
+  }
+
+  std::error_code RenameEC =
+      llvm::sys::fs::rename(TempConfigPath, Request.ConfigPath);
+  if (RenameEC) {
+    CleanupTemp();
+    Err << "Error: failed to atomically replace structuring config '"
+        << Request.ConfigPath << "': " << RenameEC.message() << "\n";
+    return 1;
+  }
+
+  Out << "APPLIED " << Request.FunctionName << " -> " << Request.ConfigPath
+      << "\n";
+  Out << "goto_count: " << Check.Metrics.GotoCount << "\n";
+  Out << "label_count: " << Check.Metrics.LabelCount << "\n";
+  Out << "block_copies: " << Check.Metrics.BlockCopies << "\n";
+  Out << "max_nesting_depth: " << Check.Metrics.MaxNestingDepth << "\n";
+  if (!Request.PreviewPath.empty()) {
+    Out << "Preview written to " << Request.PreviewPath << "\n";
+  }
+  return 0;
+}
 
 /// Decompile the module to c and print to a file.
 CodegenDiagnostics decompileModule(CodegenRequest Req,

@@ -159,6 +159,11 @@ static cl::opt<bool> noCanonicalizeGEP(
     "no-canonicalize-gep",
     cl::desc("Keep non-structural GEPs instead of folding them into i8 GEPs."),
     cl::init(false), cl::cat(NotdecLLVM2CCat));
+static cl::opt<std::string> structuringConfig(
+    "structuring-config",
+    cl::desc("JSON structuring overrides (SkeletonDSL verified by CF-GKAT)."),
+    cl::init(""), cl::value_desc("structuring.json"), cl::Optional,
+    cl::cat(NotdecLLVM2CCat));
 static cl::opt<bool> strictCodegen(
     "llvm2c-strict",
     cl::desc("Abort on unsupported IR constructs instead of degrading."),
@@ -176,6 +181,7 @@ static cl::opt<bool> strictCodegen(
       .sailrDefaultRewriteMode = DefaultRewriteMode,
       .structurer = std::string(Algo.getValue().Name),
       .workDir = "",
+      .StructuringConfigPath = std::string(structuringConfig),
       .diagnosticsPath = codegenDiagnosticsPath,
       .canonicalizeGEP = !noCanonicalizeGEP,
       .strict = strictCodegen,

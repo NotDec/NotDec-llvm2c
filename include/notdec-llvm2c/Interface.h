@@ -55,6 +55,8 @@ struct Options {
       SAILRDefaultRewriteMode::SyntheticGoto;
   std::string structurer;
   std::string workDir;
+  // Optional path to structuring.json interactive Skeleton overrides.
+  std::string StructuringConfigPath;
   // 空表示不写诊断文件。交互式工作流把它指到 out/ 下的 JSON。
   std::string diagnosticsPath;
   // GEP 规范化：把 IR 层无法表达"可读访问"的 GEP 折叠成 gep i8 + 字节偏移。

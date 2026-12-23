@@ -95,3 +95,9 @@ target_link_libraries(interactive-structuring-test
 add_test(NAME interactive-structuring
   COMMAND interactive-structuring-test
 )
+
+add_test(NAME interactive-structuring-e2e
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_LIST_DIR}/run_interactive_structuring_e2e.py
+          --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
+)

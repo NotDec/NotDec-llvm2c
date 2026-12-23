@@ -1314,6 +1314,67 @@ void collectMetrics(const skeleton::Statement &Stmt, std::size_t Depth,
   }
 }
 
+void collectDuplicateIndicatorDiagnostics(
+    const skeleton::Statement &Stmt,
+    std::map<std::string, skeleton::SourceLocation> &FirstDeclarations,
+    std::vector<skeleton::SkeletonDiagnostic> &Diagnostics) {
+  switch (Stmt.Kind) {
+  case skeleton::StatementKind::IndicatorDeclaration:
+    if (auto It = FirstDeclarations.find(Stmt.Name);
+        It != FirstDeclarations.end()) {
+      skeleton::SkeletonDiagnostic Diagnostic;
+      Diagnostic.Loc = Stmt.Loc;
+      Diagnostic.Message =
+          "indicator variable '" + Stmt.Name +
+          "' is declared more than once in this override (first declared at " +
+          std::to_string(It->second.Line) + ":" +
+          std::to_string(It->second.Column) + ")";
+      Diagnostics.push_back(std::move(Diagnostic));
+    } else {
+      FirstDeclarations.emplace(Stmt.Name, Stmt.Loc);
+    }
+    break;
+  case skeleton::StatementKind::Block:
+    for (const skeleton::StatementPtr &Child : Stmt.Statements) {
+      if (Child) {
+        collectDuplicateIndicatorDiagnostics(*Child, FirstDeclarations,
+                                             Diagnostics);
+      }
+    }
+    break;
+  case skeleton::StatementKind::If:
+  case skeleton::StatementKind::While:
+  case skeleton::StatementKind::DoWhile:
+    if (Stmt.Body) {
+      collectDuplicateIndicatorDiagnostics(*Stmt.Body, FirstDeclarations,
+                                           Diagnostics);
+    }
+    if (Stmt.Else) {
+      collectDuplicateIndicatorDiagnostics(*Stmt.Else, FirstDeclarations,
+                                           Diagnostics);
+    }
+    break;
+  case skeleton::StatementKind::Switch:
+    for (const skeleton::SwitchGroup &Group : Stmt.Groups) {
+      for (const skeleton::StatementPtr &Child : Group.Body) {
+        if (Child) {
+          collectDuplicateIndicatorDiagnostics(*Child, FirstDeclarations,
+                                               Diagnostics);
+        }
+      }
+    }
+    break;
+  case skeleton::StatementKind::Label:
+    if (Stmt.Body) {
+      collectDuplicateIndicatorDiagnostics(*Stmt.Body, FirstDeclarations,
+                                           Diagnostics);
+    }
+    break;
+  default:
+    break;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Formatting helpers
 // ---------------------------------------------------------------------------
@@ -1755,6 +1816,18 @@ RegionCheckResult verifyRegionSkeleton(
   }
   Result.Program = Parsed.Program;
   Result.Metrics = computeSkeletonMetrics(Result.Program);
+  {
+    std::map<std::string, skeleton::SourceLocation> FirstDeclarations;
+    for (const skeleton::StatementPtr &Stmt : Result.Program.Statements) {
+      if (Stmt) {
+        collectDuplicateIndicatorDiagnostics(*Stmt, FirstDeclarations,
+                                             Result.ParseDiagnostics);
+      }
+    }
+    if (!Result.ParseDiagnostics.empty()) {
+      return Result;
+    }
+  }
 
   std::string SourceError;
   cfgkat::CFExpr SourceExpr = buildSourceExpr(Cfg, View, SourceError);
@@ -1948,7 +2021,8 @@ std::string formatCounterexample(
 
 bool StructuringOverride::operator==(const StructuringOverride &Other) const {
   return RegionEntry == Other.RegionEntry && RegionExit == Other.RegionExit &&
-         Blocks == Other.Blocks && Skeleton == Other.Skeleton;
+         Blocks == Other.Blocks && Skeleton == Other.Skeleton &&
+         FoldClean == Other.FoldClean;
 }
 
 bool StructuringFunctionConfig::operator==(
@@ -2045,7 +2119,7 @@ parseStructuringConfig(std::string_view Json, std::string *Error) {
       for (const auto &Entry : *OverrideObject) {
         const llvm::StringRef Key = Entry.first;
         if (Key != "region_entry" && Key != "region_exit" &&
-            Key != "blocks" && Key != "skeleton") {
+            Key != "blocks" && Key != "skeleton" && Key != "fold_clean") {
           return fail("unknown key '" + Key.str() + "' in " + Prefix);
         }
       }
@@ -2100,6 +2174,14 @@ parseStructuringConfig(std::string_view Json, std::string *Error) {
         return fail(Prefix + " is missing string 'skeleton'");
       }
       Override.Skeleton = Skeleton->str();
+      if (const llvm::json::Value *FoldCleanValue =
+              OverrideObject->get("fold_clean")) {
+        const std::optional<bool> FoldClean = FoldCleanValue->getAsBoolean();
+        if (!FoldClean.has_value()) {
+          return fail(Prefix + ": 'fold_clean' must be a boolean");
+        }
+        Override.FoldClean = *FoldClean;
+      }
       FunctionConfig.Overrides.push_back(std::move(Override));
     }
     Config.Functions.emplace(FunctionName, std::move(FunctionConfig));
@@ -2135,6 +2217,7 @@ std::string serializeStructuringConfig(const StructuringConfig &Config) {
                     Json.value(static_cast<int64_t>(Block));
                   }
                 });
+                Json.attribute("fold_clean", Override.FoldClean);
                 Json.attribute("skeleton", Override.Skeleton);
               });
             }

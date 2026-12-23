@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <map>
 #include <memory>
@@ -17,6 +18,10 @@
 #include <llvm/Support/Casting.h>
 
 #include "notdec-backends/Structuring/StructurerRegistry.h"
+#include "notdec-backends/Structuring/GotoStructurer.h"
+#include "notdec-backends/Structuring/InteractiveStructuring.h"
+#include "notdec-backends/Structuring/RegionIdentifier.h"
+#include "notdec-backends/Structuring/SkeletonDSL.h"
 #include "notdec-llvm2c/CFG.h"
 #include "notdec-llvm2c/StructuralAnalysis.h"
 #include "notdec-llvm2c/StructuringDriver.h"
@@ -25,6 +30,16 @@
 namespace notdec::llvm2c {
 
 namespace st = notdec::backend::structuring;
+namespace sk = notdec::backend::structuring::skeleton;
+namespace inter = notdec::backend::structuring::interactive;
+
+namespace {
+InteractiveCFGCapture *ActiveInteractiveCapture = nullptr;
+}
+
+void setActiveInteractiveCFGCapture(InteractiveCFGCapture *Capture) {
+  ActiveInteractiveCapture = Capture;
+}
 
 void cleanupRenderedStatements(clang::ASTContext &Ctx,
                                std::vector<clang::Stmt *> &Stmts);
@@ -968,6 +983,894 @@ public:
 
 };
 
+std::set<st::BlockId> blockSetOf(const std::vector<st::BlockId> &Blocks) {
+  return std::set<st::BlockId>(Blocks.begin(), Blocks.end());
+}
+
+bool blockSetsEqual(const std::vector<st::BlockId> &Lhs,
+                    const std::vector<st::BlockId> &Rhs) {
+  return blockSetOf(Lhs) == blockSetOf(Rhs);
+}
+
+std::vector<st::BlockId> cfgSuccessorsOf(const st::CFGBlock &Block) {
+  std::vector<st::BlockId> Result;
+  std::set<st::BlockId> Seen;
+  auto Add = [&](st::BlockId Id) {
+    if (Id != st::InvalidBlockId && Seen.insert(Id).second) {
+      Result.push_back(Id);
+    }
+  };
+  for (st::BlockId Succ : Block.Successors) {
+    Add(Succ);
+  }
+  for (const st::SwitchCase &Case : Block.Cases) {
+    Add(Case.Target);
+  }
+  return Result;
+}
+
+bool buildRegionViewFromOverride(const st::StructuredCFG &Cfg,
+                                 const st::RegionTree &Regions,
+                                 const inter::StructuringOverride &Override,
+                                 inter::RegionView &Out,
+                                 std::string &Error) {
+  Error.clear();
+  auto Fail = [](const std::string &Message) -> bool {
+    throw StructuringDriverError(Message);
+  };
+  std::set<st::BlockId> OverrideBlocks;
+  for (st::BlockId Id : Override.Blocks) {
+    if (Cfg.getBlock(Id) == nullptr) {
+      return Fail("override references unknown block B" + std::to_string(Id));
+    }
+    if (!OverrideBlocks.insert(Id).second) {
+      return Fail("override blocks list contains duplicate B" +
+                  std::to_string(Id));
+    }
+  }
+  if (OverrideBlocks.count(Override.RegionEntry) == 0) {
+    return Fail("region_entry B" + std::to_string(Override.RegionEntry) +
+                " is not listed in blocks");
+  }
+  if (Cfg.getBlock(Override.RegionEntry) == nullptr) {
+    return Fail("region_entry references unknown block B" +
+                std::to_string(Override.RegionEntry));
+  }
+
+  const bool IsLocalOverride = Override.RegionExit != st::InvalidBlockId;
+  if (IsLocalOverride) {
+    if (OverrideBlocks.count(Override.RegionExit) != 0) {
+      return Fail("region_exit B" + std::to_string(Override.RegionExit) +
+                  " must not be part of the overridden region blocks");
+    }
+    if (Cfg.getBlock(Override.RegionExit) == nullptr) {
+      return Fail("region_exit references unknown block B" +
+                  std::to_string(Override.RegionExit));
+    }
+
+    // Every block in a local override must be reachable from region_entry
+    // through edges internal to the override block set.
+    std::set<st::BlockId> Reachable;
+    std::vector<st::BlockId> Worklist{Override.RegionEntry};
+    Reachable.insert(Override.RegionEntry);
+    while (!Worklist.empty()) {
+      const st::BlockId Current = Worklist.back();
+      Worklist.pop_back();
+      const st::CFGBlock *Block = Cfg.getBlock(Current);
+      if (Block == nullptr) {
+        continue;
+      }
+      for (st::BlockId Succ : cfgSuccessorsOf(*Block)) {
+        if (OverrideBlocks.count(Succ) != 0 &&
+            Reachable.insert(Succ).second) {
+          Worklist.push_back(Succ);
+        }
+      }
+    }
+    for (st::BlockId Id : Override.Blocks) {
+      if (Reachable.count(Id) == 0) {
+        return Fail("override block B" + std::to_string(Id) +
+                    " is unreachable (not reachable from region_entry B" +
+                    std::to_string(Override.RegionEntry) +
+                    " inside the override blocks");
+      }
+    }
+
+    // Unique entry: no edge from outside the override block set may enter
+    // any block other than region_entry.
+    for (const st::CFGBlock &Block : Cfg.blocks()) {
+      if (OverrideBlocks.count(Block.Id) != 0) {
+        continue;
+      }
+      for (st::BlockId Succ : cfgSuccessorsOf(Block)) {
+        if (OverrideBlocks.count(Succ) != 0 &&
+            Succ != Override.RegionEntry) {
+          return Fail("override violates unique entry: external entry edge B" +
+                      std::to_string(Block.Id) + " -> B" +
+                      std::to_string(Succ) +
+                      " into a block other than region_entry B" +
+                      std::to_string(Override.RegionEntry));
+        }
+      }
+    }
+
+    // Non-returning edges leaving the override block set must all target the
+    // declared region_exit (and it must be the only external successor).
+    std::set<st::BlockId> ExternalSuccessors;
+    for (st::BlockId Id : Override.Blocks) {
+      const st::CFGBlock *Block = Cfg.getBlock(Id);
+      if (Block == nullptr ||
+          Block->Terminator == st::TerminatorKind::Return ||
+          Block->Terminator == st::TerminatorKind::Unreachable) {
+        continue;
+      }
+      for (st::BlockId Succ : cfgSuccessorsOf(*Block)) {
+        if (OverrideBlocks.count(Succ) == 0) {
+          ExternalSuccessors.insert(Succ);
+        }
+      }
+    }
+    if (ExternalSuccessors.size() != 1 ||
+        *ExternalSuccessors.begin() != Override.RegionExit) {
+      std::string Actual;
+      for (st::BlockId Succ : ExternalSuccessors) {
+        if (!Actual.empty()) {
+          Actual += ", ";
+        }
+        Actual += "B" + std::to_string(Succ);
+      }
+      if (Actual.empty()) {
+        Actual = "(none)";
+      }
+      return Fail("override external successor(s) {" + Actual +
+                  "} must equal {region_exit B" +
+                  std::to_string(Override.RegionExit) + "}");
+    }
+  }
+
+  st::RegionId Selected = st::InvalidRegionId;
+  for (const st::Region &R : Regions.regions()) {
+    if (R.Head != Override.RegionEntry) {
+      continue;
+    }
+    if (Override.RegionExit != st::InvalidBlockId) {
+      if (R.Follow != Override.RegionExit) {
+        continue;
+      }
+    } else if (R.Kind != st::RegionKind::Root) {
+      continue;
+    }
+    if (blockSetsEqual(R.Blocks, Override.Blocks)) {
+      Selected = R.Id;
+      break;
+    }
+  }
+
+  if (Selected != st::InvalidRegionId) {
+    Out = inter::extractRegionViewForRegion(Cfg, Regions, Selected, 0,
+                                            Override.FoldClean);
+    return true;
+  }
+
+  if (Override.RegionExit == st::InvalidBlockId) {
+    return Fail("whole-function override (region_exit=null) must match the "
+                "root region exactly (entry B" +
+                std::to_string(Override.RegionEntry) + ", " +
+                std::to_string(OverrideBlocks.size()) + " blocks)");
+  }
+
+  st::RegionTree Synth = Regions;
+  std::set<st::RegionId> Reparent;
+  for (const st::Region &R : Regions.regions()) {
+    if (R.Kind != st::RegionKind::NaturalLoop) {
+      continue;
+    }
+    if (R.Blocks.size() >= Override.Blocks.size()) {
+      continue;
+    }
+    bool IsSubset = true;
+    for (st::BlockId Id : R.Blocks) {
+      if (OverrideBlocks.count(Id) == 0) {
+        IsSubset = false;
+        break;
+      }
+    }
+    if (IsSubset) {
+      Reparent.insert(R.Id);
+    }
+  }
+  for (st::Region &R : Synth.regions()) {
+    R.Children.erase(
+        std::remove_if(R.Children.begin(), R.Children.end(),
+                       [&](st::RegionId Id) {
+                         return Reparent.count(Id) != 0;
+                       }),
+        R.Children.end());
+  }
+
+  st::Region NewRegion;
+  NewRegion.Kind = st::RegionKind::NaturalLoop;
+  NewRegion.Head = Override.RegionEntry;
+  NewRegion.Follow = Override.RegionExit;
+  NewRegion.Blocks = Override.Blocks;
+  NewRegion.Successors = {Override.RegionExit};
+  for (st::RegionId Id : Reparent) {
+    NewRegion.Children.push_back(Id);
+  }
+  st::RegionId NewId = Synth.addRegion(std::move(NewRegion));
+  st::RegionId RootId = Synth.root();
+  if (st::Region *Root = Synth.getRegion(RootId)) {
+    Root->Children.push_back(NewId);
+  }
+  Out = inter::extractRegionViewForRegion(Cfg, Synth, NewId, 0,
+                                          Override.FoldClean);
+  return true;
+}
+
+void collectOwnedBlocks(const st::StructuredTree &Tree, st::NodeId Id,
+                        std::set<st::BlockId> &Out,
+                        std::set<st::NodeId> &Visited) {
+  const st::StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr || !Visited.insert(Id).second) {
+    return;
+  }
+  if (Node->Kind == st::StructuredNodeKind::BasicBlock &&
+      Node->Block != st::InvalidBlockId) {
+    Out.insert(Node->Block);
+  }
+  for (st::NodeId Child : Node->Children) {
+    collectOwnedBlocks(Tree, Child, Out, Visited);
+  }
+  collectOwnedBlocks(Tree, Node->Then, Out, Visited);
+  collectOwnedBlocks(Tree, Node->Else, Out, Visited);
+  collectOwnedBlocks(Tree, Node->Body, Out, Visited);
+  collectOwnedBlocks(Tree, Node->Default, Out, Visited);
+  for (const st::StructuredSwitchCase &Case : Node->StructuredCases) {
+    collectOwnedBlocks(Tree, Case.Body, Out, Visited);
+  }
+}
+
+void collectOwnedBlockOrder(const st::StructuredTree &Tree, st::NodeId Id,
+                            std::vector<st::BlockId> &Out,
+                            std::set<st::NodeId> &Visited) {
+  const st::StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr || !Visited.insert(Id).second) {
+    return;
+  }
+  if (Node->Kind == st::StructuredNodeKind::BasicBlock &&
+      Node->Block != st::InvalidBlockId) {
+    Out.push_back(Node->Block);
+  }
+  for (st::NodeId Child : Node->Children) {
+    collectOwnedBlockOrder(Tree, Child, Out, Visited);
+  }
+  collectOwnedBlockOrder(Tree, Node->Then, Out, Visited);
+  collectOwnedBlockOrder(Tree, Node->Else, Out, Visited);
+  collectOwnedBlockOrder(Tree, Node->Body, Out, Visited);
+  collectOwnedBlockOrder(Tree, Node->Default, Out, Visited);
+  for (const st::StructuredSwitchCase &Case : Node->StructuredCases) {
+    collectOwnedBlockOrder(Tree, Case.Body, Out, Visited);
+  }
+}
+
+bool isControlNodeKind(st::StructuredNodeKind Kind) {
+  switch (Kind) {
+  case st::StructuredNodeKind::If:
+  case st::StructuredNodeKind::Switch:
+  case st::StructuredNodeKind::While:
+  case st::StructuredNodeKind::DoWhile:
+  case st::StructuredNodeKind::InfiniteLoop:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Collects blocks owned by rendering a subtree. Only BasicBlock nodes own
+// blocks directly; control-node Block metadata is used solely as an entry
+// marker when the corresponding header block is not already rendered as a
+// BasicBlock sibling in the parent Sequence (e.g., a loop header that has no
+// separate BasicBlock node). This prevents a control node whose header block
+// was already rendered as a preceding sibling from claiming that block twice.
+void collectMatchedBlocks(const st::StructuredTree &Tree, st::NodeId Id,
+                          const st::StructuredNode *ParentNode,
+                          std::set<st::BlockId> &OutSet,
+                          std::vector<st::BlockId> &OutOrdered,
+                          std::set<st::NodeId> &Visited) {
+  const st::StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr || !Visited.insert(Id).second) {
+    return;
+  }
+  auto AddBlock = [&](st::BlockId Block) {
+    if (Block != st::InvalidBlockId) {
+      OutSet.insert(Block);
+      OutOrdered.push_back(Block);
+    }
+  };
+  if (Node->Kind == st::StructuredNodeKind::BasicBlock) {
+    AddBlock(Node->Block);
+  } else if (isControlNodeKind(Node->Kind) &&
+             Node->Block != st::InvalidBlockId) {
+    bool HasSiblingBasicBlock = false;
+    if (ParentNode != nullptr &&
+        ParentNode->Kind == st::StructuredNodeKind::Sequence) {
+      for (st::NodeId SiblingId : ParentNode->Children) {
+        if (SiblingId == Id) {
+          continue;
+        }
+        std::set<st::BlockId> SiblingOwned;
+        std::set<st::NodeId> SiblingVisited;
+        collectOwnedBlocks(Tree, SiblingId, SiblingOwned, SiblingVisited);
+        if (SiblingOwned.count(Node->Block) != 0) {
+          HasSiblingBasicBlock = true;
+          break;
+        }
+      }
+    }
+    if (!HasSiblingBasicBlock) {
+      AddBlock(Node->Block);
+    }
+  }
+  for (st::NodeId Child : Node->Children) {
+    collectMatchedBlocks(Tree, Child, Node, OutSet, OutOrdered, Visited);
+  }
+  collectMatchedBlocks(Tree, Node->Then, Node, OutSet, OutOrdered, Visited);
+  collectMatchedBlocks(Tree, Node->Else, Node, OutSet, OutOrdered, Visited);
+  collectMatchedBlocks(Tree, Node->Body, Node, OutSet, OutOrdered, Visited);
+  collectMatchedBlocks(Tree, Node->Default, Node, OutSet, OutOrdered,
+                       Visited);
+  for (const st::StructuredSwitchCase &Case : Node->StructuredCases) {
+    collectMatchedBlocks(Tree, Case.Body, Node, OutSet, OutOrdered, Visited);
+  }
+}
+
+void collectTreeChildren(const st::StructuredNode &Node,
+                         std::vector<st::NodeId> &Out) {
+  for (st::NodeId Child : Node.Children) {
+    Out.push_back(Child);
+  }
+  Out.push_back(Node.Then);
+  Out.push_back(Node.Else);
+  Out.push_back(Node.Body);
+  Out.push_back(Node.Default);
+  for (const st::StructuredSwitchCase &Case : Node.StructuredCases) {
+    Out.push_back(Case.Body);
+  }
+}
+
+void buildSubtreeParentMap(const st::StructuredTree &Tree, st::NodeId Id,
+                           st::NodeId Parent,
+                           std::map<st::NodeId, st::NodeId> &Parents,
+                           std::vector<st::NodeId> &Order,
+                           std::set<st::NodeId> &Visited) {
+  const st::StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr || !Visited.insert(Id).second) {
+    return;
+  }
+  Parents.emplace(Id, Parent);
+  Order.push_back(Id);
+  std::vector<st::NodeId> Children;
+  collectTreeChildren(*Node, Children);
+  for (st::NodeId Child : Children) {
+    if (Child != st::InvalidNodeId) {
+      buildSubtreeParentMap(Tree, Child, Id, Parents, Order, Visited);
+    }
+  }
+}
+
+struct RegionSubtreeMatch {
+  enum class Kind { None, SingleNode, SequenceSlice };
+  Kind kind = Kind::None;
+  st::NodeId Node = st::InvalidNodeId;
+  st::NodeId ParentSequence = st::InvalidNodeId;
+  std::size_t Begin = 0;
+  std::size_t End = 0; // exclusive
+
+  bool IsValid() const { return kind != Kind::None; }
+};
+
+struct RegionSubtreeCandidate {
+  RegionSubtreeMatch Match;
+  std::vector<st::NodeId> CoverNodes;
+};
+
+enum class SubtreeMatchStatus { NotFound, Unique, Ambiguous };
+
+bool candidateContains(const RegionSubtreeCandidate &Outer,
+                       const RegionSubtreeCandidate &Inner,
+                       const std::map<st::NodeId, st::NodeId> &Parents) {
+  st::NodeId Start = Inner.Match.kind == RegionSubtreeMatch::Kind::SingleNode
+                         ? Inner.Match.Node
+                         : Inner.Match.ParentSequence;
+  if (Start == st::InvalidNodeId) {
+    return false;
+  }
+  for (st::NodeId Covered : Outer.CoverNodes) {
+    st::NodeId Current = Start;
+    std::set<st::NodeId> Guard;
+    while (Current != st::InvalidNodeId && Guard.insert(Current).second) {
+      if (Current == Covered) {
+        return true;
+      }
+      auto It = Parents.find(Current);
+      if (It == Parents.end() || It->second == Current) {
+        break;
+      }
+      Current = It->second;
+    }
+  }
+  return false;
+}
+
+std::string describeMatch(const RegionSubtreeMatch &Match) {
+  if (Match.kind == RegionSubtreeMatch::Kind::SingleNode) {
+    return "node #" + std::to_string(Match.Node);
+  }
+  return "sequence #" + std::to_string(Match.ParentSequence) + " children [" +
+         std::to_string(Match.Begin) + "," + std::to_string(Match.End) + ")";
+}
+
+SubtreeMatchStatus locateRegionSubtree(const st::StructuredTree &Tree,
+                                       st::NodeId Root,
+                                       const std::vector<st::BlockId> &RegionBlocks,
+                                       st::BlockId RegionEntry,
+                                       RegionSubtreeMatch &Out,
+                                       std::string &Detail) {
+  Out = RegionSubtreeMatch{};
+  Detail.clear();
+  if (Root == st::InvalidNodeId) {
+    Detail = "invalid tree root";
+    return SubtreeMatchStatus::NotFound;
+  }
+  const std::set<st::BlockId> Wanted = blockSetOf(RegionBlocks);
+  if (Wanted.empty()) {
+    Detail = "target region has no blocks";
+    return SubtreeMatchStatus::NotFound;
+  }
+
+  std::map<st::NodeId, st::NodeId> Parents;
+  std::vector<st::NodeId> Order;
+  std::set<st::NodeId> Visited;
+  buildSubtreeParentMap(Tree, Root, st::InvalidNodeId, Parents, Order,
+                        Visited);
+
+  std::vector<RegionSubtreeCandidate> RawCandidates;
+  for (st::NodeId Id : Order) {
+    const st::StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr) {
+      continue;
+    }
+    if (Node->Kind == st::StructuredNodeKind::Sequence) {
+      const std::size_t ChildCount = Node->Children.size();
+      struct RawSlice {
+        std::size_t Begin = 0;
+        std::size_t End = 0;
+      };
+      std::vector<RawSlice> MatchingSlices;
+      for (std::size_t Begin = 0; Begin < ChildCount; ++Begin) {
+        std::set<st::BlockId> UnionBlocks;
+        std::vector<st::BlockId> UnionOrdered;
+        std::set<st::NodeId> SliceVisited;
+        for (std::size_t End = Begin + 1; End <= ChildCount; ++End) {
+          const st::StructuredNode *ChildNode =
+              Tree.getNode(Node->Children[End - 1]);
+          if (ChildNode == nullptr) {
+            continue;
+          }
+          collectMatchedBlocks(Tree, Node->Children[End - 1], Node,
+                               UnionBlocks, UnionOrdered, SliceVisited);
+          if (UnionBlocks == Wanted && !UnionOrdered.empty() &&
+              UnionOrdered.front() == RegionEntry) {
+            MatchingSlices.push_back({Begin, End});
+          }
+        }
+      }
+      for (const RawSlice &Slice : MatchingSlices) {
+        bool StrictlyContained = false;
+        for (const RawSlice &Other : MatchingSlices) {
+          if (Other.Begin <= Slice.Begin && Slice.End <= Other.End &&
+              (Other.Begin < Slice.Begin || Slice.End < Other.End)) {
+            StrictlyContained = true;
+            break;
+          }
+        }
+        if (StrictlyContained) {
+          continue;
+        }
+        RegionSubtreeCandidate Candidate;
+        Candidate.Match.kind = RegionSubtreeMatch::Kind::SequenceSlice;
+        Candidate.Match.ParentSequence = Id;
+        Candidate.Match.Begin = Slice.Begin;
+        Candidate.Match.End = Slice.End;
+        for (std::size_t Index = Slice.Begin; Index < Slice.End; ++Index) {
+          Candidate.CoverNodes.push_back(Node->Children[Index]);
+        }
+        RawCandidates.push_back(std::move(Candidate));
+      }
+      continue;
+    }
+
+    // Non-sequence nodes are matched directly only when they are not already
+    // represented by a contiguous slice of their parent Sequence. Loop nodes
+    // are kept as candidates too because a loop header block is metadata for
+    // the loop tail (DoWhile) and can make the parent slice fail its entry
+    // order check while the loop still owns exactly the target blocks.
+    auto ParentIt = Parents.find(Id);
+    bool ParentIsSequence = false;
+    if (ParentIt != Parents.end()) {
+      const st::StructuredNode *ParentNode =
+          Tree.getNode(ParentIt->second);
+      ParentIsSequence =
+          ParentNode != nullptr &&
+          ParentNode->Kind == st::StructuredNodeKind::Sequence;
+    }
+    const bool IsLoopNode =
+        Node->Kind == st::StructuredNodeKind::While ||
+        Node->Kind == st::StructuredNodeKind::DoWhile ||
+        Node->Kind == st::StructuredNodeKind::InfiniteLoop;
+    if (ParentIsSequence && !IsLoopNode) {
+      continue;
+    }
+    std::set<st::BlockId> Owned;
+    std::vector<st::BlockId> Ordered;
+    std::set<st::NodeId> OwnedVisited;
+    const st::StructuredNode *ParentNode = nullptr;
+    if (ParentIt != Parents.end()) {
+      ParentNode = Tree.getNode(ParentIt->second);
+    }
+    collectMatchedBlocks(Tree, Id, ParentNode, Owned, Ordered,
+                         OwnedVisited);
+    if (Owned != Wanted) {
+      continue;
+    }
+    if (Ordered.empty()) {
+      continue;
+    }
+    bool StartsAtEntry = Ordered.front() == RegionEntry;
+    if (!StartsAtEntry && IsLoopNode && Node->Body != st::InvalidNodeId) {
+      std::set<st::BlockId> BodyOwned;
+      std::vector<st::BlockId> BodyOrdered;
+      std::set<st::NodeId> BodyVisited;
+      collectMatchedBlocks(Tree, Node->Body, Node, BodyOwned, BodyOrdered,
+                           BodyVisited);
+      StartsAtEntry = !BodyOrdered.empty() &&
+                      BodyOrdered.front() == RegionEntry;
+    }
+    if (!StartsAtEntry) {
+      continue;
+    }
+    RegionSubtreeCandidate Candidate;
+    Candidate.Match.kind = RegionSubtreeMatch::Kind::SingleNode;
+    Candidate.Match.Node = Id;
+    Candidate.CoverNodes.push_back(Id);
+    RawCandidates.push_back(std::move(Candidate));
+  }
+
+  // Deduplicate identical matches and keep the outermost nested match when
+  // loop/sequence wrappers all own the same target blocks.
+  std::vector<RegionSubtreeCandidate> UniqueCandidates;
+  for (std::size_t CandidateIndex = 0;
+       CandidateIndex < RawCandidates.size(); ++CandidateIndex) {
+    const RegionSubtreeCandidate &Candidate = RawCandidates[CandidateIndex];
+    bool Duplicate = false;
+    for (std::size_t ExistingIndex = 0; ExistingIndex < CandidateIndex;
+         ++ExistingIndex) {
+      const RegionSubtreeCandidate &Existing = RawCandidates[ExistingIndex];
+      if (Existing.Match.kind == Candidate.Match.kind &&
+          Existing.Match.Node == Candidate.Match.Node &&
+          Existing.Match.ParentSequence == Candidate.Match.ParentSequence &&
+          Existing.Match.Begin == Candidate.Match.Begin &&
+          Existing.Match.End == Candidate.Match.End) {
+        Duplicate = true;
+        break;
+      }
+    }
+    if (Duplicate) {
+      continue;
+    }
+    bool InnerOfAnother = false;
+    for (std::size_t OtherIndex = 0; OtherIndex < RawCandidates.size();
+         ++OtherIndex) {
+      if (OtherIndex == CandidateIndex) {
+        continue;
+      }
+      const RegionSubtreeCandidate &Other = RawCandidates[OtherIndex];
+      if (Other.Match.kind == Candidate.Match.kind &&
+          Other.Match.Node == Candidate.Match.Node &&
+          Other.Match.ParentSequence == Candidate.Match.ParentSequence &&
+          Other.Match.Begin == Candidate.Match.Begin &&
+          Other.Match.End == Candidate.Match.End) {
+        continue;
+      }
+      if (candidateContains(Other, Candidate, Parents) &&
+          !candidateContains(Candidate, Other, Parents)) {
+        InnerOfAnother = true;
+        break;
+      }
+    }
+    if (!InnerOfAnother) {
+      UniqueCandidates.push_back(Candidate);
+    }
+  }
+
+  if (UniqueCandidates.empty()) {
+    Detail = "no unique structured subtree matches blocks {" +
+             [&]() {
+               std::string Text;
+               for (st::BlockId Block : RegionBlocks) {
+                 if (!Text.empty()) {
+                   Text += ", ";
+                 }
+                 Text += "B" + std::to_string(Block);
+               }
+               return Text;
+             }() +
+             "}";
+    return SubtreeMatchStatus::NotFound;
+  }
+  if (UniqueCandidates.size() > 1) {
+    Detail = "multiple structured subtrees match blocks {";
+    bool First = true;
+    for (st::BlockId Block : RegionBlocks) {
+      if (!First) {
+        Detail += ", ";
+      }
+      First = false;
+      Detail += "B" + std::to_string(Block);
+    }
+    Detail += "}: ";
+    for (std::size_t I = 0; I < UniqueCandidates.size(); ++I) {
+      if (I != 0) {
+        Detail += "; ";
+      }
+      Detail += describeMatch(UniqueCandidates[I].Match);
+    }
+    return SubtreeMatchStatus::Ambiguous;
+  }
+  Out = UniqueCandidates.front().Match;
+  return SubtreeMatchStatus::Unique;
+}
+
+bool findRegionSubtreeNode(const st::StructuredTree &Tree, st::NodeId Root,
+                           const std::vector<st::BlockId> &RegionBlocks,
+                           st::BlockId RegionEntry,
+                           RegionSubtreeMatch &Out) {
+  std::string Detail;
+  SubtreeMatchStatus Status =
+      locateRegionSubtree(Tree, Root, RegionBlocks, RegionEntry, Out, Detail);
+  if (Status == SubtreeMatchStatus::Unique) {
+    return true;
+  }
+  if (Status == SubtreeMatchStatus::Ambiguous) {
+    throw StructuringDriverError(
+        "cannot uniquely locate structured subtree for region entry B" +
+        std::to_string(RegionEntry) + ": " + Detail);
+  }
+  throw StructuringDriverError(
+      "cannot locate structured subtree for region entry B" +
+      std::to_string(RegionEntry) + ": " + Detail);
+}
+
+st::NodeId copyStructuredSubtree(const st::StructuredTree &Src,
+                                 st::NodeId SrcId, st::StructuredTree &Dst,
+                                 std::map<st::NodeId, st::NodeId> &Copied) {
+  auto Found = Copied.find(SrcId);
+  if (Found != Copied.end()) {
+    return Found->second;
+  }
+  const st::StructuredNode *Source = Src.getNode(SrcId);
+  if (Source == nullptr) {
+    return st::InvalidNodeId;
+  }
+  st::StructuredNode Copy = *Source;
+  st::NodeId NewId = Dst.addNode(st::StructuredNode{});
+  Copied.emplace(SrcId, NewId);
+  auto Remap = [&](st::NodeId Child) -> st::NodeId {
+    if (Child == st::InvalidNodeId) {
+      return st::InvalidNodeId;
+    }
+    return copyStructuredSubtree(Src, Child, Dst, Copied);
+  };
+  Copy.Then = Remap(Copy.Then);
+  Copy.Else = Remap(Copy.Else);
+  Copy.Body = Remap(Copy.Body);
+  Copy.Default = Remap(Copy.Default);
+  for (st::NodeId &Child : Copy.Children) {
+    Child = Remap(Child);
+  }
+  for (st::StructuredSwitchCase &Case : Copy.StructuredCases) {
+    Case.Body = Remap(Case.Body);
+  }
+  Dst.nodes()[NewId] = std::move(Copy);
+  return NewId;
+}
+
+void replaceStructuredNodeRef(st::StructuredTree &Tree, st::NodeId OldId,
+                              st::NodeId NewId) {
+  auto Replace = [&](st::NodeId &Slot) {
+    if (Slot == OldId) {
+      Slot = NewId;
+    }
+  };
+  for (st::StructuredNode &Node : Tree.nodes()) {
+    Replace(Node.Then);
+    Replace(Node.Else);
+    Replace(Node.Body);
+    Replace(Node.Default);
+    for (st::NodeId &Child : Node.Children) {
+      Replace(Child);
+    }
+    for (st::StructuredSwitchCase &Case : Node.StructuredCases) {
+      Replace(Case.Body);
+    }
+  }
+}
+
+st::NodeId copyRegionMatch(const st::StructuredTree &Src,
+                           const RegionSubtreeMatch &Match,
+                           st::StructuredTree &Dst,
+                           std::map<st::NodeId, st::NodeId> &Copied) {
+  if (Match.kind == RegionSubtreeMatch::Kind::SingleNode) {
+    return copyStructuredSubtree(Src, Match.Node, Dst, Copied);
+  }
+  if (Match.kind != RegionSubtreeMatch::Kind::SequenceSlice) {
+    return st::InvalidNodeId;
+  }
+  const st::StructuredNode *Parent = Src.getNode(Match.ParentSequence);
+  if (Parent == nullptr ||
+      Parent->Kind != st::StructuredNodeKind::Sequence ||
+      Match.End > Parent->Children.size() || Match.Begin >= Match.End) {
+    return st::InvalidNodeId;
+  }
+  std::vector<st::NodeId> Children;
+  Children.reserve(Match.End - Match.Begin);
+  for (std::size_t Index = Match.Begin; Index < Match.End; ++Index) {
+    st::NodeId CopiedChild =
+        copyStructuredSubtree(Src, Parent->Children[Index], Dst, Copied);
+    if (CopiedChild == st::InvalidNodeId) {
+      return st::InvalidNodeId;
+    }
+    Children.push_back(CopiedChild);
+  }
+  st::StructuredNode Sequence;
+  Sequence.Kind = st::StructuredNodeKind::Sequence;
+  Sequence.Children = std::move(Children);
+  return Dst.addNode(std::move(Sequence));
+}
+
+void replaceRegionMatch(st::StructuredTree &Tree,
+                        const RegionSubtreeMatch &Match, st::NodeId NewSub) {
+  if (Match.kind == RegionSubtreeMatch::Kind::SingleNode) {
+    if (Match.Node == Tree.root()) {
+      Tree.setRoot(NewSub);
+    } else {
+      replaceStructuredNodeRef(Tree, Match.Node, NewSub);
+    }
+    return;
+  }
+  if (Match.kind != RegionSubtreeMatch::Kind::SequenceSlice ||
+      Match.ParentSequence >= Tree.nodes().size()) {
+    return;
+  }
+  st::StructuredNode &Parent = Tree.nodes()[Match.ParentSequence];
+  if (Parent.Kind != st::StructuredNodeKind::Sequence ||
+      Match.End > Parent.Children.size() || Match.Begin >= Match.End) {
+    return;
+  }
+  std::vector<st::NodeId> Children;
+  Children.reserve(Parent.Children.size() - (Match.End - Match.Begin) + 1);
+  for (std::size_t Index = 0; Index < Match.Begin; ++Index) {
+    Children.push_back(Parent.Children[Index]);
+  }
+  Children.push_back(NewSub);
+  for (std::size_t Index = Match.End; Index < Parent.Children.size();
+       ++Index) {
+    Children.push_back(Parent.Children[Index]);
+  }
+  Parent.Children = std::move(Children);
+}
+
+bool subtreeContainsLabel(const st::StructuredTree &Tree, st::NodeId Id,
+                          std::set<st::NodeId> &Visited) {
+  const st::StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr || !Visited.insert(Id).second) {
+    return false;
+  }
+  if (Node->Kind == st::StructuredNodeKind::Label) {
+    return true;
+  }
+  std::vector<st::NodeId> Children;
+  collectTreeChildren(*Node, Children);
+  for (st::NodeId Child : Children) {
+    if (Child != st::InvalidNodeId &&
+        subtreeContainsLabel(Tree, Child, Visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool subtreeContainsLabel(const st::StructuredTree &Tree, st::NodeId Id) {
+  std::set<st::NodeId> Visited;
+  return subtreeContainsLabel(Tree, Id, Visited);
+}
+
+// The C CFG keeps a no-successor block with statements as Fallthrough (for
+// example `call noreturn; unreachable`). CF-GKAT needs a closed terminator for
+// such blocks; treating them as Unreachable is the faithful IR semantics.
+void normalizeInteractiveCFG(st::StructuredCFG &Cfg) {
+  for (st::CFGBlock &Block : Cfg.blocks()) {
+    if (Block.Terminator == st::TerminatorKind::Fallthrough &&
+        Block.Successors.empty()) {
+      Block.Terminator = st::TerminatorKind::Unreachable;
+    }
+  }
+}
+
+void validateNoDuplicateIndicatorDeclarations(
+    const sk::Statement &Stmt,
+    std::map<std::string, sk::SourceLocation> &FirstDeclarations) {
+  switch (Stmt.Kind) {
+  case sk::StatementKind::IndicatorDeclaration: {
+    auto It = FirstDeclarations.find(Stmt.Name);
+    if (It != FirstDeclarations.end()) {
+      throw StructuringDriverError(
+          "indicator variable '" + Stmt.Name +
+          "' is declared more than once in this override at " +
+          std::to_string(Stmt.Loc.Line) + ":" +
+          std::to_string(Stmt.Loc.Column) + " (first declared at " +
+          std::to_string(It->second.Line) + ":" +
+          std::to_string(It->second.Column) + ")");
+    }
+    FirstDeclarations.emplace(Stmt.Name, Stmt.Loc);
+    break;
+  }
+  case sk::StatementKind::Block:
+    for (const sk::StatementPtr &Child : Stmt.Statements) {
+      if (Child) {
+        validateNoDuplicateIndicatorDeclarations(*Child, FirstDeclarations);
+      }
+    }
+    break;
+  case sk::StatementKind::If:
+  case sk::StatementKind::While:
+  case sk::StatementKind::DoWhile:
+    if (Stmt.Body) {
+      validateNoDuplicateIndicatorDeclarations(*Stmt.Body, FirstDeclarations);
+    }
+    if (Stmt.Else) {
+      validateNoDuplicateIndicatorDeclarations(*Stmt.Else, FirstDeclarations);
+    }
+    break;
+  case sk::StatementKind::Switch:
+    for (const sk::SwitchGroup &Group : Stmt.Groups) {
+      for (const sk::StatementPtr &Child : Group.Body) {
+        if (Child) {
+          validateNoDuplicateIndicatorDeclarations(*Child, FirstDeclarations);
+        }
+      }
+    }
+    break;
+  case sk::StatementKind::Label:
+    if (Stmt.Body) {
+      validateNoDuplicateIndicatorDeclarations(*Stmt.Body, FirstDeclarations);
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+void validateNoDuplicateIndicatorDeclarations(
+    const sk::SkeletonProgram &Program) {
+  std::map<std::string, sk::SourceLocation> FirstDeclarations;
+  for (const sk::StatementPtr &Stmt : Program.Statements) {
+    if (Stmt) {
+      validateNoDuplicateIndicatorDeclarations(*Stmt, FirstDeclarations);
+    }
+  }
+}
+
 class StructuringDriverAdapter {
   CFG &Cfg;
   clang::ASTContext &Ctx;
@@ -980,6 +1883,9 @@ class StructuringDriverAdapter {
   std::map<st::BlockId, clang::LabelStmt *> Labels;
   std::map<clang::ValueDecl *, st::PayloadRef> ConditionDeclPayloads;
   std::map<std::string, st::PayloadRef> ConditionIntegerPayloads;
+  std::map<std::string, clang::VarDecl *> SkeletonIndicatorVars;
+  std::set<std::string> SkeletonIndicatorDeclared;
+  std::size_t CurrentOverrideIndex = 0;
   // RetDupPass can clone one default return into two AST nodes; keep the
   // payloads separate for rendering, but share origin for simple return values.
   std::optional<st::PayloadRef> SimpleVoidReturnPayload;
@@ -1020,15 +1926,136 @@ public:
         st::createStructurer(SA.getStructurerName());
     assert(Structurer != nullptr);
     SharedCfg = buildCFG();
-    SharedCfg.setPayloadMaterializeHook(
+    const Options &Opts = SA.getOptions();
+    const bool CaptureRequested =
+        ActiveInteractiveCapture != nullptr &&
+        ActiveInteractiveCapture->Active &&
+        ActiveInteractiveCapture->FunctionName ==
+            SA.getFunctionName().str();
+    st::StructuredCFG InteractiveCfg;
+    st::RegionTree BaseRegions;
+    if (CaptureRequested || !Opts.StructuringConfigPath.empty()) {
+      InteractiveCfg = SharedCfg;
+      normalizeInteractiveCFG(InteractiveCfg);
+      BaseRegions = st::RegionIdentifier::identifyRoot(InteractiveCfg);
+    }
+    if (CaptureRequested) {
+      ActiveInteractiveCapture->Cfg = InteractiveCfg;
+      ActiveInteractiveCapture->Regions = BaseRegions;
+      ActiveInteractiveCapture->Payloads = Payloads;
+      ActiveInteractiveCapture->Ctx = &Ctx;
+      ActiveInteractiveCapture->Captured = true;
+    }
+    auto MaterializeHook =
         [this](const st::PayloadMaterializeContext &Context,
                st::PayloadMaterializeKind, st::PayloadRef Payload,
                std::size_t) -> std::optional<st::PayloadRef> {
-          return materializePayload(Context, Payload);
-        },
-        /*SupportsPredecessorRewrite=*/true,
+      return materializePayload(Context, Payload);
+    };
+    SharedCfg.setPayloadMaterializeHook(
+        MaterializeHook, /*SupportsPredecessorRewrite=*/true,
         /*SupportsGroupedPredecessorRewrite=*/true);
-    st::StructuredTree Tree = Structurer->structure(SharedCfg);
+    st::StructuredTree Tree;
+    bool TreeInitialized = false;
+
+    if (!Opts.StructuringConfigPath.empty()) {
+      std::string Error;
+      std::optional<inter::StructuringConfig> Config =
+          inter::loadStructuringConfigFile(Opts.StructuringConfigPath, &Error);
+      if (!Config.has_value()) {
+        throw StructuringDriverError(
+            "failed to load structuring config '" +
+            Opts.StructuringConfigPath + "': " + Error);
+      }
+      auto FuncIt = Config->Functions.find(SA.getFunctionName().str());
+      if (FuncIt != Config->Functions.end()) {
+        SharedCfg = InteractiveCfg;
+        SharedCfg.setPayloadMaterializeHook(
+            MaterializeHook, /*SupportsPredecessorRewrite=*/true,
+            /*SupportsGroupedPredecessorRewrite=*/true);
+        std::size_t OverrideIndex = 0;
+        for (const inter::StructuringOverride &Override :
+             FuncIt->second.Overrides) {
+          SkeletonIndicatorVars.clear();
+          SkeletonIndicatorDeclared.clear();
+          CurrentOverrideIndex = OverrideIndex;
+          inter::RegionView View;
+          if (!buildRegionViewFromOverride(SharedCfg, BaseRegions, Override,
+                                           View, Error)) {
+            throw StructuringDriverError("function '" +
+                                         SA.getFunctionName().str() +
+                                         "': " + Error);
+          }
+          inter::RegionCheckResult Check =
+              inter::verifyRegionSkeleton(SharedCfg, View, Override.Skeleton);
+          if (!Check.Ok) {
+            std::string Message =
+                "function '" + SA.getFunctionName().str() +
+                "' skeleton override for entry B" +
+                std::to_string(Override.RegionEntry) +
+                " failed CF-GKAT verification";
+            if (!Check.ParseDiagnostics.empty()) {
+              for (const sk::SkeletonDiagnostic &Diag :
+                   Check.ParseDiagnostics) {
+                Message += "\n  " + Diag.toString();
+              }
+            } else if (!Check.Verify.Error.empty()) {
+              Message += "\n  verification error: " + Check.Verify.Error;
+            } else if (Check.Verify.Witness.has_value()) {
+              Message += "\n" +
+                         inter::formatCounterexample(
+                             View, *Check.Verify.Witness,
+                             Check.IndicatorNames);
+            }
+            throw StructuringDriverError(Message);
+          }
+
+          st::StructuredTree OverrideTree;
+          st::NodeId OverrideRoot = st::InvalidNodeId;
+          if (!buildSkeletonTree(View, BaseRegions, Override, Check.Program,
+                                 Structurer.get(), OverrideTree, OverrideRoot,
+                                 Error)) {
+            throw StructuringDriverError(
+                "function '" + SA.getFunctionName().str() +
+                "': failed to build structured tree from skeleton: " + Error);
+          }
+          const bool IsRootOverride =
+              View.Region == BaseRegions.root();
+          if (IsRootOverride) {
+            Tree = std::move(OverrideTree);
+            Tree.setRoot(OverrideRoot);
+            TreeInitialized = true;
+          } else {
+            if (!TreeInitialized) {
+              Tree = Structurer->structure(SharedCfg);
+              TreeInitialized = true;
+            }
+            RegionSubtreeMatch Match;
+            try {
+              findRegionSubtreeNode(Tree, Tree.root(), Override.Blocks,
+                                    Override.RegionEntry, Match);
+            } catch (const StructuringDriverError &LocateError) {
+              throw StructuringDriverError(
+                  "function '" + SA.getFunctionName().str() + "': " +
+                  LocateError.what());
+            }
+            std::map<st::NodeId, st::NodeId> Copied;
+            st::NodeId NewSub = copyStructuredSubtree(
+                OverrideTree, OverrideRoot, Tree, Copied);
+            if (NewSub == st::InvalidNodeId) {
+              throw StructuringDriverError(
+                  "function '" + SA.getFunctionName().str() +
+                  "': failed to copy skeleton subtree into structured tree");
+            }
+            replaceRegionMatch(Tree, Match, NewSub);
+          }
+          ++OverrideIndex;
+        }
+      }
+    }
+    if (!TreeInitialized) {
+      Tree = Structurer->structure(SharedCfg);
+    }
     for (const st::StructuredNode &N : Tree.nodes()) {
       if (N.Kind == st::StructuredNodeKind::Label &&
           N.Block != st::InvalidBlockId) {
@@ -1162,6 +2189,403 @@ private:
     }
     assert(Ref.Id < Payloads.size());
     return Payloads[Ref.Id];
+  }
+
+  clang::Expr *requireExprPayload(st::PayloadRef Ref,
+                                  const std::string &Context) const {
+    if (!Ref.isValid()) {
+      throw StructuringDriverError(Context +
+                                   ": condition payload is empty");
+    }
+    if (Ref.Id >= Payloads.size()) {
+      throw StructuringDriverError(
+          Context + ": payload#" + std::to_string(Ref.Id) +
+          " is out of range");
+    }
+    clang::Stmt *Payload = Payloads[Ref.Id];
+    if (Payload == nullptr) {
+      throw StructuringDriverError(
+          Context + ": payload#" + std::to_string(Ref.Id) +
+          " is null (expected an expression)");
+    }
+    auto *Expr = llvm::dyn_cast<clang::Expr>(Payload);
+    if (Expr == nullptr) {
+      throw StructuringDriverError(
+          Context + ": payload#" + std::to_string(Ref.Id) +
+          " is not a Clang expression");
+    }
+    return Expr;
+  }
+
+  void validateViewConditionPayloads(const inter::RegionView &View) const {
+    for (const auto &Entry : View.CondPayloads) {
+      requireExprPayload(Entry.second,
+                         "condition c" + std::to_string(Entry.first));
+    }
+    for (const auto &Entry : View.SwitchPayloads) {
+      requireExprPayload(Entry.second,
+                         "switch s" + std::to_string(Entry.first));
+    }
+    for (const auto &SwitchEntry : View.SwitchCasePayloads) {
+      for (const auto &CaseEntry : SwitchEntry.second) {
+        requireExprPayload(
+            CaseEntry.second,
+            "switch s" + std::to_string(SwitchEntry.first) + " case " +
+                std::to_string(CaseEntry.first));
+      }
+    }
+  }
+
+  clang::Expr *makeSkeletonIntLiteral(std::int64_t Value) {
+    llvm::APInt Bits(32, static_cast<std::uint64_t>(Value),
+                     /*isSigned=*/true);
+    return clang::IntegerLiteral::Create(Ctx, Bits, Ctx.IntTy,
+                                         clang::SourceLocation());
+  }
+
+  std::set<std::string> collectUsedLocalNames() {
+    std::set<std::string> Used;
+    clang::FunctionDecl *FD = SA.getFunctionDecl();
+    if (FD != nullptr) {
+      for (clang::ParmVarDecl *Param : FD->parameters()) {
+        if (Param != nullptr && Param->getIdentifier() != nullptr) {
+          Used.insert(Param->getNameAsString());
+        }
+      }
+      for (clang::Decl *Decl : FD->decls()) {
+        if (auto *Var = llvm::dyn_cast_or_null<clang::VarDecl>(Decl);
+            Var != nullptr && Var->getIdentifier() != nullptr) {
+          Used.insert(Var->getNameAsString());
+        }
+      }
+    }
+    std::set<clang::ValueDecl *> Decls;
+    DeclRefCollector Collector(Decls);
+    for (clang::Stmt *Stmt : Payloads) {
+      if (Stmt != nullptr) {
+        Collector.TraverseStmt(Stmt);
+      }
+    }
+    for (clang::ValueDecl *Decl : Decls) {
+      if (auto *Var = llvm::dyn_cast_or_null<clang::VarDecl>(Decl);
+          Var != nullptr && Var->getIdentifier() != nullptr) {
+        Used.insert(Var->getNameAsString());
+      }
+    }
+    for (const auto &Entry : SkeletonIndicatorVars) {
+      if (Entry.second != nullptr &&
+          Entry.second->getIdentifier() != nullptr) {
+        Used.insert(Entry.second->getNameAsString());
+      }
+    }
+    return Used;
+  }
+
+  clang::VarDecl *getOrCreateSkeletonIndicator(const std::string &Name) {
+    auto It = SkeletonIndicatorVars.find(Name);
+    if (It != SkeletonIndicatorVars.end()) {
+      return It->second;
+    }
+    std::set<std::string> Used = collectUsedLocalNames();
+    std::string Base = "__notdec_ind_" +
+                       std::to_string(CurrentOverrideIndex) + "_" + Name;
+    std::string CName = Base;
+    unsigned Suffix = 1;
+    while (Used.count(CName) != 0) {
+      CName = Base + "_" + std::to_string(Suffix++);
+    }
+    clang::IdentifierInfo *II = &Ctx.Idents.get(CName);
+    clang::VarDecl *Decl = clang::VarDecl::Create(
+        Ctx, SA.getFunctionDecl(), clang::SourceLocation(),
+        clang::SourceLocation(), II, Ctx.IntTy, nullptr, clang::SC_None);
+    SkeletonIndicatorVars.emplace(Name, Decl);
+    return Decl;
+  }
+
+  clang::Expr *buildSkeletonConditionExpr(const sk::ConditionPtr &Condition,
+                                          const inter::RegionView &View) {
+    if (!Condition) {
+      return makeSkeletonIntLiteral(1);
+    }
+    switch (Condition->Kind) {
+    case sk::ConditionKind::Constant:
+      return makeSkeletonIntLiteral(Condition->ConstantValue ? 1 : 0);
+    case sk::ConditionKind::CondRef: {
+      auto It = View.CondPayloads.find(Condition->Cond);
+      if (It == View.CondPayloads.end()) {
+        throw StructuringDriverError(
+            "condition c" + std::to_string(Condition->Cond) +
+            " has no payload in the region view");
+      }
+      return requireExprPayload(
+          It->second, "condition c" + std::to_string(Condition->Cond));
+    }
+    case sk::ConditionKind::IndicatorCompare: {
+      clang::VarDecl *Var = getOrCreateSkeletonIndicator(Condition->Indicator);
+      clang::Expr *Lhs = makeDeclRefExpr(Var);
+      clang::Expr *Rhs = makeSkeletonIntLiteral(Condition->Value);
+      clang::BinaryOperatorKind Op =
+          Condition->Compare == sk::CompareKind::Equal ? clang::BO_EQ
+                                                       : clang::BO_NE;
+      return createBinaryOperator(Ctx, Lhs, Rhs, Op, Ctx.IntTy,
+                                  clang::VK_PRValue);
+    }
+    case sk::ConditionKind::Not: {
+      clang::Expr *Inner =
+          buildSkeletonConditionExpr(Condition->Left, View);
+      if (Inner == nullptr) {
+        return nullptr;
+      }
+      return createUnaryOperator(Ctx, Inner, clang::UO_LNot, Ctx.IntTy,
+                                 clang::VK_PRValue);
+    }
+    case sk::ConditionKind::And:
+    case sk::ConditionKind::Or: {
+      clang::Expr *Lhs =
+          buildSkeletonConditionExpr(Condition->Left, View);
+      clang::Expr *Rhs =
+          buildSkeletonConditionExpr(Condition->Right, View);
+      if (Lhs == nullptr || Rhs == nullptr) {
+        return nullptr;
+      }
+      clang::BinaryOperatorKind Op = Condition->Kind == sk::ConditionKind::And
+                                         ? clang::BO_LAnd
+                                         : clang::BO_LOr;
+      return createBinaryOperator(Ctx, Lhs, Rhs, Op, Ctx.IntTy,
+                                  clang::VK_PRValue);
+    }
+    }
+    return nullptr;
+  }
+
+  std::optional<st::PayloadRef> materializeSkeletonRequest(
+      const sk::MaterializationRequest &Request,
+      const inter::RegionView &View) {
+    clang::Stmt *Stmt = nullptr;
+    switch (Request.Kind) {
+    case sk::MaterializationKind::CompoundCondition: {
+      clang::Expr *Expr =
+          buildSkeletonConditionExpr(Request.Condition, View);
+      if (Expr == nullptr) {
+        return std::nullopt;
+      }
+      Stmt = Expr;
+      break;
+    }
+    case sk::MaterializationKind::ConstantCondition: {
+      bool Value =
+          Request.Condition &&
+                  Request.Condition->Kind == sk::ConditionKind::Constant
+              ? Request.Condition->ConstantValue
+              : false;
+      Stmt = makeSkeletonIntLiteral(Value ? 1 : 0);
+      break;
+    }
+    case sk::MaterializationKind::IndicatorCondition: {
+      if (!Request.Condition ||
+          Request.Condition->Kind != sk::ConditionKind::IndicatorCompare) {
+        return std::nullopt;
+      }
+      clang::VarDecl *Var =
+          getOrCreateSkeletonIndicator(Request.Condition->Indicator);
+      clang::Expr *Lhs = makeDeclRefExpr(Var);
+      clang::Expr *Rhs =
+          makeSkeletonIntLiteral(Request.Condition->Value);
+      clang::BinaryOperatorKind Op =
+          Request.Condition->Compare == sk::CompareKind::Equal
+              ? clang::BO_EQ
+              : clang::BO_NE;
+      Stmt = createBinaryOperator(Ctx, Lhs, Rhs, Op, Ctx.IntTy,
+                                  clang::VK_PRValue);
+      break;
+    }
+    case sk::MaterializationKind::IndicatorDeclaration: {
+      if (!SkeletonIndicatorDeclared.insert(Request.Indicator).second) {
+        throw StructuringDriverError(
+            "indicator variable '" + Request.Indicator +
+            "' is declared more than once in this override at " +
+            std::to_string(Request.Loc.Line) + ":" +
+            std::to_string(Request.Loc.Column));
+      }
+      clang::VarDecl *Var = getOrCreateSkeletonIndicator(Request.Indicator);
+      if (Var->getInit() != nullptr) {
+        throw StructuringDriverError(
+            "indicator variable '" + Request.Indicator +
+            "' would be initialized more than once at " +
+            std::to_string(Request.Loc.Line) + ":" +
+            std::to_string(Request.Loc.Column));
+      }
+      Var->setInit(makeSkeletonIntLiteral(Request.Value));
+      Stmt = new (Ctx)
+          clang::DeclStmt(clang::DeclGroupRef(Var), clang::SourceLocation(),
+                          clang::SourceLocation());
+      break;
+    }
+    case sk::MaterializationKind::IndicatorAssignment: {
+      clang::VarDecl *Var = getOrCreateSkeletonIndicator(Request.Indicator);
+      Stmt = createBinaryOperator(
+          Ctx, makeDeclRefExpr(Var), makeSkeletonIntLiteral(Request.Value),
+          clang::BO_Assign, Ctx.IntTy, clang::VK_LValue);
+      break;
+    }
+    case sk::MaterializationKind::FoldedRegion:
+      return std::nullopt;
+    }
+    if (Stmt == nullptr) {
+      return std::nullopt;
+    }
+    return addPayload(Stmt);
+  }
+
+  bool buildSkeletonTree(const inter::RegionView &View,
+                         const st::RegionTree &Regions,
+                         const inter::StructuringOverride &Override,
+                         const sk::SkeletonProgram &Program,
+                         st::Structurer *Structurer,
+                         st::StructuredTree &OutTree, st::NodeId &OutRoot,
+                         std::string &Error) {
+    (void)Override;
+    validateViewConditionPayloads(View);
+    validateNoDuplicateIndicatorDeclarations(Program);
+    sk::StructuredTreeBuildOptions Options;
+    Options.Validation.AllowedBlocks = View.AllowedBlocks;
+    Options.Validation.AllowedRegions = View.AllowedRegions;
+    Options.Validation.AllowedConds = View.AllowedConds;
+    Options.Validation.AllowedSwitches = View.AllowedSwitches;
+    Options.RequireBlockInCFG = true;
+    Options.BlockPayloads =
+        [](st::BlockId Id, const st::StructuredCFG &Cfg)
+        -> std::vector<st::PayloadRef> {
+      if (const st::CFGBlock *Body = Cfg.getBodyBlock(Id)) {
+        return Body->Statements;
+      }
+      if (const st::CFGBlock *Block = Cfg.getBlock(Id)) {
+        return Block->Statements;
+      }
+      return {};
+    };
+    Options.ConditionPayload =
+        [&View](sk::CondId Id, const st::StructuredCFG &) -> st::PayloadRef {
+      auto It = View.CondPayloads.find(Id);
+      if (It == View.CondPayloads.end()) {
+        throw StructuringDriverError(
+            "condition c" + std::to_string(Id) +
+            " has no payload in the region view");
+      }
+      return It->second;
+    };
+    Options.SwitchPayload =
+        [this, &View](sk::SwitchId Id,
+                      const st::StructuredCFG &) -> st::PayloadRef {
+      auto It = View.SwitchPayloads.find(Id);
+      if (It == View.SwitchPayloads.end()) {
+        throw StructuringDriverError(
+            "switch s" + std::to_string(Id) +
+            " has no payload in the region view");
+      }
+      requireExprPayload(It->second, "switch s" + std::to_string(Id));
+      return It->second;
+    };
+    Options.SwitchCasePayload =
+        [this, &View](sk::SwitchId Id, std::int64_t Value,
+                      const st::StructuredCFG &) -> st::PayloadRef {
+      auto SwitchIt = View.SwitchCasePayloads.find(Id);
+      if (SwitchIt == View.SwitchCasePayloads.end()) {
+        return {};
+      }
+      auto CaseIt = SwitchIt->second.find(Value);
+      if (CaseIt == SwitchIt->second.end()) {
+        return {};
+      }
+      requireExprPayload(
+          CaseIt->second,
+          "switch s" + std::to_string(Id) + " case " +
+              std::to_string(Value));
+      return CaseIt->second;
+    };
+    Options.Materialize =
+        [this, &View](const sk::MaterializationRequest &Request)
+        -> std::optional<st::PayloadRef> {
+      return materializeSkeletonRequest(Request, View);
+    };
+    std::optional<st::StructuredTree> FoldSourceTree;
+    if (!View.FoldedRegions.empty() && Structurer != nullptr) {
+      FoldSourceTree = Structurer->structure(SharedCfg);
+    }
+    std::map<st::RegionId, std::size_t> FoldedRegionBuildCounts;
+    Options.BuildRegion =
+        [this, &Regions, &FoldSourceTree, &FoldedRegionBuildCounts](
+            st::RegionId Id, st::StructuredTree &Tree,
+            const st::StructuredCFG &Cfg) -> st::NodeId {
+      const st::Region *Region = Regions.getRegion(Id);
+      if (Region == nullptr) {
+        return st::InvalidNodeId;
+      }
+      const std::size_t BuildCount = ++FoldedRegionBuildCounts[Id];
+      const st::BlockId RegionEntry =
+          Region->Head != st::InvalidBlockId
+              ? Region->Head
+              : (Region->Blocks.empty() ? st::InvalidBlockId
+                                        : Region->Blocks.front());
+      st::NodeId Result = st::InvalidNodeId;
+      if (FoldSourceTree.has_value()) {
+        RegionSubtreeMatch Match;
+        std::string Detail;
+        SubtreeMatchStatus Status = locateRegionSubtree(
+            *FoldSourceTree, FoldSourceTree->root(), Region->Blocks,
+            RegionEntry, Match, Detail);
+        if (Status == SubtreeMatchStatus::Ambiguous) {
+          throw StructuringDriverError(
+              "function '" + SA.getFunctionName().str() +
+              "': folded region R" + std::to_string(Id) +
+              " is ambiguous: " + Detail);
+        }
+        if (Status == SubtreeMatchStatus::Unique) {
+          std::map<st::NodeId, st::NodeId> Copied;
+          Result = copyRegionMatch(*FoldSourceTree, Match, Tree, Copied);
+        }
+      }
+      if (Result == st::InvalidNodeId) {
+        st::GotoStructurer RegionStructurer;
+        Result = RegionStructurer.structureRegion(Cfg, *Region, Tree);
+      }
+      if (Result != st::InvalidNodeId && BuildCount > 1 &&
+          subtreeContainsLabel(Tree, Result)) {
+        throw StructuringDriverError(
+            "function '" + SA.getFunctionName().str() +
+            "': folded region R" + std::to_string(Id) +
+            " is referenced multiple times in one skeleton and contains "
+            "Label nodes; label deduplication would point gotos at the wrong "
+            "copy");
+      }
+      return Result;
+    };
+
+    sk::StructuredTreeBuildResult Result =
+        sk::buildStructuredTree(Program, SharedCfg, Options);
+    if (!Result.ok()) {
+      Error.clear();
+      for (const sk::SkeletonDiagnostic &Diag : Result.Diagnostics) {
+        if (!Error.empty()) {
+          Error += "\n";
+        }
+        Error += Diag.toString();
+      }
+      return false;
+    }
+    for (const sk::MaterializationRequest &Request :
+         Result.MaterializationRequests) {
+      if (!Request.Resolved) {
+        throw StructuringDriverError(
+            "function '" + SA.getFunctionName().str() +
+            "': failed to materialize '" + Request.Text + "' at " +
+            std::to_string(Request.Loc.Line) + ":" +
+            std::to_string(Request.Loc.Column));
+      }
+    }
+    OutTree = std::move(Result.Tree);
+    OutRoot = Result.Root;
+    return true;
   }
 
   std::optional<st::PayloadRef> materializePayload(
@@ -2186,7 +3610,8 @@ private:
   }
 
   clang::Expr *conditionExpr(const st::StructuredNode &Node) {
-    auto *Cond = llvm::cast<clang::Expr>(getPayload(Node.Condition));
+    auto *Cond = requireExprPayload(Node.Condition,
+                                    "structured node condition");
     return Node.ConditionNegated ? invertCond(Cond) : Cond;
   }
 
@@ -2238,7 +3663,8 @@ private:
         }
       }
     }
-    auto *Cond = llvm::cast<clang::Expr>(getPayload(Node.Condition));
+    auto *Cond =
+        requireExprPayload(Node.Condition, "fallback if condition");
     if (TrueTarget != st::InvalidBlockId) {
       auto *ThenGoto = SA.makeGotoStmt(getOrCreateLabel(TrueTarget));
       auto *If = clang::IfStmt::Create(
@@ -2255,7 +3681,7 @@ private:
   clang::Stmt *renderSwitch(const st::StructuredTree &Tree,
                             const st::StructuredNode &Node,
                             RenderContext Context) {
-    auto *Cond = llvm::cast<clang::Expr>(getPayload(Node.Condition));
+    auto *Cond = requireExprPayload(Node.Condition, "switch condition");
     Cond = SA.castRenderSwitchCondition(Cond);
     Context.Breakable = true;
 
@@ -2313,7 +3739,7 @@ private:
 
     for (const auto &Case : Node.StructuredCases) {
       auto *CaseStmt = clang::CaseStmt::Create(
-          Ctx, llvm::cast<clang::Expr>(getPayload(Case.Value)), nullptr,
+          Ctx, requireExprPayload(Case.Value, "switch case value"), nullptr,
           clang::SourceLocation(), clang::SourceLocation(),
           clang::SourceLocation());
       AppendSwitchLabel(Case.Body, Case.Target, CaseStmt);
@@ -2351,7 +3777,7 @@ private:
       }
     }
 
-    auto *Cond = llvm::cast<clang::Expr>(getPayload(Node.Condition));
+    auto *Cond = requireExprPayload(Node.Condition, "switch condition");
     Cond = SA.castRenderSwitchCondition(Cond);
 
     auto *Switch = clang::SwitchStmt::Create(
@@ -2370,7 +3796,7 @@ private:
 
     for (const auto &Case : Node.Cases) {
       auto *CaseStmt = clang::CaseStmt::Create(
-          Ctx, llvm::cast<clang::Expr>(getPayload(Case.Value)), nullptr,
+          Ctx, requireExprPayload(Case.Value, "switch case value"), nullptr,
           clang::SourceLocation(), clang::SourceLocation(),
           clang::SourceLocation());
       assert(Case.Target != st::InvalidBlockId);
@@ -2468,6 +3894,18 @@ void cleanupRenderedStatements(clang::ASTContext &Ctx,
 void StructuringDriver::execute() {
   StructuringDriverAdapter Adapter(*this);
   Adapter.execute();
+}
+
+const Options &StructuringDriver::getOptions() const {
+  return FCtx.getOpts();
+}
+
+llvm::StringRef StructuringDriver::getFunctionName() const {
+  return FCtx.getFunction().getName();
+}
+
+clang::FunctionDecl *StructuringDriver::getFunctionDecl() const {
+  return FCtx.getFunctionDecl();
 }
 
 clang::LabelStmt *

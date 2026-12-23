@@ -1214,6 +1214,64 @@ void testStructuringConfigRejectsInvalidSchema() {
   CHECK(!Error.empty());
 }
 
+void testFoldCleanConfigRoundTrip() {
+  StructuringConfig Config;
+  Config.Version = 1;
+  StructuringOverride Override;
+  Override.RegionEntry = 0;
+  Override.RegionExit = InvalidBlockId;
+  Override.Blocks = {0, 1, 2};
+  Override.FoldClean = false;
+  Override.Skeleton = "B0;\nB2;\nreturn;\n";
+  Config.Functions["fold_clean_fn"].Overrides.push_back(Override);
+
+  const std::string Serialized = serializeStructuringConfig(Config);
+  CHECK(Serialized.find("\"fold_clean\": false") != std::string::npos);
+  std::string Error = "stale";
+  std::optional<StructuringConfig> Parsed =
+      parseStructuringConfig(Serialized, &Error);
+  CHECK(Parsed.has_value());
+  CHECK(Error.empty());
+  if (Parsed.has_value()) {
+    CHECK(*Parsed == Config);
+    CHECK(!Parsed->Functions.at("fold_clean_fn")
+               .Overrides.front()
+               .FoldClean);
+  }
+
+  // The key is optional and defaults to true for older config files.
+  Error.clear();
+  std::optional<StructuringConfig> Defaulted = parseStructuringConfig(
+      R"({"version":1,"functions":{"f":{"overrides":[{"region_entry":0,"region_exit":null,"blocks":[0],"skeleton":"B0;"}]}}})",
+      &Error);
+  CHECK(Defaulted.has_value());
+  CHECK(Error.empty());
+  if (Defaulted.has_value()) {
+    CHECK(Defaulted->Functions.at("f").Overrides.front().FoldClean);
+  }
+
+  Error.clear();
+  std::optional<StructuringConfig> ExplicitTrue = parseStructuringConfig(
+      R"({"version":1,"functions":{"f":{"overrides":[{"region_entry":0,"region_exit":null,"blocks":[0],"fold_clean":true,"skeleton":"B0;"}]}}})",
+      &Error);
+  CHECK(ExplicitTrue.has_value());
+  if (ExplicitTrue.has_value()) {
+    CHECK(ExplicitTrue->Functions.at("f").Overrides.front().FoldClean);
+  }
+
+  Error.clear();
+  std::optional<StructuringConfig> Invalid =
+      parseStructuringConfig(
+          R"({"version":1,"functions":{"f":{"overrides":[{"region_entry":0,"region_exit":null,"blocks":[0],"fold_clean":"no","skeleton":"B0;"}]}}})",
+          &Error);
+  CHECK(!Invalid.has_value());
+  CHECK(Error.find("fold_clean") != std::string::npos);
+
+  StructuringOverride Different = Override;
+  Different.FoldClean = true;
+  CHECK(Different != Override);
+}
+
 // ---------------------------------------------------------------------------
 // Test runner
 // ---------------------------------------------------------------------------
@@ -1260,6 +1318,7 @@ int main() {
       {"structuring_config_round_trip", testStructuringConfigRoundTrip},
       {"structuring_config_rejects_invalid_schema",
        testStructuringConfigRejectsInvalidSchema},
+      {"fold_clean_config_round_trip", testFoldCleanConfigRoundTrip},
   };
 
   auto TotalStart = std::chrono::steady_clock::now();
