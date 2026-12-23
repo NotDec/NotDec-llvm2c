@@ -2057,54 +2057,77 @@ std::optional<ExprPtr> rawMemoryLoadExpr(const llvm::LoadInst &Load) {
       {wordOperandExpr(std::move(OffsetExpr), *Offset)}, {}});
 }
 
-std::optional<ExprPtr> rawAllocLoadExpr(const llvm::LoadInst &Load) {
-  if (!Load.getType()->isIntegerTy(256)) {
+std::optional<ExprPtr> allocPointerAddressExpr(const llvm::Value *Ptr,
+                                               unsigned Depth = 0) {
+  if (Depth > 8) {
     return std::nullopt;
   }
-  const llvm::Value *Ptr = Load.getPointerOperand()->stripPointerCasts();
-  ExprPtr Addr = nullptr;
+  if (Ptr == nullptr) {
+    return std::nullopt;
+  }
+  Ptr = Ptr->stripPointerCasts();
   if (auto Base = allocBaseForPointer(Ptr)) {
-    Addr = std::move(*Base);
-  } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr)) {
-    const llvm::Value *BasePtr = GEP->getPointerOperand()->stripPointerCasts();
-    if (auto Base = allocBaseForPointer(BasePtr)) {
-      llvm::APInt ConstOff(64, 0);
-      if (GEP->accumulateConstantOffset(Load.getModule()->getDataLayout(),
-                                       ConstOff) &&
-          !ConstOff.isNegative()) {
-        if (ConstOff == 0) {
-          Addr = std::move(*Base);
-        } else {
-          Addr = makeExpr(BinaryExpr{
-              std::move(*Base), "+",
-              makeExpr(LiteralExpr{
-                  std::to_string(ConstOff.getZExtValue()), ""})});
-        }
-      } else if (GEP->getNumIndices() == 1 &&
-                 GEP->getSourceElementType()->isIntegerTy(8)) {
-        ExprPtr OffExpr = valueExpr(*GEP->getOperand(1));
-        if (!containsBareDynamicValue(OffExpr) &&
-            !containsUnresolvedValue(OffExpr)) {
-          Addr = makeExpr(BinaryExpr{
-              std::move(*Base), "+",
-              wordOperandExpr(std::move(OffExpr), *GEP->getOperand(1))});
-        }
+    return Base;
+  }
+  if (const auto *PtrLoad = llvm::dyn_cast<llvm::LoadInst>(Ptr)) {
+    if (const std::string *Slot =
+            demotedSlotName(PtrLoad->getPointerOperand())) {
+      return makeExpr(IdentifierExpr{*Slot});
+    }
+    return std::nullopt;
+  }
+  if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr)) {
+    auto Base = allocPointerAddressExpr(GEP->getPointerOperand(), Depth + 1);
+    if (!Base) {
+      return std::nullopt;
+    }
+    llvm::APInt ConstOff(64, 0);
+    if (GEP->accumulateConstantOffset(GEP->getModule()->getDataLayout(),
+                                     ConstOff) &&
+        !ConstOff.isNegative()) {
+      if (ConstOff == 0) {
+        return Base;
+      }
+      return makeExpr(BinaryExpr{
+          std::move(*Base), "+",
+          makeExpr(LiteralExpr{
+              std::to_string(ConstOff.getZExtValue()), ""})});
+    }
+    if (GEP->getNumIndices() == 1 &&
+        GEP->getSourceElementType()->isIntegerTy(8)) {
+      ExprPtr OffExpr = valueExpr(*GEP->getOperand(1));
+      if (!containsBareDynamicValue(OffExpr) &&
+          !containsUnresolvedValue(OffExpr)) {
+        return makeExpr(BinaryExpr{
+            std::move(*Base), "+",
+            wordOperandExpr(std::move(OffExpr), *GEP->getOperand(1))});
       }
     }
-  } else if (const auto *IntToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr)) {
+    return std::nullopt;
+  }
+  if (const auto *IntToPtr = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr)) {
     const llvm::Value *IntVal = IntToPtr->getOperand(0);
     ExprPtr OffExpr = valueExpr(*IntVal);
     if (!containsBareDynamicValue(OffExpr) &&
         !containsUnresolvedValue(OffExpr)) {
-      Addr = wordOperandExpr(std::move(OffExpr), *IntVal);
+      return wordOperandExpr(std::move(OffExpr), *IntVal);
     }
+    return std::nullopt;
   }
-  if (Addr == nullptr) {
+  return std::nullopt;
+}
+
+std::optional<ExprPtr> rawAllocLoadExpr(const llvm::LoadInst &Load) {
+  if (!Load.getType()->isIntegerTy(256)) {
+    return std::nullopt;
+  }
+  auto Addr = allocPointerAddressExpr(Load.getPointerOperand());
+  if (!Addr) {
     return std::nullopt;
   }
   recordIntrinsicUse("__evm_mload");
   return makeExpr(
-      CallExpr{makeExpr(IdentifierExpr{"__evm_mload"}), {std::move(Addr)}, {}});
+      CallExpr{makeExpr(IdentifierExpr{"__evm_mload"}), {std::move(*Addr)}, {}});
 }
 
 // Low-level escape: a calldata word read the pass marked raw.  The rewritten
@@ -3582,7 +3605,15 @@ bool demotedSlotStoresRecovered(const llvm::Value &Slot) {
     if (Store == nullptr) {
       continue;
     }
-    ExprPtr Value = valueExpr(*Store->getValueOperand());
+    const llvm::Value *Val = Store->getValueOperand();
+    ExprPtr Value;
+    if (Val->getType()->isPointerTy()) {
+      auto Addr = allocPointerAddressExpr(Val);
+      Value = Addr ? std::move(*Addr)
+                   : makeExpr(UnresolvedValueExpr{"ptr"});
+    } else {
+      Value = valueExpr(*Val);
+    }
     if (containsUnresolvedValue(Value) || containsBareDynamicValue(Value)) {
       if (std::getenv("NOTDEC_SLOT_DEBUG") != nullptr) {
         std::vector<std::string> Texts;
@@ -3604,11 +3635,18 @@ bool demotedSlotStoresRecovered(const llvm::Value &Slot) {
 // and stores.  Anything else (byte buffers, GEP-indexed or address-taken
 // storage) keeps the previous rendering.
 bool isDemotedSlotCandidate(const llvm::AllocaInst &Alloca) {
-  if (!Alloca.getAllocatedType()->isIntegerTy(256)) {
+  if (!Alloca.getAllocatedType()->isIntegerTy(256) &&
+      !Alloca.getAllocatedType()->isPointerTy()) {
     return false;
   }
   for (const llvm::User *User : Alloca.users()) {
-    if (llvm::isa<llvm::LoadInst, llvm::StoreInst>(User)) {
+    if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(User)) {
+      if (Store->getPointerOperand() != &Alloca) {
+        return false;
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::LoadInst>(User)) {
       continue;
     }
     return false;
@@ -3900,9 +3938,15 @@ Block BodyBuilder::readBody(const llvm::Function &F,
           // dedicated matchers (return buffers, ABI decode, escapes).
           if (const std::string *Slot =
                   demotedSlotName(Store->getPointerOperand())) {
-            ExprPtr Value =
-                wordOperandExpr(valueExpr(*Store->getValueOperand()),
-                                *Store->getValueOperand());
+            ExprPtr Value;
+            if (Store->getValueOperand()->getType()->isPointerTy()) {
+              auto Addr = allocPointerAddressExpr(Store->getValueOperand());
+              Value = Addr ? std::move(*Addr)
+                           : makeExpr(UnresolvedValueExpr{"ptr"});
+            } else {
+              Value = wordOperandExpr(valueExpr(*Store->getValueOperand()),
+                                      *Store->getValueOperand());
+            }
             Out.push_back(addPayload(
                 Payloads,
                 makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
