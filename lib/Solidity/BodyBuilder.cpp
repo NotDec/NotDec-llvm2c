@@ -2869,6 +2869,24 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       Cast != nullptr && Cast->getSrcTy()->isIntegerTy(1)) {
     return valueExpr(*Cast->getOperand(0), FallbackName);
   }
+  if (const auto *Trunc = llvm::dyn_cast<llvm::TruncInst>(&V)) {
+    ExprPtr Src = valueExpr(*Trunc->getOperand(0));
+    if (!containsUnresolvedValue(Src) && !containsBareDynamicValue(Src)) {
+      unsigned DstBits = Trunc->getType()->getIntegerBitWidth();
+      ExprPtr WordSrc = wordOperandExpr(std::move(Src), *Trunc->getOperand(0));
+      if (DstBits == 1) {
+        ExprPtr Masked = makeBinaryExpr(std::move(WordSrc), "&",
+                                        makeExpr(LiteralExpr{"1", ""}), 7);
+        return makeBinaryExpr(std::move(Masked), "!=",
+                              makeExpr(LiteralExpr{"0", ""}), 3);
+      }
+      if (DstBits > 1 && DstBits < 256) {
+        llvm::APInt Mask = llvm::APInt::getLowBitsSet(256, DstBits);
+        return makeBinaryExpr(std::move(WordSrc), "&",
+                              makeExpr(LiteralExpr{formatInteger(Mask), ""}), 7);
+      }
+    }
+  }
   if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&V)) {
     if (Cmp->getPredicate() == llvm::CmpInst::ICMP_EQ ||
         Cmp->getPredicate() == llvm::CmpInst::ICMP_NE) {
