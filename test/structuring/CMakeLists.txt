@@ -59,3 +59,15 @@ target_link_libraries(structuring-analysis-test
 add_test(NAME structuring-analysis
   COMMAND structuring-analysis-test
 )
+
+add_executable(skeleton-dsl-test
+  skeleton_dsl_test.cpp
+)
+target_link_libraries(skeleton-dsl-test
+  PRIVATE
+  notdec-backend-structuring
+)
+
+add_test(NAME skeleton-dsl
+  COMMAND skeleton-dsl-test
+)

@@ -18,6 +18,7 @@ add_library(notdec-backend-structuring STATIC
     SAILRStructurer.cpp
     LLVMFunctionCFGBuilder.cpp
     StructuralKey.cpp
+    SkeletonDSL.cpp
 )
 
 target_link_libraries(notdec-backend-structuring
