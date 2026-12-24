@@ -4119,12 +4119,19 @@ const std::string *demotedSlotName(const llvm::Value *Pointer) {
 // half-recovered slot would turn its reads into a silent reference to an
 // unassigned local instead of the explicit unresolved placeholder.
 bool demotedSlotStoresRecovered(const llvm::Value &Slot) {
+  bool HasStore = false;
+  bool HasConcreteStore = false;
   for (const llvm::User *User : Slot.users()) {
     const auto *Store = llvm::dyn_cast<llvm::StoreInst>(User);
     if (Store == nullptr) {
       continue;
     }
+    HasStore = true;
     const llvm::Value *Val = Store->getValueOperand();
+    if (llvm::isa<llvm::UndefValue, llvm::PoisonValue>(Val)) {
+      continue;
+    }
+    HasConcreteStore = true;
     ExprPtr Value;
     if (Val->getType()->isPointerTy()) {
       auto Addr = allocPointerAddressExpr(Val);
@@ -4147,7 +4154,7 @@ bool demotedSlotStoresRecovered(const llvm::Value &Slot) {
       return false;
     }
   }
-  return true;
+  return !HasStore || HasConcreteStore;
 }
 
 // Only a slot the SSA demotion owns: an i256 alloca whose uses are plain loads
@@ -4458,6 +4465,10 @@ Block BodyBuilder::readBody(const llvm::Function &F,
           // dedicated matchers (return buffers, ABI decode, escapes).
           if (const std::string *Slot =
                   demotedSlotName(Store->getPointerOperand())) {
+            if (llvm::isa<llvm::UndefValue, llvm::PoisonValue>(
+                    Store->getValueOperand())) {
+              continue;
+            }
             ExprPtr Value;
             if (Store->getValueOperand()->getType()->isPointerTy()) {
               auto Addr = allocPointerAddressExpr(Store->getValueOperand());
