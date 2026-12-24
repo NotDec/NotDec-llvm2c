@@ -150,6 +150,115 @@ void testAcyclicFallbackPreservesFollowGotoBeforeSibling() {
   assert(treeBlockCount(Tree, Tree.root(), 1) == 1);
   assert(treeBlockCount(Tree, Tree.root(), 4) == 1);
 }
+void testNaturalLoopKeepsNonFollowExitToParentBlock() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  Cfg.addBlock(branchBlock(1, {2, 5}));
+  Cfg.addBlock(branchBlock(2, {3, 4}));
+  Cfg.addBlock(block(3, {5}));
+  Cfg.addBlock(block(4, {1}));
+  Cfg.addBlock(block(5, {}));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  // The loop head stays block 1: the non-follow exit 2 -> 3 targets a
+  // parent-owned block, so reducing the loop must not be rejected as if it
+  // detached a block inside the current region.
+  assert(treeContainsBlockKind(Tree, Tree.root(),
+                               StructuredNodeKind::While, 1));
+  assert(!treeContainsBlockKind(Tree, Tree.root(),
+                                StructuredNodeKind::While, 2));
+  assert(!treeContainsGotoTarget(Tree, Tree.root(), 1));
+  for (BlockId Id : {0, 2, 3, 4, 5}) {
+    assert(treeBlockCount(Tree, Tree.root(), Id) == 1);
+  }
+}
+void testGotoToTargetedLoopHeadKeepsLabel() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  Cfg.addBlock(branchBlock(1, {2, 8}));
+  Cfg.addBlock(branchBlock(2, {3, 4}));
+  Cfg.addBlock(block(3, {7}));
+  Cfg.addBlock(branchBlock(4, {5, 7}));
+  Cfg.addBlock(branchBlock(5, {9, 4}));
+  Cfg.addBlock(block(7, {1}));
+  Cfg.addBlock(block(8, {}));
+  Cfg.addBlock(block(9, {}));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  // The branch in block 2 can only reach the nested loop head block 4 through
+  // an explicit goto in the fallback assembly.  The loop head must therefore
+  // still render a label so the goto target is declared.
+  assert(treeContainsGotoTarget(Tree, Tree.root(), 4));
+  assert(treeContainsBlockKind(Tree, Tree.root(),
+                               StructuredNodeKind::While, 4));
+  assert(treeContainsBlockKind(Tree, Tree.root(),
+                               StructuredNodeKind::Label, 4));
+}
+namespace {
+class InjectedDoWhileLatchGotoStructurer : public PhoenixStructurer {
+public:
+  NodeId structureRegion(const StructuredCFG &Cfg, RegionOverlay &Overlay,
+                         StructuredTree &Tree) override {
+    (void)Cfg;
+    (void)Overlay;
+    StructuredNode Body;
+    Body.Kind = StructuredNodeKind::Sequence;
+    StructuredNode BodyBlock;
+    BodyBlock.Kind = StructuredNodeKind::BasicBlock;
+    BodyBlock.Block = 0;
+    Body.Children.push_back(Tree.addNode(std::move(BodyBlock)));
+    NodeId BodyId = Tree.addNode(std::move(Body));
+
+    StructuredNode Loop;
+    Loop.Kind = StructuredNodeKind::DoWhile;
+    Loop.Block = 1;
+    Loop.Body = BodyId;
+    NodeId LoopId = Tree.addNode(std::move(Loop));
+
+    StructuredNode Goto;
+    Goto.Kind = StructuredNodeKind::Goto;
+    Goto.Target = 1;
+    NodeId GotoId = Tree.addNode(std::move(Goto));
+
+    StructuredNode Root;
+    Root.Kind = StructuredNodeKind::Sequence;
+    Root.Children = {GotoId, LoopId};
+    return Tree.addNode(std::move(Root));
+  }
+};
+} // namespace
+void testDoWhileLatchGotoLabelPlacedInsideBodyEnd() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  Cfg.addBlock(block(1, {}));
+
+  InjectedDoWhileLatchGotoStructurer Structurer;
+  StructuredTree Tree = Structurer.structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  const StructuredNode *Loop =
+      findFirstNodeKind(Tree, Tree.root(), StructuredNodeKind::DoWhile);
+  assert(Loop != nullptr);
+  assert(Loop->Block == 1);
+  const StructuredNode *Body = Tree.getNode(Loop->Body);
+  assert(Body != nullptr);
+  assert(Body->Kind == StructuredNodeKind::Sequence);
+  assert(!Body->Children.empty());
+  const StructuredNode *Last = Tree.getNode(Body->Children.back());
+  assert(Last != nullptr);
+  assert(Last->Kind == StructuredNodeKind::Label);
+  assert(Last->Block == 1);
+  // The label must not be wrapped before the loop: jumping to a do-while's
+  // latch block has to evaluate the condition without re-running the body.
+  const StructuredNode *Root = Tree.getNode(Tree.root());
+  assert(Root != nullptr);
+  assert(Root->Kind == StructuredNodeKind::Sequence);
+  assert(Root->Children.size() == 2);
+  const StructuredNode *LoopChild = Tree.getNode(Root->Children[1]);
+  assert(LoopChild != nullptr);
+  assert(LoopChild->Kind == StructuredNodeKind::DoWhile);
+}
 void testSAILRImprovePhoenixFlagFollowsConstructor() {
   TestSAILRStructurer Enabled;
   TestSAILRStructurer Disabled(/*ImprovePhoenix=*/false);

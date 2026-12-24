@@ -5219,14 +5219,16 @@ BlockId findGraphDoWhileSuccessor(const StructuredCFG &Cfg,
   return TrueIsHead ? LatchBlock->Successors[1] : LatchBlock->Successors[0];
 }
 
-bool virtualizeNonFollowLoopExits(const StructuredCFG &Cfg,
-                                  const Region &LoopRegion,
-                                  const std::set<GraphNodeId> &Members,
-                                  BlockId FollowBlock,
-                                  MutableRegionGraph &Graph,
-                                  StructuredTree &Tree,
-                                  RegionOverlay *Overlay) {
+struct NonFollowExitVirtualizationResult {
   bool Changed = false;
+  bool AllVirtualized = true;
+};
+
+NonFollowExitVirtualizationResult virtualizeNonFollowLoopExits(
+    const StructuredCFG &Cfg, const Region &LoopRegion,
+    const std::set<GraphNodeId> &Members, BlockId FollowBlock,
+    MutableRegionGraph &Graph, StructuredTree &Tree, RegionOverlay *Overlay) {
+  NonFollowExitVirtualizationResult Result;
   std::vector<VirtualEdge> Edges;
   for (GraphNodeId Id : Members) {
     const MutableRegionNode *Node = Graph.getNode(Id);
@@ -5248,10 +5250,13 @@ bool virtualizeNonFollowLoopExits(const StructuredCFG &Cfg,
   }
 
   for (const VirtualEdge &Edge : Edges) {
-    Changed |= installVirtualizedEdge(Cfg, LoopRegion, Graph, Tree, Overlay,
-                                      Edge);
+    if (installVirtualizedEdge(Cfg, LoopRegion, Graph, Tree, Overlay, Edge)) {
+      Result.Changed = true;
+    } else {
+      Result.AllVirtualized = false;
+    }
   }
-  return Changed;
+  return Result;
 }
 
 bool virtualizeTerminalSwitchLoopExits(const StructuredCFG &Cfg,
@@ -5604,7 +5609,8 @@ bool reduceLoopHeaderSwitchContinueArms(
 
 bool wouldDetachAllPredecessorsOfNonFollowSuccessor(
     const StructuredCFG &Cfg, const MutableRegionGraph &Graph,
-    const std::set<GraphNodeId> &Members, BlockId FollowBlock) {
+    const std::set<GraphNodeId> &Members, BlockId FollowBlock,
+    bool AllowExternalPlaceholderTargets) {
   std::map<GraphNodeId, unsigned> RemovedPredsByTarget;
   for (GraphNodeId Id : Members) {
     const MutableRegionNode *Node = Graph.getNode(Id);
@@ -5628,6 +5634,16 @@ bool wouldDetachAllPredecessorsOfNonFollowSuccessor(
     const MutableRegionNode *Target = Graph.getNode(Entry.first);
     if (Target != nullptr && !Target->Blocks.empty() &&
         isTerminalBlock(Cfg, Target->Blocks.front())) {
+      continue;
+    }
+    // A child natural-loop region observes the parent's blocks as external
+    // placeholders.  When the loop head forms a structured while, its
+    // non-follow exit is explicitly virtualized as a break/goto into that
+    // parent-owned block; removing the view-local edge does not orphan the
+    // real block.  Rejecting the refinement here would leave the loop to the
+    // fallback virtualizer, which can split the loop head out of the loop.
+    if (AllowExternalPlaceholderTargets && Target != nullptr &&
+        Target->ExternalPlaceholder) {
       continue;
     }
     if (Target != nullptr && Target->Preds.size() == Entry.second) {
@@ -5939,18 +5955,41 @@ bool reduceGraphNaturalLoopOnce(const StructuredCFG &Cfg, const Region &R,
       return true;
     }
 
+    const bool AllowExternalPlaceholderTargets =
+        WhileFollowBlock != InvalidBlockId;
     if (Successors.size() > 1 &&
-        wouldDetachAllPredecessorsOfNonFollowSuccessor(Cfg, Graph, MemberSet,
-                                                       FollowBlock)) {
+        wouldDetachAllPredecessorsOfNonFollowSuccessor(
+            Cfg, Graph, MemberSet, FollowBlock,
+            AllowExternalPlaceholderTargets)) {
       continue;
     }
+
+    std::size_t ReductionCheckpoint = Graph.checkpoint();
+    std::size_t OverlayReductionCheckpoint =
+        Overlay == nullptr ? 0 : Overlay->manager()->checkpoint();
 
     rewriteLoopSuccessorExits(Cfg, LoopRegion, MemberSet, FollowBlock, HeadId,
                               Graph, Tree, Overlay);
 
+    bool AllNonFollowExitsVirtualized = true;
     if (Successors.size() > 1) {
-      virtualizeNonFollowLoopExits(Cfg, LoopRegion, MemberSet, FollowBlock,
-                                   Graph, Tree, Overlay);
+      AllNonFollowExitsVirtualized =
+          virtualizeNonFollowLoopExits(Cfg, LoopRegion, MemberSet, FollowBlock,
+                                       Graph, Tree, Overlay)
+              .AllVirtualized;
+    }
+    if (AllowExternalPlaceholderTargets && !AllNonFollowExitsVirtualized) {
+      Graph.rollback(ReductionCheckpoint);
+      Graph.commit(ReductionCheckpoint);
+      if (Overlay != nullptr) {
+        Overlay->manager()->rollback(OverlayReductionCheckpoint);
+        Overlay->manager()->commit(OverlayReductionCheckpoint);
+      }
+      continue;
+    }
+    Graph.commit(ReductionCheckpoint);
+    if (Overlay != nullptr) {
+      Overlay->manager()->commit(OverlayReductionCheckpoint);
     }
     virtualizeTerminalSwitchLoopExits(Cfg, LoopRegion, MemberSet, Graph, Tree,
                                       Overlay);
@@ -6048,6 +6087,161 @@ bool reduceNaturalLoopFallbackOnce(const StructuredCFG &Cfg,
     return true;
   }
   return false;
+}
+
+void collectGotoTargetsAndLabelBlocksImpl(
+    const StructuredTree &Tree, NodeId Id, std::set<NodeId> &Visited,
+    std::set<BlockId> &GotoTargets, std::set<BlockId> &LabelBlocks) {
+  if (Id == InvalidNodeId || !Visited.insert(Id).second) {
+    return;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  if (Node->Kind == StructuredNodeKind::Goto &&
+      Node->Target != InvalidBlockId) {
+    GotoTargets.insert(Node->Target);
+  } else if (Node->Kind == StructuredNodeKind::Label &&
+             Node->Block != InvalidBlockId) {
+    LabelBlocks.insert(Node->Block);
+  }
+  for (NodeId Child : Node->Children) {
+    collectGotoTargetsAndLabelBlocksImpl(Tree, Child, Visited, GotoTargets,
+                                         LabelBlocks);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    collectGotoTargetsAndLabelBlocksImpl(Tree, Case.Body, Visited,
+                                         GotoTargets, LabelBlocks);
+  }
+  collectGotoTargetsAndLabelBlocksImpl(Tree, Node->Then, Visited, GotoTargets,
+                                       LabelBlocks);
+  collectGotoTargetsAndLabelBlocksImpl(Tree, Node->Else, Visited, GotoTargets,
+                                       LabelBlocks);
+  collectGotoTargetsAndLabelBlocksImpl(Tree, Node->Body, Visited, GotoTargets,
+                                       LabelBlocks);
+  collectGotoTargetsAndLabelBlocksImpl(Tree, Node->Default, Visited,
+                                       GotoTargets, LabelBlocks);
+}
+
+bool isLabelHostNode(const StructuredNode &Node) {
+  return Node.Block != InvalidBlockId &&
+         (Node.Kind == StructuredNodeKind::BasicBlock ||
+          Node.Kind == StructuredNodeKind::If ||
+          Node.Kind == StructuredNodeKind::Switch ||
+          Node.Kind == StructuredNodeKind::While ||
+          Node.Kind == StructuredNodeKind::InfiniteLoop);
+}
+
+NodeId ensureTargetedBlockLabelsImpl(
+    StructuredTree &Tree, NodeId Id, const std::set<BlockId> &MissingTargets,
+    std::set<BlockId> &Placed, std::map<NodeId, NodeId> &Memo) {
+  if (Id == InvalidNodeId) {
+    return Id;
+  }
+  auto MemoIt = Memo.find(Id);
+  if (MemoIt != Memo.end()) {
+    return MemoIt->second;
+  }
+  const StructuredNode *Existing = Tree.getNode(Id);
+  if (Existing == nullptr) {
+    return Id;
+  }
+  StructuredNode Copy = *Existing;
+  const BlockId CopyBlock = Copy.Block;
+  bool Changed = false;
+  auto RewriteSlot = [&](NodeId &Slot) {
+    if (Slot == InvalidNodeId) {
+      return;
+    }
+    NodeId NewSlot = ensureTargetedBlockLabelsImpl(
+        Tree, Slot, MissingTargets, Placed, Memo);
+    if (NewSlot != Slot) {
+      Slot = NewSlot;
+      Changed = true;
+    }
+  };
+  for (NodeId &Child : Copy.Children) {
+    RewriteSlot(Child);
+  }
+  for (StructuredSwitchCase &Case : Copy.StructuredCases) {
+    RewriteSlot(Case.Body);
+  }
+  RewriteSlot(Copy.Then);
+  RewriteSlot(Copy.Else);
+  RewriteSlot(Copy.Body);
+  RewriteSlot(Copy.Default);
+
+  // A do-while's Block is the latch/condition block.  Targeting it must jump
+  // to the end of the body so the condition is evaluated without re-running
+  // the body, matching renderDoWhile's placement.  Wait until children have
+  // been visited so an existing block host inside Body claims the label first.
+  if (Copy.Kind == StructuredNodeKind::DoWhile &&
+      Copy.Block != InvalidBlockId &&
+      MissingTargets.count(Copy.Block) != 0 &&
+      Placed.insert(Copy.Block).second) {
+    StructuredNode Label;
+    Label.Kind = StructuredNodeKind::Label;
+    Label.Block = Copy.Block;
+    NodeId LabelId = Tree.addNode(std::move(Label));
+    if (Copy.Body == InvalidNodeId) {
+      Copy.Body = LabelId;
+    } else {
+      StructuredNode Sequence;
+      Sequence.Kind = StructuredNodeKind::Sequence;
+      Sequence.Children = {Copy.Body, LabelId};
+      Copy.Body = Tree.addNode(std::move(Sequence));
+    }
+    Changed = true;
+  }
+
+  const bool WrapSelf =
+      isLabelHostNode(Copy) && Copy.Block != InvalidBlockId &&
+      MissingTargets.count(Copy.Block) != 0 &&
+      Placed.insert(Copy.Block).second;
+  NodeId Result = Id;
+  if (Changed) {
+    Result = Tree.addNode(std::move(Copy));
+  }
+  if (WrapSelf) {
+    StructuredNode Label;
+    Label.Kind = StructuredNodeKind::Label;
+    Label.Block = CopyBlock;
+    NodeId LabelId = Tree.addNode(std::move(Label));
+    StructuredNode Wrapper;
+    Wrapper.Kind = StructuredNodeKind::Sequence;
+    Wrapper.Children = {LabelId, Result};
+    Result = Tree.addNode(std::move(Wrapper));
+  }
+  Memo[Id] = Result;
+  return Result;
+}
+
+void ensureTargetedBlockLabels(StructuredTree &Tree, NodeId Root) {
+  if (Root == InvalidNodeId || Tree.getNode(Root) == nullptr) {
+    return;
+  }
+  std::set<NodeId> Visited;
+  std::set<BlockId> GotoTargets;
+  std::set<BlockId> LabelBlocks;
+  collectGotoTargetsAndLabelBlocksImpl(Tree, Root, Visited, GotoTargets,
+                                       LabelBlocks);
+  std::set<BlockId> MissingTargets;
+  for (BlockId Target : GotoTargets) {
+    if (LabelBlocks.count(Target) == 0) {
+      MissingTargets.insert(Target);
+    }
+  }
+  if (MissingTargets.empty()) {
+    return;
+  }
+  std::set<BlockId> Placed;
+  std::map<NodeId, NodeId> Memo;
+  NodeId NewRoot = ensureTargetedBlockLabelsImpl(
+      Tree, Root, MissingTargets, Placed, Memo);
+  if (NewRoot != Root) {
+    Tree.setRoot(NewRoot);
+  }
 }
 
 } // namespace
@@ -6251,6 +6445,7 @@ StructuredTree PhoenixStructurer::structure(const StructuredCFG &Cfg) {
     }
   }
   StructuredTree Tree = RecursiveStructurer().structure(Cfg, Manager, *this);
+  ensureTargetedBlockLabels(Tree, Tree.root());
   return Tree;
 }
 
