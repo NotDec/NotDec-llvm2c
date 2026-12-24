@@ -34,8 +34,11 @@
 #include <clang/AST/Decl.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/PrettyPrinter.h>
+#include <clang/AST/Stmt.h>
 #include <clang/AST/Type.h>
 #include <clang/Frontend/ASTUnit.h>
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/IR/BasicBlock.h>
@@ -258,7 +261,13 @@ void testDecompileIntToPtrFoldsToGlobals() {
   auto *Rodata =
       Builder.CreateIntToPtr(Builder.getInt64(1000), Builder.getPtrTy());
   auto *V3 = Builder.CreateLoad(I16, Rodata, "rodata");
-  auto *Sum = Builder.CreateAdd(V2, Builder.CreateZExt(V3, I64), "sum");
+  // 让 global_0/global_1 的 load 真正参与返回值，避免被 local-var
+  // coalescing 的 dead self-assignment 清理折叠成无引用死变量。
+  auto *V0Ext = Builder.CreateZExt(V0, I64, "v0_ext");
+  auto *V1Ext = Builder.CreateZExt(V1, I64, "v1_ext");
+  auto *Sum02 = Builder.CreateAdd(V2, V0Ext, "sum02");
+  auto *Sum12 = Builder.CreateAdd(V1Ext, Builder.CreateZExt(V3, I64), "sum12");
+  auto *Sum = Builder.CreateAdd(Sum02, Sum12, "sum");
   Builder.CreateRet(Sum);
 
   assert(!llvm::verifyModule(M, &llvm::errs()));
@@ -1223,8 +1232,458 @@ void testGlobalVariableDeclRecoveredTypeBoundaryGuards() {
         clangSyntaxOk(Path));
 }
 
-} // namespace
+struct AnonInlineFixture {
+  std::error_code EC;
+  llvm::raw_fd_ostream Dummy{"/dev/null", EC};
+  std::shared_ptr<clang::ASTUnit> AST{
+      llvm2c::buildAST("anon-struct-stack-frame-test.c",
+                       "x86_64-unknown-linux-gnu")
+          .release()};
+  std::shared_ptr<llvm2c::ASTManager> AM{
+      std::make_shared<llvm2c::ASTManager>(Dummy, AST)};
 
+  clang::ASTContext &Ctx() { return AM->getASTContext(); }
+  clang::SourceLocation Loc() { return clang::SourceLocation(); }
+  clang::IdentifierInfo *II(const char *Name) {
+    return &Ctx().Idents.get(Name);
+  }
+  clang::QualType TagTy(clang::RecordDecl *RD) {
+    return Ctx().getTypeDeclType(static_cast<const clang::TypeDecl *>(RD));
+  }
+
+  clang::RecordDecl *makeRecord(clang::TranslationUnitDecl *TU,
+                                clang::TagTypeKind Kind, const char *Name,
+                                llvm::ArrayRef<clang::QualType> FieldTys,
+                                llvm::ArrayRef<const char *> FieldNames) {
+    auto *RD = clang::RecordDecl::Create(Ctx(), Kind, TU, Loc(), Loc(),
+                                         II(Name), nullptr);
+    RD->startDefinition();
+    for (unsigned I = 0; I < FieldTys.size(); ++I) {
+      auto *FD = clang::FieldDecl::Create(
+          Ctx(), RD, Loc(), Loc(), II(FieldNames[I]), FieldTys[I], nullptr,
+          nullptr, false, clang::ICIS_NoInit);
+      RD->addDecl(FD);
+    }
+    RD->completeDefinition();
+    TU->addDecl(RD);
+    return RD;
+  }
+
+  clang::FunctionDecl *
+  makeFunction(clang::TranslationUnitDecl *TU, const char *Name,
+               clang::QualType RetTy, llvm::ArrayRef<clang::QualType> ParamTys,
+               llvm::ArrayRef<const char *> ParamNames,
+               clang::StorageClass SC) {
+    clang::FunctionProtoType::ExtProtoInfo EPI;
+    auto FTy = Ctx().getFunctionType(RetTy, ParamTys, EPI);
+    auto *FD = clang::FunctionDecl::Create(
+        Ctx(), TU, Loc(), Loc(), II(Name), FTy, /*TInfo=*/nullptr, SC);
+    llvm::SmallVector<clang::ParmVarDecl *, 4> Params;
+    for (unsigned I = 0; I < ParamTys.size(); ++I) {
+      auto *PV = clang::ParmVarDecl::Create(
+          Ctx(), FD, Loc(), Loc(), II(ParamNames[I]), ParamTys[I],
+          /*TInfo=*/nullptr, clang::SC_None, nullptr);
+      Params.push_back(PV);
+    }
+    FD->setParams(Params);
+    TU->addDecl(FD);
+    return FD;
+  }
+
+  clang::VarDecl *makeLocalVar(clang::FunctionDecl *FD, const char *Name,
+                               clang::QualType Ty) {
+    auto *VD = clang::VarDecl::Create(
+        Ctx(), FD, Loc(), Loc(), II(Name), Ty, /*TInfo=*/nullptr,
+        clang::SC_None);
+    FD->addDecl(VD);
+    return VD;
+  }
+
+  clang::VarDecl *makeGlobalVar(clang::TranslationUnitDecl *TU,
+                                const char *Name, clang::QualType Ty) {
+    auto *VD = clang::VarDecl::Create(
+        Ctx(), TU, Loc(), Loc(), II(Name), Ty, /*TInfo=*/nullptr,
+        clang::SC_None);
+    TU->addDecl(VD);
+    return VD;
+  }
+
+  clang::DeclStmt *makeDeclStmt(clang::VarDecl *VD) {
+    return new (Ctx()) clang::DeclStmt(clang::DeclGroupRef(VD), Loc(), Loc());
+  }
+
+  void setBody(clang::FunctionDecl *FD, llvm::ArrayRef<clang::Stmt *> Stmts) {
+    FD->setBody(clang::CompoundStmt::Create(
+        Ctx(), Stmts, clang::FPOptionsOverride(), Loc(), Loc()));
+  }
+
+  clang::ReturnStmt *makeZeroReturn() {
+    auto *Zero = clang::IntegerLiteral::Create(
+        Ctx(), llvm::APInt(32, 0), Ctx().IntTy, Loc());
+    return clang::ReturnStmt::Create(Ctx(), Loc(), Zero, nullptr);
+  }
+
+  std::string print(bool Filter) {
+    std::string Str;
+    llvm::raw_string_ostream OS(Str);
+    llvm2c::DeclPrinter DP(OS, Ctx().getPrintingPolicy(), Ctx(), 0,
+                           llvm2c::MyPrintingPolicy(), nullptr);
+    AM->print(DP, Filter);
+    OS.flush();
+    return Str;
+  }
+};
+
+// ASTManager's section comments go to its own stream, while DeclPrinter
+// writes declarations to the stream passed to its constructor. Top-level
+// definitions therefore start at column 0; function-local inline bodies are
+// indented.
+bool containsTopLevel(const std::string &Text, const char *Needle) {
+  if (Text.rfind(Needle, 0) == 0)
+    return true;
+  return Text.find(std::string("\n") + Needle) != std::string::npos;
+}
+
+void testNamedStackFrameInlinesWithNestedAnon() {
+  for (bool Filter : {false, true}) {
+    AnonInlineFixture F;
+    auto *TUDefs = F.AM->getTypeDefinitions();
+    auto *Inner = F.makeRecord(TUDefs, clang::TagTypeKind::Struct,
+                               "struct_11", {F.Ctx().IntTy}, {"field_11"});
+    auto *Mid = F.makeRecord(TUDefs, clang::TagTypeKind::Union, "union_10",
+                             {F.TagTy(Inner)}, {"field_10"});
+    auto *Outer = F.makeRecord(
+        TUDefs, clang::TagTypeKind::Struct, "main_stack_frame",
+        {F.Ctx().IntTy, F.TagTy(Mid)}, {"field_0", "field_1"});
+    // Real defineDecls() leaves a forward declaration in TypeDeclarations;
+    // the inline selector must suppress that too.
+    auto *Fwd = clang::RecordDecl::Create(
+        F.Ctx(), clang::TagTypeKind::Struct, F.AM->getTypeDeclarations(),
+        F.Loc(), F.Loc(), F.II("main_stack_frame"), nullptr);
+    F.AM->getTypeDeclarations()->addDecl(Fwd);
+
+    auto *Fn = F.makeFunction(F.AM->getFunctionDefinitions(), "main",
+                              F.Ctx().IntTy, {}, {}, clang::SC_None);
+    auto *Local = F.makeLocalVar(Fn, "stack", F.TagTy(Outer));
+    clang::Stmt *Body[] = {F.makeDeclStmt(Local), F.makeZeroReturn()};
+    F.setBody(Fn, Body);
+
+    std::string Out = F.print(Filter);
+    const char *Tag = Filter ? "named-stack-frame/filter=true"
+                             : "named-stack-frame/filter=false";
+    check((std::string(Tag) +
+           ": top-level Type Definitions omits main_stack_frame")
+              .c_str(),
+          !containsTopLevel(Out, "struct main_stack_frame {"), Out);
+    check((std::string(Tag) +
+           ": top-level Type Definitions omits nested union_10/struct_11")
+              .c_str(),
+          !containsTopLevel(Out, "union union_10 {") &&
+              !containsTopLevel(Out, "struct struct_11 {"),
+          Out);
+    check((std::string(Tag) + ": inline body keeps semantic tag name").c_str(),
+          contains(Out, "struct main_stack_frame {"), Out);
+    check((std::string(Tag) +
+           ": nested auto union stays anonymous inline")
+              .c_str(),
+          contains(Out, "union {") &&
+              !contains(Out, "union union_10"),
+          Out);
+    check((std::string(Tag) +
+           ": nested auto struct stays anonymous inline")
+              .c_str(),
+          contains(Out, "struct {") &&
+              !contains(Out, "struct struct_11"),
+          Out);
+    check((std::string(Tag) + ": host variable follows inline body").c_str(),
+          contains(Out, "} stack;"), Out);
+
+    ScopedTempFile Temp("/tmp/notdec-named-stack-frame-test-" +
+                        std::to_string(::getpid()) + ".c");
+    {
+      std::ofstream File(Temp.Path);
+      File << Out;
+    }
+    check((std::string(Tag) +
+           ": generated C passes LLVM 22 clang -fsyntax-only")
+              .c_str(),
+          clangSyntaxOk(Temp.Path));
+
+    const char *PrevEnv = std::getenv("NOTDEC_DISABLE_ANON_INLINE_STRUCT");
+    const std::string PrevVal = PrevEnv ? PrevEnv : "";
+    setenv("NOTDEC_DISABLE_ANON_INLINE_STRUCT", "1", 1);
+    std::string Disabled = F.print(Filter);
+    if (PrevEnv != nullptr)
+      setenv("NOTDEC_DISABLE_ANON_INLINE_STRUCT", PrevVal.c_str(), 1);
+    else
+      unsetenv("NOTDEC_DISABLE_ANON_INLINE_STRUCT");
+    check((std::string(Tag) +
+           ": env toggle restores top-level named definitions")
+              .c_str(),
+          containsTopLevel(Disabled, "struct main_stack_frame {") &&
+              containsTopLevel(Disabled, "union union_10 {") &&
+              containsTopLevel(Disabled, "struct struct_11 {"),
+          Disabled);
+    check((std::string(Tag) +
+           ": env toggle restores named local declaration")
+              .c_str(),
+          contains(Disabled, "struct main_stack_frame stack;") &&
+              !contains(Disabled, "} stack;"),
+          Disabled);
+  }
+}
+
+void testNamedOrdinaryRecordsStayTopLevel() {
+  for (bool Filter : {false, true}) {
+    AnonInlineFixture F;
+    auto *TUDefs = F.AM->getTypeDefinitions();
+    auto *Filedesc = F.makeRecord(TUDefs, clang::TagTypeKind::Struct,
+                                  "FILEDESC", {F.Ctx().IntTy}, {"field_0"});
+    auto *FiledescPtr = F.makeRecord(TUDefs, clang::TagTypeKind::Struct,
+                                     "FILEDESC_PTR", {F.Ctx().IntTy},
+                                     {"field_0"});
+    auto *FiledescGlobal = F.makeRecord(
+        TUDefs, clang::TagTypeKind::Struct, "FILEDESC_GLOBAL",
+        {F.Ctx().IntTy}, {"field_0"});
+    for (const char *Name : {"FILEDESC", "FILEDESC_PTR", "FILEDESC_GLOBAL"}) {
+      auto *Fwd = clang::RecordDecl::Create(
+          F.Ctx(), clang::TagTypeKind::Struct, F.AM->getTypeDeclarations(),
+          F.Loc(), F.Loc(), F.II(Name), nullptr);
+      F.AM->getTypeDeclarations()->addDecl(Fwd);
+    }
+
+    // Multiple uses: direct local value var + pointer parameter declaration.
+    auto *UseFn = F.makeFunction(
+        F.AM->getFunctionDefinitions(), "use_filedesc", F.Ctx().IntTy, {}, {},
+        clang::SC_None);
+    auto *Local = F.makeLocalVar(UseFn, "file_desc", F.TagTy(Filedesc));
+    clang::Stmt *UseBody[] = {F.makeDeclStmt(Local), F.makeZeroReturn()};
+    F.setBody(UseFn, UseBody);
+    auto PtrParamTy = F.Ctx().getPointerType(F.TagTy(Filedesc));
+    F.makeFunction(F.AM->getFunctionDeclarations(), "ext_filedesc",
+                   F.Ctx().VoidTy, {PtrParamTy}, {"arg_0"}, clang::SC_Extern);
+
+    // Pointer-only use: count 1 but Host is Other, not a direct value var.
+    auto *PtrFn = F.makeFunction(
+        F.AM->getFunctionDefinitions(), "use_filedesc_ptr", F.Ctx().IntTy,
+        {}, {}, clang::SC_None);
+    auto *PtrLocal =
+        F.makeLocalVar(PtrFn, "desc_ptr",
+                       F.Ctx().getPointerType(F.TagTy(FiledescPtr)));
+    clang::Stmt *PtrBody[] = {F.makeDeclStmt(PtrLocal), F.makeZeroReturn()};
+    F.setBody(PtrFn, PtrBody);
+
+    // Global variable host: TU-level var must not inline a named record.
+    F.makeGlobalVar(F.AM->getGlobalDefinitions(), "g_file",
+                    F.TagTy(FiledescGlobal));
+
+    std::string Out = F.print(Filter);
+    const char *Tag = Filter ? "ordinary-named/filter=true"
+                             : "ordinary-named/filter=false";
+    check((std::string(Tag) +
+           ": FILEDESC keeps top-level definition (multi-use)")
+              .c_str(),
+          containsTopLevel(Out, "struct FILEDESC {"), Out);
+    check((std::string(Tag) +
+           ": pointer-only named record keeps top-level definition")
+              .c_str(),
+          containsTopLevel(Out, "struct FILEDESC_PTR {"), Out);
+    check((std::string(Tag) +
+           ": global named record keeps top-level definition")
+              .c_str(),
+          containsTopLevel(Out, "struct FILEDESC_GLOBAL {"), Out);
+    check((std::string(Tag) +
+           ": local declarations stay named, not inline bodies")
+              .c_str(),
+          contains(Out, "struct FILEDESC file_desc;") &&
+              contains(Out, "struct FILEDESC_PTR *desc_ptr;") &&
+              !contains(Out, "} file_desc;") &&
+              !contains(Out, "} desc_ptr;"),
+          Out);
+
+    ScopedTempFile Temp("/tmp/notdec-ordinary-named-record-test-" +
+                        std::to_string(::getpid()) + ".c");
+    {
+      std::ofstream File(Temp.Path);
+      File << Out;
+    }
+    check((std::string(Tag) +
+           ": generated C passes LLVM 22 clang -fsyntax-only")
+              .c_str(),
+          clangSyntaxOk(Temp.Path));
+  }
+}
+
+// M1 regression: an LLVM stack-frame alloca (%notdec_stack.native) whose local
+// VarDecl ended up with the default name `buf0` and whose record was renamed
+// to a semantic name without any stack/frame marker (`alloc_buffer_frame`)
+// must still inline via the explicit StackFrameVarDecls provenance.
+void testMarkedStackFrameDefaultNamesInline() {
+  for (bool Filter : {false, true}) {
+    AnonInlineFixture F;
+    auto *TUDefs = F.AM->getTypeDefinitions();
+    auto *Inner = F.makeRecord(TUDefs, clang::TagTypeKind::Struct,
+                               "struct_11", {F.Ctx().IntTy}, {"field_11"});
+    auto *Mid = F.makeRecord(TUDefs, clang::TagTypeKind::Union, "union_10",
+                             {F.TagTy(Inner)}, {"field_10"});
+    auto *Outer = F.makeRecord(
+        TUDefs, clang::TagTypeKind::Struct, "alloc_buffer_frame",
+        {F.Ctx().IntTy, F.TagTy(Mid)}, {"field_0", "field_1"});
+    auto *Fwd = clang::RecordDecl::Create(
+        F.Ctx(), clang::TagTypeKind::Struct, F.AM->getTypeDeclarations(),
+        F.Loc(), F.Loc(), F.II("alloc_buffer_frame"), nullptr);
+    F.AM->getTypeDeclarations()->addDecl(Fwd);
+
+    auto *Fn = F.makeFunction(F.AM->getFunctionDefinitions(), "main",
+                              F.Ctx().IntTy, {}, {}, clang::SC_None);
+    auto *Local = F.makeLocalVar(Fn, "buf0", F.TagTy(Outer));
+    F.AM->markStackFrameVarDecl(Local);
+    clang::Stmt *Body[] = {F.makeDeclStmt(Local), F.makeZeroReturn()};
+    F.setBody(Fn, Body);
+
+    std::string Out = F.print(Filter);
+    const char *Tag = Filter ? "marked-stack-frame/default-names/filter=true"
+                             : "marked-stack-frame/default-names/filter=false";
+    check((std::string(Tag) +
+           ": top-level Type Definitions omits alloc_buffer_frame")
+              .c_str(),
+          !containsTopLevel(Out, "struct alloc_buffer_frame {"),
+          Out);
+    check((std::string(Tag) +
+           ": top-level Type Definitions omits nested anon records")
+              .c_str(),
+          !containsTopLevel(Out, "union union_10 {") &&
+              !containsTopLevel(Out, "struct struct_11 {"),
+          Out);
+    check((std::string(Tag) + ": inline body keeps semantic tag name").c_str(),
+          contains(Out, "struct alloc_buffer_frame {"), Out);
+    check((std::string(Tag) + ": default variable name follows inline body")
+              .c_str(),
+          contains(Out, "} buf0;") &&
+              !contains(Out, "struct alloc_buffer_frame buf0;"),
+          Out);
+    check((std::string(Tag) +
+           ": nested auto union/struct stay anonymous inline")
+              .c_str(),
+          contains(Out, "union {") && contains(Out, "struct {") &&
+              !contains(Out, "union union_10") &&
+              !contains(Out, "struct struct_11"),
+          Out);
+
+    ScopedTempFile Temp("/tmp/notdec-marked-stack-frame-default-names-test-" +
+                        std::to_string(::getpid()) + ".c");
+    {
+      std::ofstream File(Temp.Path);
+      File << Out;
+    }
+    check((std::string(Tag) +
+           ": generated C passes LLVM 22 clang -fsyntax-only")
+              .c_str(),
+          clangSyntaxOk(Temp.Path));
+  }
+}
+
+// M2 regression: an ordinary named business record hosted by a local variable
+// named `frame` must not be treated as a stack frame unless its VarDecl comes
+// from a stack-frame alloca or the record carries an explicit stack_frame tag.
+void testOrdinaryNamedFrameVarStaysTopLevel() {
+  for (bool Filter : {false, true}) {
+    AnonInlineFixture F;
+    auto *TUDefs = F.AM->getTypeDefinitions();
+    auto *Filedesc = F.makeRecord(TUDefs, clang::TagTypeKind::Struct,
+                                  "FILEDESC", {F.Ctx().IntTy}, {"field_0"});
+    auto *Fwd = clang::RecordDecl::Create(
+        F.Ctx(), clang::TagTypeKind::Struct, F.AM->getTypeDeclarations(),
+        F.Loc(), F.Loc(), F.II("FILEDESC"), nullptr);
+    F.AM->getTypeDeclarations()->addDecl(Fwd);
+
+    auto *Fn = F.makeFunction(F.AM->getFunctionDefinitions(), "main",
+                              F.Ctx().IntTy, {}, {}, clang::SC_None);
+    auto *Local = F.makeLocalVar(Fn, "frame", F.TagTy(Filedesc));
+    clang::Stmt *Body[] = {F.makeDeclStmt(Local), F.makeZeroReturn()};
+    F.setBody(Fn, Body);
+
+    std::string Out = F.print(Filter);
+    const char *Tag = Filter ? "ordinary-frame-var/filter=true"
+                             : "ordinary-frame-var/filter=false";
+    check((std::string(Tag) +
+           ": single-use FILEDESC keeps top-level definition")
+              .c_str(),
+          containsTopLevel(Out, "struct FILEDESC {"), Out);
+    check((std::string(Tag) +
+           ": local variable named frame stays a named declaration")
+              .c_str(),
+          contains(Out, "struct FILEDESC frame;") &&
+              !contains(Out, "} frame;"),
+          Out);
+
+    ScopedTempFile Temp("/tmp/notdec-ordinary-frame-var-test-" +
+                        std::to_string(::getpid()) + ".c");
+    {
+      std::ofstream File(Temp.Path);
+      File << Out;
+    }
+    check((std::string(Tag) +
+           ": generated C passes LLVM 22 clang -fsyntax-only")
+              .c_str(),
+          clangSyntaxOk(Temp.Path));
+  }
+}
+
+// m1 boundary: packed attribute must survive on the named inline stack frame.
+void testPackedNamedStackFrameInline() {
+  for (bool Filter : {false, true}) {
+    AnonInlineFixture F;
+    auto *TUDefs = F.AM->getTypeDefinitions();
+    auto *Outer = F.makeRecord(
+        TUDefs, clang::TagTypeKind::Struct, "main_stack_frame",
+        {F.Ctx().IntTy, F.Ctx().CharTy}, {"field_0", "field_1"});
+    Outer->addAttr(clang::PackedAttr::Create(F.Ctx()));
+    auto *Fwd = clang::RecordDecl::Create(
+        F.Ctx(), clang::TagTypeKind::Struct, F.AM->getTypeDeclarations(),
+        F.Loc(), F.Loc(), F.II("main_stack_frame"), nullptr);
+    F.AM->getTypeDeclarations()->addDecl(Fwd);
+
+    auto *Fn = F.makeFunction(F.AM->getFunctionDefinitions(), "main",
+                              F.Ctx().IntTy, {}, {}, clang::SC_None);
+    auto *Local = F.makeLocalVar(Fn, "stack", F.TagTy(Outer));
+    F.AM->markStackFrameVarDecl(Local);
+    clang::Stmt *Body[] = {F.makeDeclStmt(Local), F.makeZeroReturn()};
+    F.setBody(Fn, Body);
+
+    std::string Out = F.print(Filter);
+    const char *Tag = Filter ? "packed-named-stack-frame/filter=true"
+                             : "packed-named-stack-frame/filter=false";
+    check((std::string(Tag) +
+           ": top-level Type Definitions omits packed main_stack_frame")
+              .c_str(),
+          !containsTopLevel(
+              Out, "struct __attribute__((packed)) main_stack_frame {") &&
+              !containsTopLevel(Out, "struct main_stack_frame {"),
+          Out);
+    check((std::string(Tag) +
+           ": inline body keeps packed attribute and semantic tag name")
+              .c_str(),
+          contains(Out,
+                   "struct __attribute__((packed)) main_stack_frame {") &&
+              contains(Out, "} stack;"),
+          Out);
+
+    ScopedTempFile Temp("/tmp/notdec-packed-named-stack-frame-test-" +
+                        std::to_string(::getpid()) + ".c");
+    {
+      std::ofstream File(Temp.Path);
+      File << Out;
+    }
+    check((std::string(Tag) +
+           ": generated C passes LLVM 22 clang -fsyntax-only")
+              .c_str(),
+          clangSyntaxOk(Temp.Path));
+  }
+}
+
+} // namespace
+ 
 int main() {
   try {
     testCreateMemoryDeclsAndGetGlobal();
@@ -1237,6 +1696,11 @@ int main() {
     testIncompleteCyclicAlignmentGuards();
     testSyntheticFieldConsumers();
     testGlobalVariableDeclRecoveredTypeBoundaryGuards();
+    testNamedStackFrameInlinesWithNestedAnon();
+    testNamedOrdinaryRecordsStayTopLevel();
+    testMarkedStackFrameDefaultNamesInline();
+    testOrdinaryNamedFrameVarStaysTopLevel();
+    testPackedNamedStackFrameInline();
   } catch (const std::exception &E) {
     llvm::errs() << "memory-decl-globals-test: FAILED: " << E.what() << "\n";
     return 1;

@@ -127,6 +127,8 @@ void DeclPrinter::printAnonymousRecordDecl(RecordDecl *Def) {
   if (Def->hasAttr<PackedAttr>())
     Out << ' ';
   prettyPrintAttributes(Def);
+  if (!Name.empty() && !isAutoAnonRecordName(Name))
+    Out << ' ' << Name;
   printDeclComments(Def);
   Out << " {\n";
   VisitDeclContext(Def);

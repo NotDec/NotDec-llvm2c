@@ -3,10 +3,12 @@
 #define _NOTDEC_BACKEND_ASTMANAGER_H_
 
 #include "ASTPrinter/DeclPrinter.h"
+#include <clang/AST/Decl.h>
 #include <clang/AST/DeclBase.h>
 #include <clang/AST/Type.h>
 #include <clang/Frontend/ASTUnit.h>
 #include <memory>
+#include <set>
 #include <vector>
 namespace notdec::llvm2c {
 
@@ -20,6 +22,10 @@ class ASTManager {
   TranslationUnitDecl *GlobalDefinitions;
   TranslationUnitDecl *TypeDefinitions;
   TranslationUnitDecl *FunctionDefinitions;
+  // Explicit provenance for locals lowered from LLVM stack-frame allocas
+  // (%notdec_stack*, %frame*, %stack).  Record inlining must not depend on
+  // later user-renamed variable/record names.
+  std::set<const clang::VarDecl *> StackFrameVarDecls;
 
 public:
   ASTManager(llvm::raw_fd_ostream &OS, std::shared_ptr<clang::ASTUnit> AST)
@@ -45,6 +51,15 @@ public:
 
   clang::FunctionDecl *getFuncDeclaration(const char *Name);
   clang::NamedDecl *getNamedDecl(const char *Name);
+
+  void markStackFrameVarDecl(const clang::VarDecl *VD) {
+    if (VD != nullptr) {
+      StackFrameVarDecls.insert(VD);
+    }
+  }
+  bool isStackFrameVarDecl(const clang::VarDecl *VD) const {
+    return VD != nullptr && StackFrameVarDecls.count(VD) != 0;
+  }
 
   void print(DeclPrinter &Printer, bool FilterUnusedDefinitions = false);
 };

@@ -240,6 +240,7 @@ enum class RecordHostKind { Other, Var, Field };
 struct RecordUseInfo {
   unsigned Count = 0;
   RecordHostKind Host = RecordHostKind::Other;
+  const Decl *HostDecl = nullptr;
   std::string ParentRecordName;
 };
 
@@ -503,6 +504,7 @@ private:
     ++Info.Count;
     if (First && DirectHope && Host != RecordHostKind::Other) {
       Info.Host = Host;
+      Info.HostDecl = HostDecl;
       if (Host == RecordHostKind::Field) {
         if (auto *FD = dyn_cast<FieldDecl>(HostDecl))
           if (auto *Parent = dyn_cast<RecordDecl>(FD->getDeclContext()))
@@ -595,19 +597,38 @@ private:
   }
 };
 
-static bool isAutoAnonRecordName(const std::string &Name) {
-  auto AllDigits = [](const std::string &S) {
-    return !S.empty() &&
-           std::all_of(S.begin(), S.end(),
-                       [](unsigned char C) { return C >= '0' && C <= '9'; });
-  };
-  if (Name.rfind("struct_", 0) == 0)
-    return AllDigits(Name.substr(7));
-  if (Name.rfind("union_", 0) == 0)
-    return AllDigits(Name.substr(6));
-  if (Name.rfind("Us_", 0) == 0)
-    return AllDigits(Name.substr(3));
-  return false;
+// Named stack-frame records are the one exception to auto-anonymity: after
+// the interactive pipeline renames a single-use local frame struct (e.g.
+// `struct_123` -> `main_stack_frame`), it must keep its inline rendering
+// instead of promoting the whole nested record tree to top-level c_decls.
+// The heuristic is deliberately narrow: the record must already satisfy all
+// strict single-use safety conditions, be the direct non-pointer value type
+// of a local non-static variable inside a function body, and carry a clear
+// stack-frame provenance: the host VarDecl was explicitly marked as coming
+// from an LLVM stack-frame alloca (%notdec_stack* / %frame* / %stack), or as a
+// pure-AST fallback the record itself is explicitly named `stack_frame` /
+// `*_stack_frame`. Variable names are never guessed: an ordinary
+// `struct FILEDESC frame;` must keep its top-level definition.
+static bool isNamedStackFrameInlineRecord(clang::RecordDecl *RD,
+                                          const RecordUseInfo &Info,
+                                          const ASTManager &AM) {
+  if (Info.Host != RecordHostKind::Var || Info.HostDecl == nullptr)
+    return false;
+  auto *VD = llvm::dyn_cast<VarDecl>(Info.HostDecl);
+  if (VD == nullptr || isa<ParmVarDecl>(VD))
+    return false;
+  // Local non-static variable in a function body (not a global/TU var).
+  if (!isa<FunctionDecl>(VD->getDeclContext()) || !VD->hasLocalStorage())
+    return false;
+  // Direct non-pointer value type: reject pointer/array/typedef wrappers.
+  RecordDecl *Direct = getDirectRecordDecl(VD->getType());
+  if (Direct == nullptr ||
+      Direct->getNameAsString() != RD->getNameAsString())
+    return false;
+  if (AM.isStackFrameVarDecl(VD))
+    return true;
+  llvm::StringRef RecName(RD->getName());
+  return RecName == "stack_frame" || RecName.ends_with("_stack_frame");
 }
 
 void ASTManager::print(DeclPrinter &Printer, bool FilterUnusedDefinitions) {
@@ -695,8 +716,15 @@ void ASTManager::print(DeclPrinter &Printer, bool FilterUnusedDefinitions) {
         std::map<std::string, std::string> FieldParent;
         for (auto &Ent : DefByName) {
           const std::string &Name = Ent.first;
-          if (!isAutoAnonRecordName(Name))
-            continue;
+          const bool AutoAnon = isAutoAnonRecordName(Name);
+          if (!AutoAnon) {
+            // Named records are only eligible as semantic stack-frame locals;
+            // nested named records are not propagated through FieldParent.
+            auto It = Counter.Uses.find(Name);
+            if (It == Counter.Uses.end() ||
+                !isNamedStackFrameInlineRecord(Ent.second, It->second, *this))
+              continue;
+          }
           if (Counter.TypedefTargets.count(Name) != 0)
             continue;
           auto It = Counter.Uses.find(Name);
@@ -706,7 +734,8 @@ void ASTManager::print(DeclPrinter &Printer, bool FilterUnusedDefinitions) {
             continue;
           if (It->second.Host == RecordHostKind::Var)
             InlineAnonRecords[Name] = Ent.second;
-          else if (It->second.Host == RecordHostKind::Field)
+          else if (AutoAnon &&
+                   It->second.Host == RecordHostKind::Field)
             FieldParent[Name] = It->second.ParentRecordName;
         }
         bool Changed = true;

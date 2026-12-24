@@ -7,6 +7,7 @@
 #include <clang/AST/DeclTemplate.h>
 #include <clang/AST/Type.h>
 #include <llvm/Support/raw_ostream.h>
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <set>
@@ -16,6 +17,24 @@ namespace notdec::llvm2c {
 
 using namespace clang;
 class ClangTypeResult;
+
+// Auto-generated layout record names (struct_<n>/union_<n>/Us_<n>) are
+// printed without a tag when inlined. User-renamed records keep their
+// semantic tag name instead, e.g. `struct main_stack_frame { ... } stack;`.
+inline bool isAutoAnonRecordName(const std::string &Name) {
+  auto AllDigits = [](const std::string &S) {
+    return !S.empty() &&
+           std::all_of(S.begin(), S.end(),
+                       [](unsigned char C) { return C >= '0' && C <= '9'; });
+  };
+  if (Name.rfind("struct_", 0) == 0)
+    return AllDigits(Name.substr(7));
+  if (Name.rfind("union_", 0) == 0)
+    return AllDigits(Name.substr(6));
+  if (Name.rfind("Us_", 0) == 0)
+    return AllDigits(Name.substr(3));
+  return false;
+}
 
 // If QT, after peeling only sugar that does not change how the type is
 // written (paren/adjusted/attributed/etc.), is exactly a RecordType,
@@ -71,7 +90,8 @@ class DeclPrinter : public DeclVisitor<DeclPrinter> {
   MyPrintingPolicy MyPolicy;
   std::shared_ptr<ClangTypeResult> CT;
   // B3b: records (by name) whose sole use is a direct var/field host and
-  // which are printed inline as anonymous `struct { ... }` at that host.
+  // which are printed inline at that host (auto-named records as
+  // `struct { ... }`, semantic stack-frame names as `struct <Name> { ... }`).
   // The map values are the complete definitions to print. Set by
   // ASTManager::print via setInlineAnonRecords before printing.
   std::map<std::string, clang::RecordDecl *> InlineAnonRecords;
@@ -121,8 +141,9 @@ public:
   std::shared_ptr<ClangTypeResult> getClangTypeResult() const { return CT; }
   std::optional<std::string>
   getForcedFieldTypeString(clang::FieldDecl *D) const;
-  // Print `struct { ... }` / `union { ... }` (no tag name) for a complete
-  // definition, recursively inlining nested inline-anon fields.
+  // Print a complete definition recursively inlining nested inline-anon
+  // fields. Auto-generated names print without a tag (`struct { ... }`);
+  // user-renamed stack-frame records keep their semantic tag name.
   void printAnonymousRecordDecl(clang::RecordDecl *Def);
 
   void printDeclComments(Decl *D);

@@ -221,6 +221,15 @@ void CFGBuilder::visitAllocaInst(llvm::AllocaInst &I) {
     clang::VarDecl *VD = clang::VarDecl::Create(
         Ctx, FCtx.getFunctionDecl(), clang::SourceLocation(),
         clang::SourceLocation(), II, VDTy, nullptr, clang::SC_None);
+    // Preserve the LLVM stack-frame provenance explicitly: later interactive
+    // renaming may give this local a default name (`buf0`) and the record a
+    // user semantic name (`alloc_buffer_frame`), so name heuristics cannot be
+    // trusted.  The original alloca name is still available here.
+    llvm::StringRef AllocaName = I.getName();
+    if (AllocaName.starts_with("notdec_stack") ||
+        AllocaName.starts_with("frame") || AllocaName == "stack") {
+      FCtx.getSAContext().getASTManager().markStackFrameVarDecl(VD);
+    }
 
     // Create a decl statement.
     clang::DeclStmt *DS = new (Ctx)
