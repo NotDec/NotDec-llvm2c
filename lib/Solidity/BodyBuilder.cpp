@@ -6092,6 +6092,10 @@ Statement BodyBuilder::formatRevertStatement(const llvm::Instruction &I,
             Arg = toWord(std::move(Arg));
           } else {
             Arg = toWord(std::move(Arg));
+            if (Type == "bytes32" || Type == "uint8") {
+              Arg = makeExpr(CallExpr{
+                  makeExpr(IdentifierExpr{"uint256"}), {std::move(Arg)}, {}});
+            }
             Arg = makeExpr(CallExpr{
                 makeExpr(IdentifierExpr{Type.str()}), {std::move(Arg)}, {}});
           }
