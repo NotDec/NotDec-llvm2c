@@ -285,31 +285,6 @@ std::optional<std::string> singleSignedReturnType(const llvm::Function &F) {
   return SignedType;
 }
 
-// Signed EVM arithmetic is not rendered in helper bodies yet: the backend
-// prints evm_signextend / evm_sdiv / evm_smod / evm_sar results as intN(...)
-// expressions, which do not match the uint256 helper signature.  A helper
-// containing one is skipped and its call sites stay unresolved.
-bool hasUnsupportedSignedMath(const llvm::Function &F) {
-  for (const llvm::BasicBlock &BB : F) {
-    for (const llvm::Instruction &I : BB) {
-      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
-      if (Call == nullptr) {
-        continue;
-      }
-      const llvm::Function *Callee = Call->getCalledFunction();
-      if (Callee == nullptr) {
-        continue;
-      }
-      llvm::StringRef Name = Callee->getName();
-      if (Name == "evm_signextend" || Name == "evm_sdiv" ||
-          Name == "evm_smod" || Name == "evm_sar") {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 } // namespace
 
 SourceUnit Reader::read(const llvm::Module &M,
@@ -869,9 +844,6 @@ bool Reader::isHelperRenderCandidate(const llvm::Function &F) {
   // public__notdec_solidity_selector_inline.body.
   if (F.isDeclaration() || F.getName().starts_with("public_") ||
       !F.hasInternalLinkage()) {
-    return false;
-  }
-  if (hasUnsupportedSignedMath(F)) {
     return false;
   }
   constexpr unsigned kRuntimeArgs = 4;
