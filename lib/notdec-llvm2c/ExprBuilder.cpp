@@ -262,7 +262,10 @@ clang::Expr *ExprBuilder::visitInitializer(llvm::Value *Val, llvm::User *User,
 
 clang::Expr *ExprBuilder::getUndef(clang::QualType Ty) {
   if (Ty->isIntegerType()) {
-    auto Size = Ctx.getTypeSize(Ty);
+    unsigned Size = Ty->isBooleanType()
+                        ? 1
+                        : (Ty->isBitIntType() ? Ctx.getIntWidth(Ty)
+                                              : Ctx.getTypeSize(Ty));
     auto Target = SCtx.getIntrinsic("llvm_undef_i" + std::to_string(Size));
     assert(Target != nullptr);
     return clang::CallExpr::Create(Ctx, makeDeclRefExpr(Target), {}, Ty,

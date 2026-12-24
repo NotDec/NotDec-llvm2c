@@ -8,11 +8,15 @@
 // 测试打印出的所有表达式还会拼入完整 C 函数，用仓库本地 LLVM 22
 // clang -fsyntax-only 验证零语法错误。
 
+#include "notdec-llvm2c/Interface.h"
 #include "notdec-llvm2c/ASTPrinter/StmtPrinter.h"
 #include "notdec-llvm2c/Utils.h"
 
 #include <cassert>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,11 +31,21 @@
 #include <clang/Frontend/ASTUnit.h>
 #include <clang/Frontend/PCHContainerOperations.h>
 #include <clang/Tooling/Tooling.h>
+#include <llvm/Analysis/CGSCCPassManager.h>
+#include <llvm/Analysis/LoopAnalysisManager.h>
+#include <llvm/AsmParser/Parser.h>
 #include <llvm/ADT/StringMap.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/PassManager.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Program.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/TargetParser/Triple.h>
 
 namespace {
 
@@ -191,6 +205,60 @@ bool runClangSyntaxOnly(const std::string &Code, std::string &Diags) {
   llvm::sys::fs::remove(CPath);
   llvm::sys::fs::remove(LogPath);
   return RC == 0 && !contains(Diags, "error:");
+}
+
+bool decompileIRToC(const std::string &IR, std::string &OutC) {
+  llvm::LLVMContext Ctx;
+  llvm::SMDiagnostic Err;
+  std::unique_ptr<llvm::MemoryBuffer> Buf =
+      llvm::MemoryBuffer::getMemBuffer(IR, "undef-wide-test.ll");
+  std::unique_ptr<llvm::Module> M = llvm::parseAssembly(*Buf, Err, Ctx);
+  if (!M) {
+    Err.print("ptr-float-cast-test", llvm::errs());
+    return false;
+  }
+  M->setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M->setDataLayout("e-p:64:64");
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  if (llvm::verifyModule(*M, &llvm::errs())) {
+    llvm::errs() << "input undef IR does not verify\n";
+    return false;
+  }
+
+  llvm::SmallString<128> CPath;
+  if (auto EC = llvm::sys::fs::createTemporaryFile(
+          "undef-wide-test", ".c", CPath)) {
+    llvm::errs() << "create temp C failed: " << EC.message() << "\n";
+    return false;
+  }
+  {
+    std::error_code EC;
+    llvm::raw_fd_ostream Out(CPath, EC);
+    if (EC) {
+      llvm::errs() << "open temp C failed: " << EC.message() << "\n";
+      llvm::sys::fs::remove(CPath);
+      return false;
+    }
+    llvm2c::Options Opts;
+    Opts.structurer = "structured-phoenix";
+    llvm2c::decompileModule(*M, MAM, Out, std::move(Opts), nullptr);
+    Out.flush();
+  }
+  std::ifstream In(CPath.str().str());
+  OutC.assign((std::istreambuf_iterator<char>(In)),
+              std::istreambuf_iterator<char>());
+  llvm::sys::fs::remove(CPath);
+  return true;
 }
 
 } // namespace
@@ -425,6 +493,46 @@ double __ptr_float_cast_check(struct S *p, void *vp, char *cp, double d,
         SyntaxOK);
   checkNotContains("clang diagnostics contain no errors", ClangDiags,
                    "error:");
+
+  // f) undef 宽整数/扩展浮点：i1/i80/i128/x86_fp80 不得触发
+  // "unsupported type name!" 断言崩溃，且生成对应 llvm_undef_* 调用。
+  {
+    const char *UndefIR = R"(
+define i80 @undef_i80() {
+entry:
+  %v = freeze i80 undef
+  ret i80 %v
+}
+
+define i128 @undef_i128() {
+entry:
+  ret i128 undef
+}
+
+define i1 @undef_i1() {
+entry:
+  ret i1 undef
+}
+
+define x86_fp80 @undef_f80() {
+entry:
+  ret x86_fp80 undef
+}
+)";
+    std::string UndefC;
+    bool DecompileOK = decompileIRToC(UndefIR, UndefC);
+    check("f0: undef wide IR lowers without crash", DecompileOK);
+    if (DecompileOK) {
+      checkContains("f1: i80 undef uses llvm_undef_i80", UndefC,
+                    "llvm_undef_i80");
+      checkContains("f2: i128 undef uses llvm_undef_i128", UndefC,
+                    "llvm_undef_i128");
+      checkContains("f3: i1 undef uses llvm_undef_i1", UndefC,
+                    "llvm_undef_i1");
+      checkContains("f4: x86_fp80 undef uses llvm_undef_f128", UndefC,
+                    "llvm_undef_f128");
+    }
+  }
 
   llvm::errs() << "ptr-float-cast-test: " << Passed << " checks passed\n";
   return 0;

@@ -11,6 +11,7 @@
 #include <clang/Analysis/CFG.h>
 #include <clang/Basic/TargetInfo.h>
 #include <clang/Basic/TokenKinds.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
@@ -221,6 +222,26 @@ static QualType getSimpleTypeFromIRName(clang::ASTContext &Ctx,
     return Ctx.FloatTy;
   } else if (suffix == "f64") {
     return Ctx.DoubleTy;
+  } else if (suffix == "f80" || suffix == "f96" || suffix == "f128") {
+    return Ctx.LongDoubleTy;
+  }
+  if (suffix.size() >= 2 && suffix[0] == 'i') {
+    unsigned Bits = 0;
+    if (suffix[1] >= '0' && suffix[1] <= '9' &&
+        llvm::to_integer(llvm::StringRef(suffix).drop_front(1), Bits, 10) &&
+        Bits > 0 && Bits <= llvm::IntegerType::MAX_INT_BITS) {
+      if (Bits == 1) {
+        return Ctx.BoolTy;
+      }
+      if (Bits == 8 || Bits == 16 || Bits == 32 || Bits == 64) {
+        return Ctx.getIntTypeForBitwidth(Bits, Signed);
+      }
+      if (Bits == 128) {
+        QualType T = Signed ? Ctx.Int128Ty : Ctx.UnsignedInt128Ty;
+        return T.isNull() ? Ctx.getBitIntType(!Signed, 128) : T;
+      }
+      return Ctx.getBitIntType(!Signed, Bits);
+    }
   }
   assert(false && "unsupported type name!");
 }
