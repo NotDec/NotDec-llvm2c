@@ -1496,9 +1496,7 @@ bool isPureArithmeticMaterializationCall(const llvm::CallBase &Call) {
   llvm::StringRef Name = Callee->getName();
   return Name == "evm_shl" || Name == "evm_shr" || Name == "evm_sar" ||
          Name == "evm_add" || Name == "evm_sub" || Name == "evm_mul" ||
-         Name == "evm_div" || Name == "evm_sdiv" || Name == "evm_mod" ||
-         Name == "evm_smod" || Name == "evm_and" || Name == "evm_or" ||
-         Name == "evm_xor" || Name == "evm_exp" ||
+         Name == "evm_and" || Name == "evm_or" || Name == "evm_xor" ||
          Name == "evm_signextend" || Name == "evm_byte" ||
          Name == "llvm.usub.sat.i256" || Name == "llvm.umin.i256" ||
          Name == "llvm.umax.i256" || Name == "llvm.smin.i256" ||
@@ -4602,8 +4600,18 @@ Block BodyBuilder::readBody(const llvm::Function &F,
       if (!I.getType()->isIntegerTy(256) || hasRewriteHiddenMetadata(I)) {
         return false;
       }
-      if (llvm::isa<llvm::BinaryOperator>(I) ||
-          llvm::isa<llvm::SelectInst>(I) || llvm::isa<llvm::CastInst>(I)) {
+      if (const auto *BinOp = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+        switch (BinOp->getOpcode()) {
+        case llvm::Instruction::UDiv:
+        case llvm::Instruction::SDiv:
+        case llvm::Instruction::URem:
+        case llvm::Instruction::SRem:
+          return false;
+        default:
+          return true;
+        }
+      }
+      if (llvm::isa<llvm::SelectInst>(I) || llvm::isa<llvm::CastInst>(I)) {
         return true;
       }
       if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
