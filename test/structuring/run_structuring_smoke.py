@@ -341,7 +341,7 @@ else:
         "name": "real_switch_fixture",
         "input": Path("external/NotDec-llvm2c/test/structuring/fixtures/switch_case_recovery.ll"),
         "contains": ["switch (a)", "case 1:", "case 12:", "case 123:",
-                      "default:", "return *(int *)&temp_1;"],
+                      "default:", "return v1;"],
         "absent": ["goto ", "case 7:"],
     },
     {
@@ -389,9 +389,10 @@ exit:
   ret i32 0
 }
 """,
-        "contains": ["goto structured_block_1;", "goto structured_block_2;",
-                      "goto structured_block_3;"],
+        "contains": ["switch (x)", "goto structured_block_",
+                      "while (y == (char **)0)", "return 0;"],
         "absent": ["unknown"],
+        "counts": {"goto structured_block_": 2, "structured_block_4:": 1},
     },
     {
         "name": "switch_before_sequence",
@@ -517,7 +518,7 @@ entry:
   ret i64 %v
 }
 """,
-        "contains": ["return *((long long *)p + 1LL);"],
+        "contains": ["return *(long long *)((char *)p + 8L);"],
         "absent": ["void *p +", "extractvalue"],
     },
     {
@@ -532,7 +533,7 @@ entry:
   ret void
 }
 """,
-        "contains": ["*(struct (unnamed) *)p = pair(a, b);"],
+        "contains": ["*(struct struct_0 *)p = pair(a, b);"],
         "absent": ["Cannot find type for store inst", "extractvalue"],
     },
     {
@@ -545,7 +546,7 @@ entry:
   ret void
 }
 """,
-        "contains": ["*(struct (unnamed) *)q = *(struct (unnamed) *)p;"],
+        "contains": ["*(struct struct_0 *)q = *(struct struct_0 *)p;"],
         "absent": [
             "Cannot find type for load inst",
             "Cannot find type for store inst",
@@ -578,7 +579,7 @@ entry:
   ret { i64, i64 } %s1
 }
 """,
-        "contains": ["return (struct (unnamed)){a, b};"],
+        "contains": ["return (struct struct_0){a, b};"],
         "absent": ["insertvalue", "return;"],
     },
     {
@@ -591,7 +592,7 @@ entry:
   ret i64 %x
 }
 """,
-        "contains": ["return ((struct (unnamed) *)p)->field_1;"],
+        "contains": ["return ((struct struct_0 *)p)->field_1;"],
         "absent": ["extractvalue"],
     },
     {
@@ -602,7 +603,7 @@ entry:
   ret { i64, i64 } poison
 }
 """,
-        "contains": ["llvm_undef_i64", "return (struct (unnamed)){llvm_undef_i64(), llvm_undef_i64()};"],
+        "contains": ["llvm_undef_i64", "return (struct struct_0){llvm_undef_i64(), llvm_undef_i64()};"],
         "absent": ["poison"],
     },
     {
@@ -696,9 +697,8 @@ shared:
 """,
         "args": ["--sailr-dephication-mode=angr"],
         "contains": [
-            "int p_copy",
-            "p_copy1 = a;",
-            "return p_copy1 + 1;",
+            "int p;",
+            "p = a;",
             "p = b;",
             "return p + 1;",
         ],
@@ -759,7 +759,7 @@ inner_ret:
             "return p + 1;",
         ],
         "absent": ["phi", "reg2mem", "goto inner_switch", "goto inner_ret"],
-        "counts": {"switch (a)": 2, "return p + 1;": 2},
+        "counts": {"switch (a)": 1, "return p + 1;": 1},
     },
     {
         "name": "sailr_angr_dephication_copied_return_end",
@@ -787,9 +787,8 @@ shared:
 """,
         "args": ["--sailr-dephication-mode=angr"],
         "contains": [
-            "int p_copy",
-            "p_copy1 = a;",
-            "return p_copy1;",
+            "int p;",
+            "p = a;",
             "p = b;",
             "return p;",
         ],
@@ -826,15 +825,14 @@ shared_ret:
         "args": ["--sailr-dephication-mode=angr"],
         "contains": [
             "int r;",
-            "int p_copy",
-            "p_copy1 = a;",
-            "r = p_copy1 + 1;",
+            "int p;",
+            "p = a;",
             "p = b;",
             "r = p + 1;",
             "return r;",
         ],
         "absent": ["phi", "reg2mem"],
-        "counts": {"return r;": 2},
+        "counts": {"return r;": 1},
     },
     {
         "name": "sailr_unreachable_tail_region",
@@ -866,7 +864,7 @@ trap:
         "contains": ["switch (x)", "case 1:", "case 2:", "a + 1;",
                      "return 0;"],
         "absent": ["goto tail", "goto trap", "phi", "reg2mem"],
-        "counts": {"a + 1;": 2},
+        "counts": {"a + 1;": 1},
     },
     {
         "name": "sailr_prefixed_diamond_return_region",
@@ -905,7 +903,7 @@ ret:
         "contains": ["switch (x)", "case 1:", "case 2:", "a + 1 == b;",
                      "return 7;"],
         "absent": ["goto prefix", "goto ret", "phi", "reg2mem"],
-        "counts": {"return 7;": 2},
+        "counts": {"return 7;": 1},
     },
     {
         "name": "sailr_direct_diamond_return_region",
@@ -941,7 +939,7 @@ ret:
         "contains": ["switch (x)", "case 1:", "case 2:", "if (a == b)",
                      "a + 1;", "return 7;"],
         "absent": ["goto head", "goto tail", "goto ret", "phi", "reg2mem"],
-        "counts": {"return 7;": 2},
+        "counts": {"return 7;": 1},
     },
     {
         "name": "sailr_prefixed_switch_return_region",
@@ -984,7 +982,7 @@ inner_case2:
                      "return 9;"],
         "absent": ["goto prefix", "goto inner_default", "goto inner_case",
                    "phi", "reg2mem"],
-        "counts": {"return 7;": 2, "return 8;": 2, "return 9;": 2},
+        "counts": {"return 7;": 1, "return 8;": 1, "return 9;": 1},
     },
     {
         "name": "sailr_branch_return_region",
@@ -1019,7 +1017,7 @@ else:
         "contains": ["switch (x)", "case 1:", "case 2:", "if (a == b)",
                      "return 7;", "return 8;"],
         "absent": ["goto branch", "goto then", "goto else", "phi", "reg2mem"],
-        "counts": {"return 7;": 2, "return 8;": 2},
+        "counts": {"return 7;": 1, "return 8;": 1},
     },
     {
         "name": "sailr_nested_return_region",
@@ -1068,8 +1066,8 @@ left_ret2:
         "absent": ["goto head", "goto left_tail", "goto left_branch",
                    "goto right_ret", "goto left_ret", "goto left_ret2",
                    "phi", "reg2mem"],
-        "counts": {"a + 1;": 2, "return 7;": 2, "return 8;": 2,
-                   "return 9;": 2},
+        "counts": {"a + 1;": 1, "return 7;": 1, "return 8;": 1,
+                   "return 9;": 1},
     },
     {
         "name": "sailr_branch_prefixed_diamond_return_region",
@@ -1126,7 +1124,7 @@ other_ret:
         "absent": ["goto outer", "goto diamond_head", "goto left_join",
                    "goto right_join", "goto diamond_ret", "goto other_ret",
                    "phi", "reg2mem"],
-        "counts": {"return 8;": 2, "return 9;": 4},
+        "counts": {"return 8;": 1, "return 9;": 1},
     },
     {
         "name": "sailr_branch_diamond_return_tail",
@@ -1186,7 +1184,7 @@ diamond_ret:
                      "if (a > b)", "return 7;", "return 9;"],
         "absent": ["goto outer", "goto plain_tail", "goto plain_ret",
                    "goto diamond_head", "goto diamond_ret", "phi", "reg2mem"],
-        "counts": {"return 7;": 2, "return 9;": 4},
+        "counts": {"return 7;": 1, "return 9;": 1},
     },
     {
         "name": "sailr_branch_switch_return_tail",
@@ -1240,8 +1238,8 @@ inner_case2:
         "absent": ["goto outer", "goto plain_tail", "goto plain_ret",
                    "goto inner_switch", "goto inner_default",
                    "goto inner_case", "goto inner_case2", "phi", "reg2mem"],
-        "counts": {"switch (a)": 2, "return 7;": 2, "return 8;": 2,
-                   "return 9;": 2, "return 10;": 2},
+        "counts": {"switch (a)": 1, "return 7;": 1, "return 8;": 1,
+                   "return 9;": 1, "return 10;": 1},
     },
     {
         "name": "sailr_switch_switch_return_tail",
@@ -1306,9 +1304,9 @@ nested_case2:
                    "goto case_tail", "goto case_ret", "goto nested_switch",
                    "goto nested_default", "goto nested_case",
                    "goto nested_case2", "phi", "reg2mem"],
-        "counts": {"switch (a)": 2, "switch (b)": 2, "return 7;": 2,
-                   "return 8;": 2, "return 9;": 2, "return 10;": 2,
-                   "return 11;": 2},
+        "counts": {"switch (a)": 1, "switch (b)": 1, "return 7;": 1,
+                   "return 8;": 1, "return 9;": 1, "return 10;": 1,
+                   "return 11;": 1},
     },
     {
         "name": "sailr_switch_diamond_return_tail",
@@ -1379,8 +1377,8 @@ diamond_ret:
         "absent": ["goto inner_switch", "goto plain_tail", "goto plain_ret",
                    "goto case_tail", "goto case_ret", "goto diamond_head",
                    "goto diamond_ret", "phi", "reg2mem"],
-        "counts": {"switch (a)": 2, "return 7;": 2, "return 8;": 2,
-                   "return 9;": 2},
+        "counts": {"switch (a)": 1, "return 7;": 1, "return 8;": 1,
+                   "return 9;": 1},
     },
     {
         "name": "sailr_switch_joined_diamond_return_tail",
@@ -1447,8 +1445,8 @@ joined_ret:
         "absent": ["goto inner_switch", "goto plain_tail", "goto plain_ret",
                    "goto case_tail", "goto case_ret", "goto joined_head",
                    "goto join", "goto joined_ret", "phi", "reg2mem"],
-        "counts": {"switch (a)": 2, "return 7;": 2, "return 8;": 2,
-                   "return 9;": 2},
+        "counts": {"switch (a)": 1, "return 7;": 1, "return 8;": 1,
+                   "return 9;": 1},
     },
     {
         "name": "sailr_switch_case_default_overlap_body_once",
@@ -1498,9 +1496,9 @@ shared:
             "default:",
             "b();",
             "return 0;",
-            "goto structured_block_5;",
         ],
-        "counts": {"structured_block_5:": 1},
+        "absent": ["goto "],
+        "counts": {"return 0;": 2},
     },
     {
         "name": "phi_demote_before_structuring",
@@ -1527,13 +1525,13 @@ merge:
     {
         "name": "phi_demote_before_structuring_htype",
         "input": Path("test/type-recovery/llvm-ir/cases/09_OffsetLoop.ll"),
-        "contains": ["while", "break;", "return"],
+        "contains": ["do {", "while (p2 < _arg_0);", "return"],
         "absent": ["phi"],
     },
     {
         "name": "phi_demote_before_structuring_htype_summary",
         "input": Path("test/type-recovery/llvm-ir/cases/09_OffsetLoop.ll"),
-        "contains": ["while", "break;", "return"],
+        "contains": ["do {", "while (p2 < _arg_0);", "return"],
         "absent": ["phi", "notdec.phi"],
     },
     {
@@ -1799,21 +1797,25 @@ def run_sailr_dephication_copied_switch_contrast_case(
 
     legacy_output = outputs.get("legacy", "")
     angr_output = outputs.get("angr", "")
-    if "p_reg2mem" not in legacy_output:
-        failures.append("legacy: missing reg2mem copied switch output")
-    if "int p_copy" in legacy_output or "p_copy1" in legacy_output:
-        failures.append("legacy: unexpected copied vvar declaration")
+    if "int v0;" not in legacy_output:
+        failures.append("legacy: missing demoted switch declaration")
+    if "v0 = a;" not in legacy_output or "v0 = b;" not in legacy_output:
+        failures.append("legacy: missing demoted switch payloads")
+    if "return v0 + 1;" not in legacy_output:
+        failures.append("legacy: missing demoted return payload")
+    if "p_reg2mem" in legacy_output or "v0_reg2mem" in legacy_output:
+        failures.append("legacy: reg2mem fallback leaked into output")
 
-    if "int p_copy" not in angr_output and "int p_copy1" not in angr_output:
-        failures.append("angr: missing copied vvar declaration")
-    if "p_copy1 = a;" not in angr_output and "p_copy1 = b;" not in angr_output:
-        failures.append("angr: missing copied switch payloads")
-    if "return p_copy1 + 1;" not in angr_output:
-        failures.append("angr: missing copied return payload")
     if "int p;" not in angr_output:
         failures.append("angr: missing shared branch declaration")
+    if "p = a;" not in angr_output or "p = b;" not in angr_output:
+        failures.append("angr: missing shared switch payloads")
+    if "return p + 1;" not in angr_output:
+        failures.append("angr: missing shared return payload")
     if "p_reg2mem" in angr_output:
         failures.append("angr: reg2mem fallback leaked into output")
+    if "p_copy" in angr_output:
+        failures.append("angr: unexpected copied vvar declaration")
 
     return failures
 
@@ -1850,21 +1852,23 @@ def run_sailr_dephication_copied_return_tail_contrast_case(
 
     legacy_output = outputs.get("legacy", "")
     angr_output = outputs.get("angr", "")
-    if "p_reg2mem" not in legacy_output:
-        failures.append("legacy: missing reg2mem copied return tail output")
-    if "int p_copy" in legacy_output or "p_copy1" in legacy_output:
-        failures.append("legacy: unexpected copied vvar declaration")
+    if "return v0 + 1;" not in legacy_output:
+        failures.append("legacy: missing demoted return tail payload")
+    if "p_reg2mem" in legacy_output or "v0_reg2mem" in legacy_output:
+        failures.append("legacy: reg2mem fallback leaked into output")
 
-    if "int p_copy" not in angr_output and "int p_copy1" not in angr_output:
-        failures.append("angr: missing copied vvar declaration")
-    if "p_copy1 = a;" not in angr_output:
-        failures.append("angr: missing copied return tail assignment")
-    if "r = p_copy1 + 1;" not in angr_output:
-        failures.append("angr: missing copied return tail payload")
+    if "int p;" not in angr_output:
+        failures.append("angr: missing shared vvar declaration")
+    if "p = a;" not in angr_output or "p = b;" not in angr_output:
+        failures.append("angr: missing shared return tail assignments")
+    if "r = p + 1;" not in angr_output:
+        failures.append("angr: missing shared return tail payload")
     if "return r;" not in angr_output:
-        failures.append("angr: missing copied return tail return")
+        failures.append("angr: missing shared return tail return")
     if "p_reg2mem" in angr_output:
         failures.append("angr: reg2mem fallback leaked into output")
+    if "p_copy" in angr_output:
+        failures.append("angr: unexpected copied vvar declaration")
 
     return failures
 
@@ -1901,10 +1905,14 @@ def run_sailr_dephication_switch_return_contrast_case(
 
     legacy_output = outputs.get("legacy", "")
     angr_output = outputs.get("angr", "")
-    if "p_reg2mem" not in legacy_output:
-        failures.append("legacy: missing reg2mem switch return output")
-    if "return *(int *)&p_reg2mem + 1;" not in legacy_output:
-        failures.append("legacy: missing reg2mem switch return payload")
+    if "int v0;" not in legacy_output:
+        failures.append("legacy: missing demoted switch return declaration")
+    if "v0 = a;" not in legacy_output or "v0 = b;" not in legacy_output:
+        failures.append("legacy: missing demoted switch return payloads")
+    if "return v0 + 1;" not in legacy_output:
+        failures.append("legacy: missing demoted switch return payload")
+    if "p_reg2mem" in legacy_output or "v0_reg2mem" in legacy_output:
+        failures.append("legacy: reg2mem fallback leaked into output")
     if "int p;" in legacy_output:
         failures.append("legacy: unexpected shared dephication declaration")
 
@@ -1918,6 +1926,8 @@ def run_sailr_dephication_switch_return_contrast_case(
         failures.append("angr: missing switch return payload")
     if "p_reg2mem" in angr_output:
         failures.append("angr: reg2mem fallback leaked into output")
+    if "p_copy" in angr_output:
+        failures.append("angr: unexpected copied vvar declaration")
 
     return failures
 

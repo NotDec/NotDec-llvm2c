@@ -1970,6 +1970,42 @@ void testSwitchReusedEntryRewriterSplitsCaseDefaultOverlap() {
   assert(Entry != nullptr);
   assert(Entry->Successors == std::vector<BlockId>{30});
 }
+void testSwitchReusedEntryRewriterCopiesTerminalReusedEntry() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {20, 1}));
+  Cfg.addBlock(switchBlock(2, {1, 1}));
+  Cfg.addBlock(block(20, {}));
+
+  CFGBlock Entry;
+  Entry.Id = 1;
+  Entry.Terminator = TerminatorKind::Return;
+  Entry.Statements.push_back({22});
+  Cfg.addBlock(std::move(Entry));
+
+  TestSwitchReusedEntryRewriter Pass(
+      SwitchReusedEntryRewriter::defaultOptions());
+  StructuringEvaluation Current;
+  bool Changed = Pass.runOnGraph(Cfg, Current);
+
+  assert(Changed);
+  const CFGBlock *Switch0 = Cfg.getBlock(0);
+  const CFGBlock *Switch2 = Cfg.getBlock(2);
+  const CFGBlock *Original = Cfg.getBlock(1);
+  assert(Switch0 != nullptr && Switch2 != nullptr && Original != nullptr);
+  assert(Original->Terminator == TerminatorKind::Return);
+  assert(hasSinglePayload(Original->Statements, 22));
+  assert(Switch0->Cases.front().Target == 1);
+
+  assert(Switch2->Successors.front() != 1);
+  assert(Switch2->Cases.front().Target != 1);
+  assert(Switch2->Successors.front() == Switch2->Cases.front().Target);
+  const CFGBlock *Copy = Cfg.getBlock(Switch2->Cases.front().Target);
+  assert(Copy != nullptr);
+  assert(Copy->Origin == CFGBlockOrigin::Copied);
+  assert(Copy->SourceBlock == 1);
+  assert(Copy->Terminator == TerminatorKind::Return);
+  assert(hasSinglePayload(Copy->Statements, 22));
+}
 void testSwitchReusedEntryRewriterRequiresRealCaseEdge() {
   StructuredCFG Cfg;
   CFGBlock Switch0 = switchBlock(0, {2, 1});

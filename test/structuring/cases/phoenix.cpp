@@ -39,6 +39,51 @@ void testPhoenixStructurerRendersElseIfScope() {
   assert(FoundThen);
   assert(FoundElse);
 }
+void testPhoenixAcyclicChildFollowFallsThroughWithoutGoto() {
+  // Nested if-chain with several shared tails and terminal exits.  Acyclic
+  // child regions are structured bottom-up; each child's single structured
+  // root must fall through to its follow block instead of emitting an explicit
+  // goto to the external placeholder at every region boundary.
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {2, 1}));
+  Cfg.addBlock(block(1, {}));
+  Cfg.addBlock(branchBlock(2, {4, 18}));
+  Cfg.addBlock(branchBlock(4, {13, 5}));
+  Cfg.addBlock(branchBlock(5, {12, 6}));
+  Cfg.addBlock(branchBlock(6, {7, 9}));
+  Cfg.addBlock(branchBlock(7, {8, 9}));
+  Cfg.addBlock(branchBlock(8, {10, 9}));
+  Cfg.addBlock(block(9, {12}));
+  Cfg.addBlock(branchBlock(10, {12, 11}));
+  Cfg.addBlock(block(11, {12}));
+  Cfg.addBlock(block(12, {14}));
+  Cfg.addBlock(block(13, {14}));
+  Cfg.addBlock(branchBlock(14, {18, 15}));
+  Cfg.addBlock(branchBlock(15, {17, 16}));
+  Cfg.addBlock(block(16, {}));
+  Cfg.addBlock(block(17, {}));
+  Cfg.addBlock(block(18, {}));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  bool HasAcyclicRegion = false;
+  for (const Region &R : Regions.regions()) {
+    HasAcyclicRegion |= R.Kind == RegionKind::Acyclic;
+  }
+  assert(HasAcyclicRegion);
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  // Raw Phoenix may still virtualize internal shared tails (e.g. block 9), but
+  // the child-region follow blocks (12, 14, 18) must be reached by fallthrough
+  // rather than an explicit goto appended at each region boundary.
+  assert(!treeContainsGotoTarget(Tree, Tree.root(), 12));
+  assert(!treeContainsGotoTarget(Tree, Tree.root(), 14));
+  assert(!treeContainsGotoTarget(Tree, Tree.root(), 18));
+  for (BlockId Id : {0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+                     14, 15, 16, 17, 18}) {
+    assert(treeBlockCount(Tree, Tree.root(), Id) == 1);
+  }
+}
 void testPhoenixFallbackSkipsInternalCollapsedSuccessor() {
   StructuredCFG Cfg;
   Cfg.addBlock(branchBlock(0, {1, 4}));

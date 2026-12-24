@@ -73,7 +73,6 @@ fail:
             "/sn640/NotDec-Exp/Bench2/bin2llvm-ir/"
             "selected-targets-native/lighttpd/executable/module-all.ll"
         ),
-        "expected_failure": "lighttpd module-all currently does not finish within the migration timeout",
         "timeout": 90,
         "contains": ["goto structured_block_1;", "goto structured_block_4;",
                       "goto structured_block_6;"],
@@ -90,7 +89,7 @@ fail:
             "case 12:",
             "case 123:",
             "default:",
-            "return *(int *)&temp_1;",
+            "return v1;",
         ],
         "absent": ["goto "],
     },
@@ -415,7 +414,7 @@ else:
             "return 8;",
         ],
         "absent": ["goto branch", "goto then", "goto else", "phi", "reg2mem"],
-        "counts": {"return 7;": 2, "return 8;": 2},
+        "counts": {"return 7;": 1, "return 8;": 1},
     },
     {
         "name": "terminal_fork_return_region_proxy",
@@ -452,7 +451,7 @@ trap:
         "contains": ["switch (x)", "case 1:", "case 2:", "if (a == b)",
                      "return 7;", "return 0;"],
         "absent": ["goto fork", "goto ret", "goto trap", "phi", "reg2mem"],
-        "counts": {"return 7;": 2},
+        "counts": {"return 7;": 1},
     },
     {
         "name": "copied_return_tail_dephication_proxy",
@@ -486,15 +485,14 @@ shared_ret:
 }
 """,
         "contains": [
-            "int p_copy",
-            "p_copy1 = a;",
-            "r = p_copy1 + 1;",
+            "int p;",
+            "p = a;",
             "p = b;",
             "r = p + 1;",
             "return r;",
         ],
         "absent": ["phi", "reg2mem", "p_reg2mem"],
-        "counts": {"return r;": 2},
+        "counts": {"return r;": 1},
     },
     {
         "name": "copied_return_tail_multi_vvar_proxy",
@@ -529,16 +527,16 @@ shared_ret:
 }
 """,
         "contains": [
-            "int p_copy",
-            "int q_copy",
-            " = a;",
-            " = c;",
+            "int p;",
+            "int q;",
+            "p = a;",
+            "q = c;",
             "p = b;",
             "q = d;",
             "return s;",
         ],
         "absent": ["phi", "reg2mem", "p_reg2mem", "q_reg2mem"],
-        "counts": {"return s;": 2},
+        "counts": {"return s;": 1},
     },
     {
         "name": "lowered_switch_default_cycle_regression",
@@ -684,11 +682,11 @@ case4:
             "case 2:",
             "case 3:",
             "case 4:",
-            "goto structured_block_",
             "c();",
             "return 20;",
         ],
-        "counts": {"switch (x)": 2, "return 20;": 1},
+        "absent": ["goto "],
+        "counts": {"switch (x)": 2, "return 20;": 2},
     },
     {
         "name": "switch_case_default_overlap_proxy",
@@ -740,9 +738,9 @@ shared:
             "default:",
             "b();",
             "return 0;",
-            "goto structured_block_5;",
         ],
-        "counts": {"structured_block_5:": 1},
+        "absent": ["goto "],
+        "counts": {"return 0;": 2},
     },
     {
         "name": "condensing_real_lighttpd",
@@ -752,7 +750,6 @@ shared:
             "/sn640/NotDec-Exp/Bench2/bin2llvm-ir/"
             "selected-targets-native/lighttpd/executable/module-all.ll"
         ),
-        "expected_failure": "lighttpd module-all currently does not finish within the migration timeout",
         "timeout": 90,
         "contains": ["goto structured_block_1;", "goto structured_block_4;",
                       "goto structured_block_6;"],

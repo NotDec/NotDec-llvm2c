@@ -6389,8 +6389,30 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
 
   dumpRegionGraph(Cfg, Graph, *R, "final-overlay");
   std::vector<GraphNodeId> FinalActive = Graph.activeNodes();
-  if (FinalActive.size() == 1) {
-    const MutableRegionNode *Node = Graph.getNode(FinalActive.front());
+  // External placeholders model successors outside this region.  When every
+  // real member was folded into one structured node, that node's root already
+  // represents all paths inside the region; the parent region will place the
+  // external follow node immediately after it.  Falling into the fallback
+  // assembly here would append an explicit goto to that follow block for every
+  // Acyclic child region boundary, even though the structured root already
+  // falls through to it.
+  std::vector<GraphNodeId> NonPlaceholderActive;
+  for (GraphNodeId Id : FinalActive) {
+    const MutableRegionNode *Node = Graph.getNode(Id);
+    if (Node != nullptr && !Node->ExternalPlaceholder) {
+      NonPlaceholderActive.push_back(Id);
+    }
+  }
+  const bool SingleStructuredActive =
+      R->Kind == RegionKind::Acyclic &&
+      NonPlaceholderActive.size() == 1 &&
+      Graph.getNode(NonPlaceholderActive.front()) != nullptr &&
+      Graph.getNode(NonPlaceholderActive.front())->StructuredRoot !=
+          InvalidNodeId;
+  if (FinalActive.size() == 1 || SingleStructuredActive) {
+    const MutableRegionNode *Node =
+        Graph.getNode(FinalActive.size() == 1 ? FinalActive.front()
+                                              : NonPlaceholderActive.front());
     if (Node != nullptr && Node->StructuredRoot != InvalidNodeId) {
       NodeId RootId = wrapNaturalLoopFallback(*R, Node->StructuredRoot, Tree);
       if (!Node->SourceNodes.empty()) {

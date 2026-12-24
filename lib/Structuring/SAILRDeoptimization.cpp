@@ -3411,11 +3411,32 @@ bool SwitchReusedEntryRewriter::runOnGraph(
     }
 
     bool EntryChanged = false;
+    const bool IsTerminalEntry =
+        Entry->Terminator == TerminatorKind::Return ||
+        Entry->Terminator == TerminatorKind::Unreachable;
     for (std::size_t I = 1; I < SwitchPreds.size(); ++I) {
       BlockId Pred = SwitchPreds[I];
       const CFGBlock *PredBlock = Candidate.getBlock(Pred);
       if (PredBlock == nullptr ||
           !switchCaseEdgeReachesBlock(*PredBlock, EntryId)) {
+        continue;
+      }
+
+      if (IsTerminalEntry) {
+        // A synthetic goto to a terminal block is inlined by the C renderer,
+        // which suppresses the direct terminal block rendered in the other
+        // switch branch.  Give each extra switch predecessor its own terminal
+        // copy so both branches keep their return payload, and redirect the
+        // default edge too when it overlaps the reused case entry.
+        LinearRegion Region;
+        Region.Head = EntryId;
+        Region.Blocks = {EntryId};
+        std::vector<BlockId> Copies;
+        if (!copyLinearRegionForPredecessors(Candidate, Region, {Pred},
+                                             Copies)) {
+          continue;
+        }
+        EntryChanged = true;
         continue;
       }
 
