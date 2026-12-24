@@ -5174,6 +5174,118 @@ Statement BodyBuilder::formatRevertStatement(const llvm::Instruction &I,
           makeExpr(LiteralExpr{"false", ""}),
           {makeExpr(LiteralExpr{solidityStringLiteral(*Literal), ""})}});
     }
+    if (std::optional<std::string> LengthStr =
+            getStringMetadata(I, "notdec.solidity_revert.error_string_length")) {
+      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+      std::uint64_t Len = 0;
+      if (Call != nullptr && Call->arg_size() >= 3 &&
+          !llvm::StringRef(*LengthStr).getAsInteger(10, Len) && Len >= 1 &&
+          Len <= 256) {
+        const llvm::Value *OffsetVal = Call->getArgOperand(1);
+        const llvm::Value *BasePtr = nullptr;
+        if (const auto *P2I = llvm::dyn_cast<llvm::PtrToIntInst>(OffsetVal)) {
+          BasePtr = P2I->getOperand(0)->stripPointerCasts();
+        }
+        auto wordValue = [](const llvm::Value *V) -> std::optional<llvm::APInt> {
+          if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+            return CI->getValue().zextOrTrunc(256);
+          }
+          const auto *C = llvm::dyn_cast<llvm::CallBase>(V);
+          if (C == nullptr || C->getCalledFunction() == nullptr ||
+              C->getCalledFunction()->getName() != "evm_shl" ||
+              C->arg_size() != 2) {
+            return std::nullopt;
+          }
+          const auto *Amount = llvm::dyn_cast<llvm::ConstantInt>(C->getArgOperand(0));
+          const auto *Payload = llvm::dyn_cast<llvm::ConstantInt>(C->getArgOperand(1));
+          if (Amount == nullptr || Payload == nullptr ||
+              Amount->getValue().getActiveBits() > 8) {
+            return std::nullopt;
+          }
+          const std::uint64_t Shift = Amount->getValue().getZExtValue();
+          if (Shift > 255) {
+            return std::nullopt;
+          }
+          return Payload->getValue().zextOrTrunc(256).shl(Shift);
+        };
+        auto findStoredWord = [&](unsigned WordIdx) -> std::optional<llvm::APInt> {
+          const std::uint64_t ByteOff = 68 + static_cast<std::uint64_t>(WordIdx) * 32;
+          unsigned Steps = 0;
+          for (const llvm::Instruction *Prev = Call->getPrevNode();
+               Prev != nullptr && Steps < 48; Prev = Prev->getPrevNode(), ++Steps) {
+            const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Prev);
+            if (Store == nullptr ||
+                !Store->getValueOperand()->getType()->isIntegerTy(256)) {
+              continue;
+            }
+            const llvm::Value *Ptr = Store->getPointerOperand()->stripPointerCasts();
+            bool Matched = false;
+            if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr);
+                GEP != nullptr && BasePtr != nullptr &&
+                GEP->getPointerOperand()->stripPointerCasts() == BasePtr &&
+                GEP->getNumIndices() == 1 &&
+                GEP->getSourceElementType()->isIntegerTy(8)) {
+              if (const auto *CI =
+                      llvm::dyn_cast<llvm::ConstantInt>(GEP->getOperand(1));
+                  CI != nullptr && CI->getValue() == ByteOff) {
+                Matched = true;
+              }
+            } else if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr)) {
+              if (const auto *Add =
+                      llvm::dyn_cast<llvm::BinaryOperator>(ITP->getOperand(0));
+                  Add != nullptr && Add->getOpcode() == llvm::Instruction::Add) {
+                for (unsigned K = 0; K < 2; ++K) {
+                  if (Add->getOperand(K) == OffsetVal) {
+                    if (const auto *CI =
+                            llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1 - K));
+                        CI != nullptr && CI->getValue() == ByteOff) {
+                      Matched = true;
+                    }
+                  }
+                }
+              }
+            }
+            if (Matched) {
+              return wordValue(Store->getValueOperand());
+            }
+          }
+          return std::nullopt;
+        };
+        const unsigned NumWords = static_cast<unsigned>((Len + 31) / 32);
+        std::vector<llvm::APInt> Words;
+        Words.reserve(NumWords);
+        bool AllFound = true;
+        for (unsigned W = 0; W < NumWords; ++W) {
+          if (std::optional<llvm::APInt> Word = findStoredWord(W)) {
+            Words.push_back(std::move(*Word));
+          } else {
+            AllFound = false;
+            break;
+          }
+        }
+        if (AllFound) {
+          std::string Text;
+          Text.reserve(static_cast<std::size_t>(Len));
+          bool Valid = true;
+          for (std::uint64_t Pos = 0; Pos < Len; ++Pos) {
+            const unsigned W = static_cast<unsigned>(Pos / 32);
+            const unsigned ByteInWord = static_cast<unsigned>(Pos % 32);
+            const unsigned char C = static_cast<unsigned char>(
+                Words[W].extractBits(8, (31 - ByteInWord) * 8).getZExtValue());
+            if (!((C >= 0x20 && C <= 0x7e) || C == '\t' || C == '\n' || C == '\r')) {
+              Valid = false;
+              break;
+            }
+            Text.push_back(static_cast<char>(C));
+          }
+          if (Valid) {
+            return makeStmt(RequireStatement{
+                makeExpr(LiteralExpr{"false", ""}),
+                {makeExpr(LiteralExpr{solidityStringLiteral(Text), ""})}});
+          }
+        }
+      }
+    }
   }
 
   std::string Comment = Kind.str();
