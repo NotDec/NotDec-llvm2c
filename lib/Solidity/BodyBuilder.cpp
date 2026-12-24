@@ -3465,6 +3465,17 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
       Cast != nullptr && Cast->getSrcTy()->isIntegerTy(1)) {
     return valueExpr(*Cast->getOperand(0), FallbackName);
   }
+  if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(&V)) {
+    const llvm::Value *Operand = Freeze->getOperand(0);
+    const bool OperandIsMaterialized =
+        ActiveMaterializedValues != nullptr &&
+        ActiveMaterializedValues->find(Operand) !=
+            ActiveMaterializedValues->end();
+    if (!Freeze->hasNUsesOrMore(2) ||
+        !llvm::isa<llvm::CallBase>(Operand) || OperandIsMaterialized) {
+      return valueExpr(*Operand, FallbackName);
+    }
+  }
   if (const auto *SExt = llvm::dyn_cast<llvm::SExtInst>(&V);
       SExt != nullptr && SExt->getSrcTy()->isIntegerTy(1)) {
     ExprPtr Cond = valueExpr(*SExt->getOperand(0));
