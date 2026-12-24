@@ -5239,6 +5239,161 @@ Statement BodyBuilder::formatRevertStatement(const llvm::Instruction &I,
           makeExpr(LiteralExpr{"false", ""}),
           {makeExpr(LiteralExpr{solidityStringLiteral(*Literal), ""})}});
     }
+
+    auto extractConstWord256 =
+        [](const llvm::Value *V) -> std::optional<llvm::APInt> {
+      if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+        return CI->getValue().zextOrTrunc(256);
+      }
+      const auto *C = llvm::dyn_cast<llvm::CallBase>(V);
+      if (C == nullptr || C->getCalledFunction() == nullptr ||
+          C->getCalledFunction()->getName() != "evm_shl" ||
+          C->arg_size() != 2) {
+        return std::nullopt;
+      }
+      const auto *Amount = llvm::dyn_cast<llvm::ConstantInt>(C->getArgOperand(0));
+      const auto *Payload = llvm::dyn_cast<llvm::ConstantInt>(C->getArgOperand(1));
+      if (Amount == nullptr || Payload == nullptr ||
+          Amount->getValue().getActiveBits() > 8) {
+        return std::nullopt;
+      }
+      const std::uint64_t Shift = Amount->getValue().getZExtValue();
+      if (Shift > 255) {
+        return std::nullopt;
+      }
+      return Payload->getValue().zextOrTrunc(256).shl(Shift);
+    };
+
+    auto decodeAsciiErrorString =
+        [](const std::vector<llvm::APInt> &Words,
+           std::uint64_t Len) -> std::optional<std::string> {
+      std::string Text;
+      Text.reserve(static_cast<std::size_t>(Len));
+      for (std::uint64_t Pos = 0; Pos < Len; ++Pos) {
+        const unsigned W = static_cast<unsigned>(Pos / 32);
+        if (W >= Words.size()) {
+          return std::nullopt;
+        }
+        const unsigned ByteInWord = static_cast<unsigned>(Pos % 32);
+        const unsigned char C = static_cast<unsigned char>(
+            Words[W].extractBits(8, (31 - ByteInWord) * 8).getZExtValue());
+        if (!((C >= 0x20 && C <= 0x7e) || C == '\t' || C == '\n' ||
+              C == '\r')) {
+          return std::nullopt;
+        }
+        Text.push_back(static_cast<char>(C));
+      }
+      return Text;
+    };
+
+    auto matchMemStoreOffset = [](const llvm::Value *Ptr,
+                                  const llvm::Value *BaseInt,
+                                  const llvm::Value *BasePtr,
+                                  std::uint64_t ByteOff) -> bool {
+      Ptr = Ptr->stripPointerCasts();
+      if (ByteOff == 0) {
+        if (BasePtr != nullptr && Ptr == BasePtr) {
+          return true;
+        }
+        if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr);
+            ITP != nullptr && BaseInt != nullptr &&
+            ITP->getOperand(0) == BaseInt) {
+          return true;
+        }
+      }
+      if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr);
+          GEP != nullptr && BasePtr != nullptr &&
+          GEP->getPointerOperand()->stripPointerCasts() == BasePtr &&
+          GEP->getNumIndices() == 1 &&
+          GEP->getSourceElementType()->isIntegerTy(8)) {
+        if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(GEP->getOperand(1));
+            CI != nullptr && CI->getValue() == ByteOff) {
+          return true;
+        }
+      }
+      if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr);
+          ITP != nullptr && BaseInt != nullptr) {
+        if (const auto *Add =
+                llvm::dyn_cast<llvm::BinaryOperator>(ITP->getOperand(0));
+            Add != nullptr && Add->getOpcode() == llvm::Instruction::Add) {
+          for (unsigned K = 0; K < 2; ++K) {
+            if (Add->getOperand(K) == BaseInt) {
+              if (const auto *CI =
+                      llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1 - K));
+                  CI != nullptr && CI->getValue() == ByteOff) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    auto findStoredConstWord =
+        [&](const llvm::Instruction *Anchor, const llvm::Value *BaseInt,
+            const llvm::Value *BasePtr,
+            std::uint64_t ByteOff) -> std::optional<llvm::APInt> {
+      unsigned Steps = 0;
+      for (const llvm::Instruction *Prev = Anchor->getPrevNode();
+           Prev != nullptr && Steps < 48; Prev = Prev->getPrevNode(), ++Steps) {
+        const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Prev);
+        if (Store == nullptr ||
+            !Store->getValueOperand()->getType()->isIntegerTy(256)) {
+          continue;
+        }
+        if (!matchMemStoreOffset(Store->getPointerOperand(), BaseInt, BasePtr,
+                                 ByteOff)) {
+          continue;
+        }
+        return extractConstWord256(Store->getValueOperand());
+      }
+      return std::nullopt;
+    };
+
+    auto findStoredConstInt =
+        [&](const llvm::Instruction *Anchor, const llvm::Value *BaseInt,
+            const llvm::Value *BasePtr,
+            std::uint64_t ByteOff) -> std::optional<llvm::APInt> {
+      unsigned Steps = 0;
+      for (const llvm::Instruction *Prev = Anchor->getPrevNode();
+           Prev != nullptr && Steps < 48; Prev = Prev->getPrevNode(), ++Steps) {
+        const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Prev);
+        if (Store == nullptr) {
+          continue;
+        }
+        if (!matchMemStoreOffset(Store->getPointerOperand(), BaseInt, BasePtr,
+                                 ByteOff)) {
+          continue;
+        }
+        if (const auto *CI =
+                llvm::dyn_cast<llvm::ConstantInt>(Store->getValueOperand())) {
+          return CI->getValue().zextOrTrunc(256);
+        }
+        return std::nullopt;
+      }
+      return std::nullopt;
+    };
+
+    auto extractDecodedString =
+        [&](const llvm::Instruction *Anchor, const llvm::Value *BaseInt,
+            const llvm::Value *BasePtr,
+            std::uint64_t Len) -> std::optional<std::string> {
+      const unsigned NumWords = static_cast<unsigned>((Len + 31) / 32);
+      std::vector<llvm::APInt> Words;
+      Words.reserve(NumWords);
+      for (unsigned W = 0; W < NumWords; ++W) {
+        const std::uint64_t ByteOff = 68 + static_cast<std::uint64_t>(W) * 32;
+        std::optional<llvm::APInt> Word =
+            findStoredConstWord(Anchor, BaseInt, BasePtr, ByteOff);
+        if (!Word) {
+          return std::nullopt;
+        }
+        Words.push_back(std::move(*Word));
+      }
+      return decodeAsciiErrorString(Words, Len);
+    };
+
     if (std::optional<std::string> LengthStr =
             getStringMetadata(I, "notdec.solidity_revert.error_string_length")) {
       const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
@@ -5251,102 +5406,254 @@ Statement BodyBuilder::formatRevertStatement(const llvm::Instruction &I,
         if (const auto *P2I = llvm::dyn_cast<llvm::PtrToIntInst>(OffsetVal)) {
           BasePtr = P2I->getOperand(0)->stripPointerCasts();
         }
-        auto wordValue = [](const llvm::Value *V) -> std::optional<llvm::APInt> {
-          if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
-            return CI->getValue().zextOrTrunc(256);
-          }
-          const auto *C = llvm::dyn_cast<llvm::CallBase>(V);
-          if (C == nullptr || C->getCalledFunction() == nullptr ||
-              C->getCalledFunction()->getName() != "evm_shl" ||
-              C->arg_size() != 2) {
-            return std::nullopt;
-          }
-          const auto *Amount = llvm::dyn_cast<llvm::ConstantInt>(C->getArgOperand(0));
-          const auto *Payload = llvm::dyn_cast<llvm::ConstantInt>(C->getArgOperand(1));
-          if (Amount == nullptr || Payload == nullptr ||
-              Amount->getValue().getActiveBits() > 8) {
-            return std::nullopt;
-          }
-          const std::uint64_t Shift = Amount->getValue().getZExtValue();
-          if (Shift > 255) {
-            return std::nullopt;
-          }
-          return Payload->getValue().zextOrTrunc(256).shl(Shift);
-        };
-        auto findStoredWord = [&](unsigned WordIdx) -> std::optional<llvm::APInt> {
-          const std::uint64_t ByteOff = 68 + static_cast<std::uint64_t>(WordIdx) * 32;
-          unsigned Steps = 0;
-          for (const llvm::Instruction *Prev = Call->getPrevNode();
-               Prev != nullptr && Steps < 48; Prev = Prev->getPrevNode(), ++Steps) {
-            const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Prev);
-            if (Store == nullptr ||
-                !Store->getValueOperand()->getType()->isIntegerTy(256)) {
-              continue;
+        if (std::optional<std::string> Text =
+                extractDecodedString(&I, OffsetVal, BasePtr, Len)) {
+          return makeStmt(RequireStatement{
+              makeExpr(LiteralExpr{"false", ""}),
+              {makeExpr(LiteralExpr{solidityStringLiteral(*Text), ""})}});
+        }
+        if (const auto *Sub =
+                llvm::dyn_cast<llvm::BinaryOperator>(Call->getArgOperand(2));
+            Sub != nullptr && Sub->getOpcode() == llvm::Instruction::Sub &&
+            Sub->getOperand(1) == OffsetVal) {
+          const auto *Add =
+              llvm::dyn_cast<llvm::BinaryOperator>(Sub->getOperand(0));
+          const llvm::Value *StoreBase = nullptr;
+          if (Add != nullptr &&
+              Add->getOpcode() == llvm::Instruction::Add) {
+            const llvm::ConstantInt *EndOffCI = nullptr;
+            if (const auto *CI =
+                    llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(0))) {
+              EndOffCI = CI;
+              StoreBase = Add->getOperand(1);
+            } else if (const auto *CI =
+                           llvm::dyn_cast<llvm::ConstantInt>(
+                               Add->getOperand(1))) {
+              EndOffCI = CI;
+              StoreBase = Add->getOperand(0);
             }
-            const llvm::Value *Ptr = Store->getPointerOperand()->stripPointerCasts();
-            bool Matched = false;
-            if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr);
-                GEP != nullptr && BasePtr != nullptr &&
-                GEP->getPointerOperand()->stripPointerCasts() == BasePtr &&
-                GEP->getNumIndices() == 1 &&
-                GEP->getSourceElementType()->isIntegerTy(8)) {
-              if (const auto *CI =
-                      llvm::dyn_cast<llvm::ConstantInt>(GEP->getOperand(1));
-                  CI != nullptr && CI->getValue() == ByteOff) {
-                Matched = true;
-              }
-            } else if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr)) {
-              if (const auto *Add =
-                      llvm::dyn_cast<llvm::BinaryOperator>(ITP->getOperand(0));
-                  Add != nullptr && Add->getOpcode() == llvm::Instruction::Add) {
-                for (unsigned K = 0; K < 2; ++K) {
-                  if (Add->getOperand(K) == OffsetVal) {
-                    if (const auto *CI =
-                            llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1 - K));
-                        CI != nullptr && CI->getValue() == ByteOff) {
-                      Matched = true;
-                    }
-                  }
-                }
+            if (EndOffCI == nullptr ||
+                EndOffCI->getValue() !=
+                    68 + ((Len + 31) / 32) * 32) {
+              StoreBase = nullptr;
+            }
+          }
+          if (StoreBase != nullptr) {
+            const llvm::Value *StoreBasePtr = nullptr;
+            if (const auto *P2I =
+                    llvm::dyn_cast<llvm::PtrToIntInst>(StoreBase)) {
+              StoreBasePtr = P2I->getOperand(0)->stripPointerCasts();
+            }
+            std::optional<llvm::APInt> Hdr32 =
+                findStoredConstInt(&I, StoreBase, StoreBasePtr, 4);
+            std::optional<llvm::APInt> HdrLen =
+                findStoredConstInt(&I, StoreBase, StoreBasePtr, 36);
+            if (Hdr32 && *Hdr32 == 32 && HdrLen && *HdrLen == Len) {
+              if (std::optional<std::string> Text =
+                      extractDecodedString(&I, StoreBase, StoreBasePtr, Len)) {
+                return makeStmt(RequireStatement{
+                    makeExpr(LiteralExpr{"false", ""}),
+                    {makeExpr(LiteralExpr{
+                        solidityStringLiteral(*Text), ""})}});
               }
             }
-            if (Matched) {
-              return wordValue(Store->getValueOperand());
-            }
           }
-          return std::nullopt;
-        };
-        const unsigned NumWords = static_cast<unsigned>((Len + 31) / 32);
-        std::vector<llvm::APInt> Words;
-        Words.reserve(NumWords);
-        bool AllFound = true;
-        for (unsigned W = 0; W < NumWords; ++W) {
-          if (std::optional<llvm::APInt> Word = findStoredWord(W)) {
-            Words.push_back(std::move(*Word));
-          } else {
-            AllFound = false;
+        }
+      }
+    }
+
+    const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+    if (Call != nullptr && Call->arg_size() >= 3) {
+      const llvm::Value *OffsetVal = Call->getArgOperand(1);
+      const llvm::Value *BasePtr = nullptr;
+      if (const auto *P2I = llvm::dyn_cast<llvm::PtrToIntInst>(OffsetVal)) {
+        BasePtr = P2I->getOperand(0)->stripPointerCasts();
+      }
+      const auto *Sub =
+          llvm::dyn_cast<llvm::BinaryOperator>(Call->getArgOperand(2));
+      const auto *HelperCall =
+          (Sub != nullptr && Sub->getOpcode() == llvm::Instruction::Sub &&
+           Sub->getOperand(1) == OffsetVal)
+              ? llvm::dyn_cast<llvm::CallBase>(Sub->getOperand(0))
+              : nullptr;
+      bool InterveningSideEffect = false;
+      if (HelperCall != nullptr &&
+          HelperCall->getParent() == Call->getParent()) {
+        for (const llvm::Instruction *Cur = HelperCall->getNextNode();
+             Cur != nullptr && Cur != Call; Cur = Cur->getNextNode()) {
+          if (llvm::isa<llvm::StoreInst>(Cur) ||
+              llvm::isa<llvm::CallBase>(Cur)) {
+            InterveningSideEffect = true;
             break;
           }
         }
-        if (AllFound) {
-          std::string Text;
-          Text.reserve(static_cast<std::size_t>(Len));
-          bool Valid = true;
-          for (std::uint64_t Pos = 0; Pos < Len; ++Pos) {
-            const unsigned W = static_cast<unsigned>(Pos / 32);
-            const unsigned ByteInWord = static_cast<unsigned>(Pos % 32);
-            const unsigned char C = static_cast<unsigned char>(
-                Words[W].extractBits(8, (31 - ByteInWord) * 8).getZExtValue());
-            if (!((C >= 0x20 && C <= 0x7e) || C == '\t' || C == '\n' || C == '\r')) {
-              Valid = false;
+      }
+      if (HelperCall != nullptr && !InterveningSideEffect &&
+          HelperCall->getParent() == Call->getParent()) {
+        llvm::Function *Callee = HelperCall->getCalledFunction();
+        if (Callee != nullptr && !Callee->isDeclaration() &&
+            (Callee->hasLocalLinkage() ||
+             Callee->getName().starts_with("private_")) &&
+            Callee->size() == 1) {
+          const llvm::Argument *ArgBase = nullptr;
+          for (unsigned Idx = 0;
+               Idx < HelperCall->arg_size() && Idx < Callee->arg_size();
+               ++Idx) {
+            const llvm::Value *ArgVal = HelperCall->getArgOperand(Idx);
+            if (!ArgVal->getType()->isIntegerTy(256)) {
+              continue;
+            }
+            bool Matched = false;
+            if (const auto *Add =
+                    llvm::dyn_cast<llvm::BinaryOperator>(ArgVal);
+                Add != nullptr && Add->getOpcode() == llvm::Instruction::Add) {
+              for (unsigned K = 0; K < 2; ++K) {
+                if (Add->getOperand(K) == OffsetVal) {
+                  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(
+                          Add->getOperand(1 - K));
+                      CI != nullptr && CI->getValue() == 4) {
+                    Matched = true;
+                  }
+                }
+              }
+            } else if (const auto *P2I =
+                           llvm::dyn_cast<llvm::PtrToIntInst>(ArgVal)) {
+              Matched = matchMemStoreOffset(P2I->getOperand(0), OffsetVal,
+                                            BasePtr, 4);
+            }
+            if (Matched) {
+              ArgBase = Callee->getArg(Idx);
               break;
             }
-            Text.push_back(static_cast<char>(C));
           }
-          if (Valid) {
-            return makeStmt(RequireStatement{
-                makeExpr(LiteralExpr{"false", ""}),
-                {makeExpr(LiteralExpr{solidityStringLiteral(Text), ""})}});
+          if (ArgBase != nullptr) {
+            auto analyzeCallee = [&]() -> std::optional<Statement> {
+              std::map<std::uint64_t, const llvm::Value *> Stores;
+              for (const llvm::Instruction &Inst : Callee->getEntryBlock()) {
+                if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&Inst)) {
+                  const llvm::Function *Called = CB->getCalledFunction();
+                  if (Called == nullptr ||
+                      Called->getName() != "evm_shl") {
+                    return std::nullopt;
+                  }
+                  continue;
+                }
+                const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&Inst);
+                if (Store == nullptr) {
+                  continue;
+                }
+                if (!Store->getValueOperand()->getType()->isIntegerTy(256)) {
+                  return std::nullopt;
+                }
+                const llvm::Value *Ptr =
+                    Store->getPointerOperand()->stripPointerCasts();
+                std::uint64_t ConstOff = 0;
+                bool Matched = false;
+                if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr)) {
+                  const llvm::Value *Addr = ITP->getOperand(0);
+                  if (Addr == ArgBase) {
+                    ConstOff = 0;
+                    Matched = true;
+                  } else if (const auto *Add =
+                                 llvm::dyn_cast<llvm::BinaryOperator>(Addr);
+                             Add != nullptr &&
+                             Add->getOpcode() == llvm::Instruction::Add) {
+                    for (unsigned K = 0; K < 2; ++K) {
+                      if (Add->getOperand(K) == ArgBase) {
+                        if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(
+                                Add->getOperand(1 - K))) {
+                          if (CI->getValue().getActiveBits() > 64) {
+                            return std::nullopt;
+                          }
+                          ConstOff = CI->getValue().getZExtValue();
+                          Matched = true;
+                        }
+                      }
+                    }
+                  }
+                }
+                if (!Matched) {
+                  return std::nullopt;
+                }
+                Stores[ConstOff] = Store->getValueOperand();
+              }
+              auto It0 = Stores.find(0);
+              auto ItLen = Stores.find(32);
+              if (It0 == Stores.end() || ItLen == Stores.end()) {
+                return std::nullopt;
+              }
+              const auto *Hdr =
+                  llvm::dyn_cast<llvm::ConstantInt>(It0->second);
+              const auto *LenVal =
+                  llvm::dyn_cast<llvm::ConstantInt>(ItLen->second);
+              if (Hdr == nullptr || LenVal == nullptr ||
+                  !(Hdr->getValue() == 32)) {
+                return std::nullopt;
+              }
+              if (LenVal->getValue().getActiveBits() > 64) {
+                return std::nullopt;
+              }
+              const std::uint64_t Len = LenVal->getValue().getZExtValue();
+              if (Len < 1 || Len > 256) {
+                return std::nullopt;
+              }
+              const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(
+                  Callee->getEntryBlock().getTerminator());
+              if (Ret == nullptr) {
+                return std::nullopt;
+              }
+              const auto *RetAdd =
+                  llvm::dyn_cast_or_null<llvm::BinaryOperator>(
+                      Ret->getReturnValue());
+              if (RetAdd == nullptr ||
+                  RetAdd->getOpcode() != llvm::Instruction::Add) {
+                return std::nullopt;
+              }
+              bool RetMatched = false;
+              for (unsigned K = 0; K < 2; ++K) {
+                if (RetAdd->getOperand(K) == ArgBase) {
+                  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(
+                          RetAdd->getOperand(1 - K));
+                      CI != nullptr &&
+                      CI->getValue() ==
+                          64 + ((Len + 31) / 32) * 32) {
+                    RetMatched = true;
+                  }
+                }
+              }
+              if (!RetMatched) {
+                return std::nullopt;
+              }
+              const unsigned NumWords =
+                  static_cast<unsigned>((Len + 31) / 32);
+              std::vector<llvm::APInt> Words;
+              Words.reserve(NumWords);
+              for (unsigned W = 0; W < NumWords; ++W) {
+                const std::uint64_t Off =
+                    64 + static_cast<std::uint64_t>(W) * 32;
+                auto It = Stores.find(Off);
+                if (It == Stores.end()) {
+                  return std::nullopt;
+                }
+                std::optional<llvm::APInt> Word =
+                    extractConstWord256(It->second);
+                if (!Word) {
+                  return std::nullopt;
+                }
+                Words.push_back(std::move(*Word));
+              }
+              std::optional<std::string> Text =
+                  decodeAsciiErrorString(Words, Len);
+              if (!Text) {
+                return std::nullopt;
+              }
+              return makeStmt(RequireStatement{
+                  makeExpr(LiteralExpr{"false", ""}),
+                  {makeExpr(LiteralExpr{solidityStringLiteral(*Text), ""})}});
+            };
+            if (std::optional<Statement> Recovered = analyzeCallee()) {
+              return std::move(*Recovered);
+            }
           }
         }
       }
