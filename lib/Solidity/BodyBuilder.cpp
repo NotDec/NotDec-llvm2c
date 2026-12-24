@@ -1374,7 +1374,8 @@ bool leftOperandNeedsSamePrecedenceParentheses(llvm::StringRef Operator) {
 
 ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName = "ret0");
 ExprPtr wordCastAddressExpr(ExprPtr Expr);
-ExprPtr wordOperandExpr(ExprPtr Expr, const llvm::Value &Operand);
+ExprPtr wordOperandExpr(ExprPtr Expr, const llvm::Value &Operand,
+                        bool AllowSigned = false);
 ExprPtr makeBinaryExpr(ExprPtr Left, llvm::StringRef Operator, ExprPtr Right,
                        unsigned Precedence);
 bool containsUnresolvedValue(const ExprPtr &Expr);
@@ -2691,9 +2692,58 @@ std::optional<ExprPtr> multiWordReturnExpr(const llvm::Value &V) {
 // Word-level operator operands and helper arguments must be word-typed.  An
 // address-valued operand needs uint256(uint160(...)); a bool-valued one (an i1
 // comparison that LLVM zero-extended to a word) needs the explicit 0/1
-// conversion.  Solidity has no implicit conversion for either, and both shapes
-// show up once helper bodies are rendered.
-ExprPtr wordOperandExpr(ExprPtr Expr, const llvm::Value &Operand) {
+// conversion; a signed operand needs uint256(...) (through int256(...) when it
+// is narrower than 256 bits).  Solidity has no implicit conversion for any of
+// these, and all shapes show up once helper bodies are rendered.
+std::optional<unsigned> signedIntegerTypeWidth(llvm::StringRef Name) {
+  if (!Name.consume_front("int") || Name.empty()) {
+    return std::nullopt;
+  }
+  unsigned Bits = 0;
+  if (Name.getAsInteger(10, Bits) || Bits < 8 || Bits > 256 ||
+      Bits % 8 != 0) {
+    return std::nullopt;
+  }
+  return Bits;
+}
+
+// Recognizes expressions whose Solidity value needs bridging to a word type:
+// an explicit intN(...) conversion (such as the one evm_signextend emits) or a
+// parameter declared as a narrow intN.  A bare int256 identifier is left alone
+// because its use in signed division/comparison/shift must keep its signed type.
+std::optional<unsigned> signedIntegerExprWidth(const ExprPtr &Expr) {
+  if (Expr == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto *Call = std::get_if<CallExpr>(&Expr->Node)) {
+    if (Call->Callee == nullptr) {
+      return std::nullopt;
+    }
+    const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
+    if (Callee == nullptr) {
+      return std::nullopt;
+    }
+    return signedIntegerTypeWidth(Callee->Name);
+  }
+  if (const auto *Id = std::get_if<IdentifierExpr>(&Expr->Node)) {
+    if (ActiveParameterTypes == nullptr) {
+      return std::nullopt;
+    }
+    auto It = ActiveParameterTypes->find(Id->Name);
+    if (It == ActiveParameterTypes->end()) {
+      return std::nullopt;
+    }
+    std::optional<unsigned> Width = signedIntegerTypeWidth(It->second);
+    if (!Width || *Width == 256) {
+      return std::nullopt;
+    }
+    return Width;
+  }
+  return std::nullopt;
+}
+
+ExprPtr wordOperandExpr(ExprPtr Expr, const llvm::Value &Operand,
+                        bool AllowSigned) {
   Expr = wordCastAddressExpr(std::move(Expr));
   if (isBoolValuedExpr(Expr)) {
     return makeExpr(ConditionalExpr{std::move(Expr),
@@ -2707,6 +2757,16 @@ ExprPtr wordOperandExpr(ExprPtr Expr, const llvm::Value &Operand) {
     return makeExpr(ConditionalExpr{std::move(Expr),
                                     makeExpr(LiteralExpr{"1", ""}),
                                     makeExpr(LiteralExpr{"0", ""})});
+  }
+  if (!AllowSigned) {
+    if (std::optional<unsigned> Bits = signedIntegerExprWidth(Expr)) {
+      if (*Bits < 256) {
+        Expr = makeExpr(CallExpr{makeExpr(IdentifierExpr{"int256"}),
+                                 {std::move(Expr)}, {}});
+      }
+      return makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint256"}),
+                               {std::move(Expr)}, {}});
+    }
   }
   return Expr;
 }
@@ -3294,8 +3354,11 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       ExprPtr Left = valueExpr(*Cmp->getOperand(0));
       ExprPtr Right = valueExpr(*Cmp->getOperand(1));
       if (needsWordOperandCast(*Operator)) {
-        Left = wordOperandExpr(std::move(Left), *Cmp->getOperand(0));
-        Right = wordOperandExpr(std::move(Right), *Cmp->getOperand(1));
+        bool AllowSigned = Cmp->isSigned();
+        Left = wordOperandExpr(std::move(Left), *Cmp->getOperand(0),
+                               AllowSigned);
+        Right = wordOperandExpr(std::move(Right), *Cmp->getOperand(1),
+                                AllowSigned);
       }
       return makeExpr(BinaryExpr{std::move(Left), Operator->str(),
                                  std::move(Right), Precedence, false, true});
@@ -3378,10 +3441,15 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
     if (std::optional<llvm::StringRef> Operator =
             binaryOperatorText(Op->getOpcode())) {
       unsigned Precedence = *binaryOperatorPrecedence(Op->getOpcode());
+      bool AllowSigned = Op->getOpcode() == llvm::Instruction::SDiv ||
+                         Op->getOpcode() == llvm::Instruction::SRem ||
+                         Op->getOpcode() == llvm::Instruction::AShr;
       return makeBinaryExpr(
-          wordOperandExpr(valueExpr(*Op->getOperand(0)), *Op->getOperand(0)),
+          wordOperandExpr(valueExpr(*Op->getOperand(0)), *Op->getOperand(0),
+                          AllowSigned),
           *Operator,
-          wordOperandExpr(valueExpr(*Op->getOperand(1)), *Op->getOperand(1)),
+          wordOperandExpr(valueExpr(*Op->getOperand(1)), *Op->getOperand(1),
+                          AllowSigned),
           Precedence);
     }
   }
@@ -3525,23 +3593,26 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
       if (std::optional<llvm::StringRef> Operator =
               evmShiftOperatorText(Callee->getName())) {
         constexpr unsigned Precedence = 8;
+        bool AllowSigned = Callee->getName() == "evm_sar";
         return makeBinaryExpr(
             wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
-                            *Call->getArgOperand(1)),
+                            *Call->getArgOperand(1), AllowSigned),
             *Operator,
             wordOperandExpr(valueExpr(*Call->getArgOperand(0)),
-                            *Call->getArgOperand(0)),
+                            *Call->getArgOperand(0), AllowSigned),
             Precedence);
       }
       if (std::optional<llvm::StringRef> Operator =
               evmBinaryOperatorText(Callee->getName())) {
         unsigned Precedence = evmBinaryOperatorPrecedence(Callee->getName());
+        bool AllowSigned = Callee->getName() == "evm_sdiv" ||
+                           Callee->getName() == "evm_smod";
         return makeBinaryExpr(
             wordOperandExpr(valueExpr(*Call->getArgOperand(0)),
-                            *Call->getArgOperand(0)),
+                            *Call->getArgOperand(0), AllowSigned),
             *Operator,
             wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
-                            *Call->getArgOperand(1)),
+                            *Call->getArgOperand(1), AllowSigned),
             Precedence);
       }
     }
