@@ -3595,6 +3595,37 @@ ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName) {
         Name.empty() ? std::string("load") : Name.str()});
   }
   if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(&V)) {
+    if (const llvm::Function *Parent = Arg->getParent();
+        Parent != nullptr && Parent->getName().starts_with("public_") &&
+        Arg->getArgNo() >= 4 && Arg->getType()->isIntegerTy(256)) {
+      bool HasUser = false;
+      bool AllConstantCalls = true;
+      std::optional<llvm::APInt> CommonConst;
+      for (const llvm::User *U : Parent->users()) {
+        HasUser = true;
+        const auto *CB = llvm::dyn_cast<const llvm::CallBase>(U);
+        if (CB == nullptr || CB->getCalledFunction() != Parent ||
+            Arg->getArgNo() >= CB->arg_size()) {
+          AllConstantCalls = false;
+          break;
+        }
+        const auto *CI = llvm::dyn_cast<const llvm::ConstantInt>(
+            CB->getArgOperand(Arg->getArgNo()));
+        if (CI == nullptr) {
+          AllConstantCalls = false;
+          break;
+        }
+        if (!CommonConst) {
+          CommonConst = CI->getValue().zextOrTrunc(256);
+        } else if (*CommonConst != CI->getValue().zextOrTrunc(256)) {
+          AllConstantCalls = false;
+          break;
+        }
+      }
+      if (HasUser && AllConstantCalls && CommonConst) {
+        return makeExpr(LiteralExpr{formatInteger(*CommonConst), ""});
+      }
+    }
     if (ActiveArgumentNames != nullptr &&
         Arg->getArgNo() < ActiveArgumentNames->size()) {
       const std::string &Name = (*ActiveArgumentNames)[Arg->getArgNo()];
@@ -5529,13 +5560,110 @@ Statement BodyBuilder::formatRevertStatement(const llvm::Instruction &I,
           if (ArgBase != nullptr) {
             auto analyzeCallee = [&]() -> std::optional<Statement> {
               std::map<std::uint64_t, const llvm::Value *> Stores;
+              const llvm::CallBase *SubCall = nullptr;
+              auto matchAddConstant =
+                  [](const llvm::Value *Value, const llvm::Value *Base,
+                     std::uint64_t Expected) -> bool {
+                const auto *Add =
+                    llvm::dyn_cast<llvm::BinaryOperator>(Value);
+                if (Add == nullptr ||
+                    Add->getOpcode() != llvm::Instruction::Add) {
+                  return false;
+                }
+                for (unsigned K = 0; K < 2; ++K) {
+                  if (Add->getOperand(K) != Base) {
+                    continue;
+                  }
+                  const auto *CI =
+                      llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1 - K));
+                  return CI != nullptr && CI->getValue() == Expected;
+                }
+                return false;
+              };
               for (const llvm::Instruction &Inst : Callee->getEntryBlock()) {
                 if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&Inst)) {
                   const llvm::Function *Called = CB->getCalledFunction();
-                  if (Called == nullptr ||
-                      Called->getName() != "evm_shl") {
+                  if (Called != nullptr &&
+                      Called->getName() == "evm_shl") {
+                    continue;
+                  }
+                  // One nested single-block helper may perform the length
+                  // store at ArgBase + 32 and return ArgBase + 64.
+                  if (SubCall != nullptr || Called == nullptr ||
+                      Called->isDeclaration() ||
+                      !(Called->hasLocalLinkage() ||
+                        Called->getName().starts_with("private_")) ||
+                      Called->size() != 1 ||
+                      !CB->getType()->isIntegerTy(256)) {
                     return std::nullopt;
                   }
+                  const llvm::BasicBlock &SubBlock = Called->getEntryBlock();
+                  const llvm::StoreInst *SubStore = nullptr;
+                  bool SubValid = true;
+                  for (const llvm::Instruction &SubInst : SubBlock) {
+                    if (llvm::isa<llvm::CallBase>(&SubInst)) {
+                      SubValid = false;
+                      break;
+                    }
+                    if (const auto *Store =
+                            llvm::dyn_cast<llvm::StoreInst>(&SubInst)) {
+                      if (SubStore != nullptr) {
+                        SubValid = false;
+                        break;
+                      }
+                      SubStore = Store;
+                    }
+                  }
+                  if (!SubValid || SubStore == nullptr ||
+                      !SubStore->getValueOperand()->getType()->isIntegerTy(
+                          256)) {
+                    return std::nullopt;
+                  }
+                  const llvm::Value *SubPtr =
+                      SubStore->getPointerOperand()->stripPointerCasts();
+                  const auto *SubITP =
+                      llvm::dyn_cast<llvm::IntToPtrInst>(SubPtr);
+                  const auto *DstParam =
+                      SubITP != nullptr
+                          ? llvm::dyn_cast<llvm::Argument>(
+                                SubITP->getOperand(0))
+                          : nullptr;
+                  const auto *LenParam = llvm::dyn_cast<llvm::Argument>(
+                      SubStore->getValueOperand());
+                  if (DstParam == nullptr || LenParam == nullptr ||
+                      DstParam->getParent() != Called ||
+                      LenParam->getParent() != Called ||
+                      DstParam->getArgNo() >= CB->arg_size() ||
+                      DstParam->getArgNo() >= Called->arg_size() ||
+                      LenParam->getArgNo() >= CB->arg_size() ||
+                      LenParam->getArgNo() >= Called->arg_size()) {
+                    return std::nullopt;
+                  }
+                  if (!matchAddConstant(
+                          CB->getArgOperand(DstParam->getArgNo()), ArgBase,
+                          32)) {
+                    return std::nullopt;
+                  }
+                  const auto *LenCI = llvm::dyn_cast<llvm::ConstantInt>(
+                      CB->getArgOperand(LenParam->getArgNo()));
+                  if (LenCI == nullptr ||
+                      LenCI->getValue().getActiveBits() > 64) {
+                    return std::nullopt;
+                  }
+                  const std::uint64_t SubLen =
+                      LenCI->getValue().getZExtValue();
+                  if (SubLen < 1 || SubLen > 256) {
+                    return std::nullopt;
+                  }
+                  const auto *SubRet = llvm::dyn_cast<llvm::ReturnInst>(
+                      SubBlock.getTerminator());
+                  if (SubRet == nullptr ||
+                      !matchAddConstant(SubRet->getReturnValue(), DstParam,
+                                        32)) {
+                    return std::nullopt;
+                  }
+                  SubCall = CB;
+                  Stores[32] = LenCI;
                   continue;
                 }
                 const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&Inst);
@@ -5551,25 +5679,42 @@ Statement BodyBuilder::formatRevertStatement(const llvm::Instruction &I,
                 bool Matched = false;
                 if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr)) {
                   const llvm::Value *Addr = ITP->getOperand(0);
-                  if (Addr == ArgBase) {
-                    ConstOff = 0;
-                    Matched = true;
-                  } else if (const auto *Add =
-                                 llvm::dyn_cast<llvm::BinaryOperator>(Addr);
-                             Add != nullptr &&
-                             Add->getOpcode() == llvm::Instruction::Add) {
-                    for (unsigned K = 0; K < 2; ++K) {
-                      if (Add->getOperand(K) == ArgBase) {
-                        if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(
-                                Add->getOperand(1 - K))) {
-                          if (CI->getValue().getActiveBits() > 64) {
-                            return std::nullopt;
-                          }
-                          ConstOff = CI->getValue().getZExtValue();
-                          Matched = true;
-                        }
-                      }
+                  auto matchBase = [&](const llvm::Value *Base,
+                                       std::uint64_t BaseOff) -> bool {
+                    if (Addr == Base) {
+                      ConstOff = BaseOff;
+                      return true;
                     }
+                    const auto *Add =
+                        llvm::dyn_cast<llvm::BinaryOperator>(Addr);
+                    if (Add == nullptr ||
+                        Add->getOpcode() != llvm::Instruction::Add) {
+                      return false;
+                    }
+                    for (unsigned K = 0; K < 2; ++K) {
+                      if (Add->getOperand(K) != Base) {
+                        continue;
+                      }
+                      const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(
+                          Add->getOperand(1 - K));
+                      if (CI == nullptr ||
+                          CI->getValue().getActiveBits() > 64) {
+                        return false;
+                      }
+                      const std::uint64_t Delta =
+                          CI->getValue().getZExtValue();
+                      if (BaseOff != 0 &&
+                          Delta > ~std::uint64_t{0} - BaseOff) {
+                        return false;
+                      }
+                      ConstOff = BaseOff + Delta;
+                      return true;
+                    }
+                    return false;
+                  };
+                  if (matchBase(ArgBase, 0) ||
+                      (SubCall != nullptr && matchBase(SubCall, 64))) {
+                    Matched = true;
                   }
                 }
                 if (!Matched) {
@@ -5609,18 +5754,28 @@ Statement BodyBuilder::formatRevertStatement(const llvm::Instruction &I,
                   RetAdd->getOpcode() != llvm::Instruction::Add) {
                 return std::nullopt;
               }
-              bool RetMatched = false;
-              for (unsigned K = 0; K < 2; ++K) {
-                if (RetAdd->getOperand(K) == ArgBase) {
-                  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(
-                          RetAdd->getOperand(1 - K));
-                      CI != nullptr &&
-                      CI->getValue() ==
-                          64 + ((Len + 31) / 32) * 32) {
-                    RetMatched = true;
+              const std::uint64_t Padded =
+                  ((Len + 31) / 32) * 32;
+              auto matchReturnBase =
+                  [&](const llvm::Value *Base,
+                      std::uint64_t ExpectedOff) -> bool {
+                for (unsigned K = 0; K < 2; ++K) {
+                  if (RetAdd->getOperand(K) != Base) {
+                    continue;
+                  }
+                  const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(
+                      RetAdd->getOperand(1 - K));
+                  if (CI != nullptr &&
+                      CI->getValue() == ExpectedOff) {
+                    return true;
                   }
                 }
-              }
+                return false;
+              };
+              const bool RetMatched =
+                  matchReturnBase(ArgBase, 64 + Padded) ||
+                  (SubCall != nullptr &&
+                   matchReturnBase(SubCall, Padded));
               if (!RetMatched) {
                 return std::nullopt;
               }
