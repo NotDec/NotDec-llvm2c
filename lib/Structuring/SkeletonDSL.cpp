@@ -161,6 +161,7 @@ enum class TokenKind {
   KwBreak,
   KwContinue,
   KwReturn,
+  KwUnreachable,
   KwGoto,
   LParen,
   RParen,
@@ -226,6 +227,8 @@ const char *tokenKindName(TokenKind Kind) {
     return "'continue'";
   case TokenKind::KwReturn:
     return "'return'";
+  case TokenKind::KwUnreachable:
+    return "'unreachable'";
   case TokenKind::KwGoto:
     return "'goto'";
   case TokenKind::LParen:
@@ -331,6 +334,8 @@ std::optional<TokenKind> keywordKind(const std::string &Text) {
     return TokenKind::KwContinue;
   if (Text == "return")
     return TokenKind::KwReturn;
+  if (Text == "unreachable")
+    return TokenKind::KwUnreachable;
   if (Text == "goto")
     return TokenKind::KwGoto;
   return std::nullopt;
@@ -924,6 +929,16 @@ private:
       Stmt->Loc = Tok.Loc;
       return Stmt;
     }
+    case TokenKind::KwUnreachable: {
+      advance();
+      if (!expect(TokenKind::Semicolon, "';'")) {
+        return nullptr;
+      }
+      auto Stmt = std::make_shared<Statement>();
+      Stmt->Kind = StatementKind::Unreachable;
+      Stmt->Loc = Tok.Loc;
+      return Stmt;
+    }
     case TokenKind::KwGoto: {
       advance();
       if (!check(TokenKind::Identifier)) {
@@ -1353,12 +1368,202 @@ private:
 
   bool statementListTerminates(
       const std::vector<StatementPtr> &Stmts) const {
+    bool Reachable = true;
     for (const StatementPtr &Stmt : Stmts) {
+      if (!Stmt) {
+        continue;
+      }
+      if (Stmt->Kind == StatementKind::Label) {
+        // A label may be entered by a goto even after an unconditional
+        // control transfer, so it re-opens reachability for its body and
+        // following statements.
+        Reachable = true;
+      } else if (!Reachable) {
+        continue;
+      }
       if (statementTerminates(Stmt)) {
+        Reachable = false;
+      }
+    }
+    return !Reachable;
+  }
+
+  static std::optional<bool>
+  staticConditionValue(const ConditionPtr &Condition) {
+    if (!Condition) {
+      return std::nullopt;
+    }
+    switch (Condition->Kind) {
+    case ConditionKind::Constant:
+      return Condition->ConstantValue;
+    case ConditionKind::Not: {
+      std::optional<bool> Inner = staticConditionValue(Condition->Left);
+      if (!Inner.has_value()) {
+        return std::nullopt;
+      }
+      return !*Inner;
+    }
+    case ConditionKind::And: {
+      std::optional<bool> Lhs = staticConditionValue(Condition->Left);
+      if (Lhs.has_value() && !*Lhs) {
+        return false;
+      }
+      std::optional<bool> Rhs = staticConditionValue(Condition->Right);
+      if (Rhs.has_value() && !*Rhs) {
+        return false;
+      }
+      if (Lhs.has_value() && Rhs.has_value()) {
+        return true;
+      }
+      return std::nullopt;
+    }
+    case ConditionKind::Or: {
+      std::optional<bool> Lhs = staticConditionValue(Condition->Left);
+      if (Lhs.has_value() && *Lhs) {
+        return true;
+      }
+      std::optional<bool> Rhs = staticConditionValue(Condition->Right);
+      if (Rhs.has_value() && *Rhs) {
+        return true;
+      }
+      if (Lhs.has_value() && Rhs.has_value()) {
+        return false;
+      }
+      return std::nullopt;
+    }
+    case ConditionKind::CondRef:
+    case ConditionKind::IndicatorCompare:
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  // A break escapes the current loop only when it is not nested inside a
+  // deeper loop or a switch (both introduce their own break target).
+  bool hasBreakForCurrentLoop(const StatementPtr &Stmt) const {
+    if (!Stmt) {
+      return false;
+    }
+    switch (Stmt->Kind) {
+    case StatementKind::Break:
+      return true;
+    case StatementKind::Block:
+      return statementListHasBreakForCurrentLoop(Stmt->Statements);
+    case StatementKind::If:
+      return hasBreakForCurrentLoop(Stmt->Body) ||
+             hasBreakForCurrentLoop(Stmt->Else);
+    case StatementKind::Label:
+      return hasBreakForCurrentLoop(Stmt->Body);
+    case StatementKind::While:
+    case StatementKind::DoWhile:
+    case StatementKind::Switch:
+      return false;
+    default:
+      return false;
+    }
+  }
+
+  bool statementListHasBreakForCurrentLoop(
+      const std::vector<StatementPtr> &Stmts) const {
+    for (const StatementPtr &Stmt : Stmts) {
+      if (hasBreakForCurrentLoop(Stmt)) {
         return true;
       }
     }
     return false;
+  }
+
+  static void collectLoopLabels(const StatementPtr &Stmt,
+                                std::set<std::string> &Labels) {
+    if (!Stmt) {
+      return;
+    }
+    switch (Stmt->Kind) {
+    case StatementKind::Label:
+      Labels.insert(Stmt->Name);
+      collectLoopLabels(Stmt->Body, Labels);
+      break;
+    case StatementKind::Block:
+      collectLoopLabels(Stmt->Statements, Labels);
+      break;
+    case StatementKind::If:
+      collectLoopLabels(Stmt->Body, Labels);
+      collectLoopLabels(Stmt->Else, Labels);
+      break;
+    case StatementKind::While:
+    case StatementKind::DoWhile:
+      collectLoopLabels(Stmt->Body, Labels);
+      break;
+    case StatementKind::Switch:
+      for (const SwitchGroup &Group : Stmt->Groups) {
+        collectLoopLabels(Group.Body, Labels);
+      }
+      break;
+    default:
+      break;
+    }
+  }
+
+  static void collectLoopLabels(const std::vector<StatementPtr> &Stmts,
+                                std::set<std::string> &Labels) {
+    for (const StatementPtr &Stmt : Stmts) {
+      collectLoopLabels(Stmt, Labels);
+    }
+  }
+
+  static bool hasEscapingGoto(const StatementPtr &Stmt,
+                              const std::set<std::string> &Labels) {
+    if (!Stmt) {
+      return false;
+    }
+    switch (Stmt->Kind) {
+    case StatementKind::Goto:
+      return Labels.count(Stmt->Name) == 0;
+    case StatementKind::Block:
+      return hasEscapingGoto(Stmt->Statements, Labels);
+    case StatementKind::If:
+      return hasEscapingGoto(Stmt->Body, Labels) ||
+             hasEscapingGoto(Stmt->Else, Labels);
+    case StatementKind::Label:
+      return hasEscapingGoto(Stmt->Body, Labels);
+    case StatementKind::While:
+    case StatementKind::DoWhile:
+      return hasEscapingGoto(Stmt->Body, Labels);
+    case StatementKind::Switch:
+      for (const SwitchGroup &Group : Stmt->Groups) {
+        if (hasEscapingGoto(Group.Body, Labels)) {
+          return true;
+        }
+      }
+      return false;
+    default:
+      return false;
+    }
+  }
+
+  static bool hasEscapingGoto(const std::vector<StatementPtr> &Stmts,
+                              const std::set<std::string> &Labels) {
+    for (const StatementPtr &Stmt : Stmts) {
+      if (hasEscapingGoto(Stmt, Labels)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A statically infinite loop terminates (never falls through) only when
+  // nothing inside its body may escape the loop: no break targeting this
+  // loop and no goto targeting a label defined outside the loop body.
+  bool loopBodyMayEscape(const StatementPtr &Body) const {
+    if (!Body) {
+      return false;
+    }
+    if (hasBreakForCurrentLoop(Body)) {
+      return true;
+    }
+    std::set<std::string> LoopLabels;
+    collectLoopLabels(Body, LoopLabels);
+    return hasEscapingGoto(Body, LoopLabels);
   }
 
   bool statementTerminates(const StatementPtr &Stmt) const {
@@ -1369,6 +1574,7 @@ private:
     case StatementKind::Break:
     case StatementKind::Continue:
     case StatementKind::Return:
+    case StatementKind::Unreachable:
     case StatementKind::Goto:
       return true;
     case StatementKind::Block:
@@ -1377,6 +1583,12 @@ private:
       return Stmt->Body && Stmt->Else &&
              statementTerminates(Stmt->Body) &&
              statementTerminates(Stmt->Else);
+    case StatementKind::While:
+    case StatementKind::DoWhile: {
+      std::optional<bool> Cond = staticConditionValue(Stmt->Condition);
+      return Cond.has_value() && *Cond &&
+             !loopBodyMayEscape(Stmt->Body);
+    }
     case StatementKind::Label:
       return statementTerminates(Stmt->Body);
     default:
@@ -1419,7 +1631,8 @@ private:
         addDiagnostic(
             Group.Loc,
             "non-final switch group must end with an explicit control "
-            "transfer (break, return, goto, continue, or terminating if/else)");
+            "transfer (break, return, goto, continue, unreachable, "
+            "non-escaping infinite loop, or terminating if/else)");
       }
     }
     popScope();
@@ -1508,6 +1721,8 @@ private:
       }
       break;
     case StatementKind::Return:
+      break;
+    case StatementKind::Unreachable:
       break;
     case StatementKind::Goto:
       Gotos.push_back(
@@ -1609,6 +1824,8 @@ std::string simpleStatementText(const Statement &Stmt) {
     return "continue;";
   case StatementKind::Return:
     return "return;";
+  case StatementKind::Unreachable:
+    return "unreachable;";
   case StatementKind::Goto:
     return "goto " + Stmt.Name + ";";
   default:
@@ -1625,6 +1842,7 @@ bool isSimpleStatement(const StatementKind Kind) {
   case StatementKind::Break:
   case StatementKind::Continue:
   case StatementKind::Return:
+  case StatementKind::Unreachable:
   case StatementKind::Goto:
     return true;
   default:
@@ -2225,7 +2443,7 @@ private:
           }
           Node.StructuredCases.push_back(
               StructuredSwitchCase{Value, Target, BodyId});
-          Node.Cases.push_back(SwitchCase{Value, Target});
+          Node.Cases.push_back(SwitchCase{Value, Target, *Label.Value});
         }
       }
     }
@@ -2281,6 +2499,11 @@ private:
     case StatementKind::Return: {
       StructuredNode Node;
       Node.Kind = StructuredNodeKind::Return;
+      return addNode(std::move(Node));
+    }
+    case StatementKind::Unreachable: {
+      StructuredNode Node;
+      Node.Kind = StructuredNodeKind::Unreachable;
       return addNode(std::move(Node));
     }
     case StatementKind::Goto: {

@@ -64,6 +64,10 @@ enum class CFGBlockCreator {
 struct SwitchCase {
   PayloadRef Value;
   BlockId Target = InvalidBlockId;
+  // Numeric case constant when the source IR/AST provides a representable
+  // integer (LLVM ConstantInt / Clang IntegerLiteral). Kept as the canonical
+  // case identity so verifier keys do not drift with renderer payload ids.
+  std::optional<std::int64_t> CaseValue;
 };
 
 // Shared switch edge identity. The CFG keeps the block graph shape in

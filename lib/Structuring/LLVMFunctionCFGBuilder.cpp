@@ -214,10 +214,13 @@ LLVMFunctionCFGBuilder::build(const llvm::Function &F,
       Block.Condition =
           cachedCondition(Provider, Cache, *Sw->getCondition(), "switch");
       for (auto Case : Sw->cases()) {
+        const llvm::ConstantInt *CaseValue = Case.getCaseValue();
         SwitchCase OutCase;
-        OutCase.Value =
-            cachedSwitchCase(Provider, Cache, *Case.getCaseValue());
+        OutCase.Value = cachedSwitchCase(Provider, Cache, *CaseValue);
         OutCase.Target = BlockIds[Case.getCaseSuccessor()];
+        if (CaseValue->getBitWidth() <= 64) {
+          OutCase.CaseValue = CaseValue->getSExtValue();
+        }
         Block.Cases.push_back(OutCase);
       }
       for (unsigned I = 0; I < Sw->getNumSuccessors(); ++I) {

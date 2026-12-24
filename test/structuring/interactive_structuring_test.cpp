@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -923,6 +924,255 @@ void testSwitchArmConditionalBreak() {
   }
 }
 
+void testSwitchCaseValueIgnoresPayloadOffset() {
+  auto BuildCfg = [](PayloadId Cond, PayloadId CaseA, PayloadId CaseB) {
+    StructuredCFG Cfg;
+    CFGBlock SwitchBlock;
+    SwitchBlock.Id = 0;
+    SwitchBlock.Terminator = TerminatorKind::Switch;
+    SwitchBlock.Condition = PayloadRef{Cond};
+    SwitchBlock.Statements.push_back(PayloadRef{Cond + 1});
+    SwitchBlock.Successors = {3, 1, 2};
+    SwitchBlock.Cases = {
+        {PayloadRef{CaseA}, 1, std::int64_t{-1}},
+        {PayloadRef{CaseB}, 2, std::numeric_limits<std::int64_t>::max()},
+    };
+    Cfg.addBlock(std::move(SwitchBlock));
+    Cfg.addBlock(makeBlock(1, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeBlock(2, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeBlock(3, {}, TerminatorKind::Return, true));
+    return Cfg;
+  };
+
+  StructuredCFG Low = BuildCfg(50, 11, 12);
+  StructuredCFG High = BuildCfg(400, 300, 301);
+  RegionTree LowTree = makeRootTree(Low);
+  RegionTree HighTree = makeRootTree(High);
+  RegionView LowView = extractRegionView(Low, LowTree, 0, 0, true);
+  RegionView HighView = extractRegionView(High, HighTree, 0, 0, true);
+
+  auto CheckView = [&](const RegionView &View, PayloadId CaseA, PayloadId CaseB) {
+    CHECK(View.Switches.size() == 1);
+    if (View.Switches.empty()) {
+      return;
+    }
+    const RegionViewSwitch &Switch = View.Switches[0];
+    CHECK(Switch.Cases.size() == 2);
+    std::set<cfgkat::CaseKey> Keys;
+    for (const RegionViewSwitchCase &Case : Switch.Cases) {
+      Keys.insert(Case.Key);
+      if (Case.Target == BlockId{1}) {
+        CHECK(Case.Key == cfgkat::CaseKey{-1});
+        CHECK(Case.Payload.Id == CaseA);
+      } else if (Case.Target == BlockId{2}) {
+        CHECK(Case.Key == std::numeric_limits<cfgkat::CaseKey>::max());
+        CHECK(Case.Payload.Id == CaseB);
+      }
+    }
+    CHECK(Keys.count(cfgkat::CaseKey{-1}) == 1);
+    CHECK(Keys.count(std::numeric_limits<cfgkat::CaseKey>::max()) == 1);
+    CHECK(View.SwitchCasePayloads.count(0) == 1);
+    if (View.SwitchCasePayloads.count(0) == 1) {
+      const auto &Payloads = View.SwitchCasePayloads.at(0);
+      CHECK(Payloads.count(cfgkat::CaseKey{-1}) == 1);
+      CHECK(Payloads.count(std::numeric_limits<cfgkat::CaseKey>::max()) == 1);
+      if (Payloads.count(cfgkat::CaseKey{-1}) == 1) {
+        CHECK(Payloads.at(cfgkat::CaseKey{-1}).Id == CaseA);
+      }
+      if (Payloads.count(std::numeric_limits<cfgkat::CaseKey>::max()) == 1) {
+        CHECK(Payloads.at(std::numeric_limits<cfgkat::CaseKey>::max()).Id ==
+              CaseB);
+      }
+    }
+  };
+  CheckView(LowView, 11, 12);
+  CheckView(HighView, 300, 301);
+
+  const std::string Mermaid = formatRegionViewMermaid(HighView);
+  CHECK(Mermaid.find("case -1") != std::string::npos);
+
+  const std::string Skeleton =
+      "B0;\n"
+      "switch (s0) {\n"
+      "  case -1:\n"
+      "    B1;\n"
+      "    return;\n"
+      "  case 9223372036854775807:\n"
+      "    B2;\n"
+      "    return;\n"
+      "  default:\n"
+      "    B3;\n"
+      "    return;\n"
+      "}\n";
+  RegionCheckResult LowResult =
+      verifyRegionSkeleton(Low, LowView, Skeleton);
+  CHECK(LowResult.Ok);
+  CHECK(LowResult.Verify.Equivalent);
+  RegionCheckResult HighResult =
+      verifyRegionSkeleton(High, HighView, Skeleton);
+  CHECK(HighResult.Ok);
+  CHECK(HighResult.Verify.Equivalent);
+}
+
+void testUnreachableViewAndSwitchTermination() {
+  {
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeBranchBlock(0, {1, 2}, 20, false));
+    Cfg.addBlock(makeBlock(1, {}, TerminatorKind::Unreachable, true));
+    Cfg.addBlock(makeBlock(2, {}, TerminatorKind::Return, true));
+    RegionTree Tree = makeRootTree(Cfg);
+    RegionView View = extractRegionView(Cfg, Tree, 0, 0, true);
+
+    const std::string Good =
+        "B0;\n"
+        "if (c0) {\n"
+        "  B1;\n"
+        "  unreachable;\n"
+        "} else {\n"
+        "  B2;\n"
+        "  return;\n"
+        "}\n";
+    RegionCheckResult GoodResult = verifyRegionSkeleton(Cfg, View, Good);
+    CHECK(GoodResult.Ok);
+    CHECK(GoodResult.ParseDiagnostics.empty());
+    CHECK(GoodResult.Verify.Equivalent);
+
+    const std::string WhileTrue =
+        "B0;\n"
+        "if (c0) {\n"
+        "  B1;\n"
+        "  while (1) {\n"
+        "  }\n"
+        "} else {\n"
+        "  B2;\n"
+        "  return;\n"
+        "}\n";
+    RegionCheckResult WhileResult =
+        verifyRegionSkeleton(Cfg, View, WhileTrue);
+    CHECK(WhileResult.ParseDiagnostics.empty());
+    CHECK(!WhileResult.Ok);
+    CHECK(!WhileResult.Verify.Equivalent);
+    CHECK(WhileResult.Verify.Witness.has_value());
+
+    const std::string ReturnInstead =
+        "B0;\n"
+        "if (c0) {\n"
+        "  B1;\n"
+        "  return;\n"
+        "} else {\n"
+        "  B2;\n"
+        "  return;\n"
+        "}\n";
+    RegionCheckResult ReturnResult =
+        verifyRegionSkeleton(Cfg, View, ReturnInstead);
+    CHECK(ReturnResult.ParseDiagnostics.empty());
+    CHECK(!ReturnResult.Ok);
+    CHECK(!ReturnResult.Verify.Equivalent);
+  }
+
+  {
+    StructuredCFG Cfg;
+    CFGBlock SwitchBlock;
+    SwitchBlock.Id = 0;
+    SwitchBlock.Terminator = TerminatorKind::Switch;
+    SwitchBlock.Condition = PayloadRef{50};
+    SwitchBlock.Statements.push_back(PayloadRef{100});
+    SwitchBlock.Successors = {3, 1, 2};
+    SwitchBlock.Cases = {
+        {PayloadRef{11}, 1, std::int64_t{10}},
+        {PayloadRef{12}, 2, std::int64_t{11}},
+    };
+    Cfg.addBlock(std::move(SwitchBlock));
+    Cfg.addBlock(makeBlock(1, {}, TerminatorKind::Unreachable, true));
+    Cfg.addBlock(makeBlock(2, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeBlock(3, {}, TerminatorKind::Return, true));
+    RegionTree Tree = makeRootTree(Cfg);
+    RegionView View = extractRegionView(Cfg, Tree, 0, 0, true);
+
+    const std::string UnreachableGroup =
+        "B0;\n"
+        "switch (s0) {\n"
+        "  case 10:\n"
+        "    B1;\n"
+        "    unreachable;\n"
+        "  case 11:\n"
+        "    B2;\n"
+        "    return;\n"
+        "  default:\n"
+        "    B3;\n"
+        "    return;\n"
+        "}\n";
+    RegionCheckResult GoodResult =
+        verifyRegionSkeleton(Cfg, View, UnreachableGroup);
+    CHECK(GoodResult.Ok);
+    CHECK(GoodResult.ParseDiagnostics.empty());
+    CHECK(GoodResult.Verify.Equivalent);
+
+    const std::string MissingBreakGroup =
+        "B0;\n"
+        "switch (s0) {\n"
+        "  case 10:\n"
+        "    B1;\n"
+        "  case 11:\n"
+        "    B2;\n"
+        "    return;\n"
+        "  default:\n"
+        "    B3;\n"
+        "    return;\n"
+        "}\n";
+    RegionCheckResult MissingResult =
+        verifyRegionSkeleton(Cfg, View, MissingBreakGroup);
+    CHECK(!MissingResult.Ok);
+    CHECK(!MissingResult.ParseDiagnostics.empty());
+    if (!MissingResult.ParseDiagnostics.empty()) {
+      CHECK(MissingResult.ParseDiagnostics.front().Message.find(
+                "non-final switch group must end with") != std::string::npos);
+    }
+  }
+
+  {
+    // A target block that loops to itself renders as while (1) { B1; } with
+    // no break. It must terminate a non-final switch group without break.
+    StructuredCFG Cfg;
+    CFGBlock SwitchBlock;
+    SwitchBlock.Id = 0;
+    SwitchBlock.Terminator = TerminatorKind::Switch;
+    SwitchBlock.Condition = PayloadRef{50};
+    SwitchBlock.Statements.push_back(PayloadRef{100});
+    SwitchBlock.Successors = {3, 1, 2};
+    SwitchBlock.Cases = {
+        {PayloadRef{11}, 1, std::int64_t{10}},
+        {PayloadRef{12}, 2, std::int64_t{11}},
+    };
+    Cfg.addBlock(std::move(SwitchBlock));
+    Cfg.addBlock(makeBlock(1, {1}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeBlock(2, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeBlock(3, {}, TerminatorKind::Return, true));
+    RegionTree Tree = makeRootTree(Cfg);
+    RegionView View = extractRegionView(Cfg, Tree, 0, 0, true);
+
+    const std::string InfiniteLoopGroup =
+        "B0;\n"
+        "switch (s0) {\n"
+        "  case 10:\n"
+        "    while (1) {\n"
+        "      B1;\n"
+        "    }\n"
+        "  case 11:\n"
+        "    B2;\n"
+        "    return;\n"
+        "  default:\n"
+        "    B3;\n"
+        "    return;\n"
+        "}\n";
+    RegionCheckResult LoopResult =
+        verifyRegionSkeleton(Cfg, View, InfiniteLoopGroup);
+    CHECK(LoopResult.ParseDiagnostics.empty());
+    CHECK(LoopResult.Ok);
+    CHECK(LoopResult.Verify.Equivalent);
+  }
+}
+
 void testForwardGotoAcrossReturnAndBranchMerge() {
   {
     StructuredCFG Cfg;
@@ -1500,6 +1750,10 @@ int main() {
        testFoldedRegionRewriteAndVerify},
       {"switch_region_view_and_verify", testSwitchRegionViewAndVerify},
       {"switch_arm_conditional_break", testSwitchArmConditionalBreak},
+      {"switch_case_value_ignores_payload_offset",
+       testSwitchCaseValueIgnoresPayloadOffset},
+      {"unreachable_view_and_switch_termination",
+       testUnreachableViewAndSwitchTermination},
       {"forward_goto_across_return_and_branch_merge",
        testForwardGotoAcrossReturnAndBranchMerge},
       {"fold_subregion_with_return_not_folded",

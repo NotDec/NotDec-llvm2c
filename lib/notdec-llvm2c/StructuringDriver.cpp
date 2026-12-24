@@ -1960,6 +1960,10 @@ class StructuringDriverAdapter {
   std::set<clang::LabelStmt *> EmittedLabelStmts;
   // Blocks that already own an explicit Label node in the structured tree.
   std::set<st::BlockId> LabelNodeBlocks;
+  // Synthetic `void __builtin_unreachable(void)` declaration used when an
+  // Unreachable node is rendered. Kept out of the printed declaration lists
+  // and referenced only by the generated CallExpr.
+  clang::FunctionDecl *UnreachableFunctionDecl = nullptr;
 
   // Some cleanup rules can leave loop-control nodes outside real loops; this
   // tracks where break/continue can be emitted as C syntax.
@@ -2925,6 +2929,32 @@ private:
     return getOrCreateLabelStmt(Id)->getDecl();
   }
 
+  clang::FunctionDecl *getOrCreateUnreachableFunctionDecl() {
+    if (UnreachableFunctionDecl != nullptr) {
+      return UnreachableFunctionDecl;
+    }
+    clang::DeclContext *DC = Ctx.getTranslationUnitDecl();
+    if (clang::FunctionDecl *Current = SA.getFunctionDecl()) {
+      if (Current->getDeclContext() != nullptr) {
+        DC = Current->getDeclContext();
+      }
+    }
+    clang::IdentifierInfo *II = &Ctx.Idents.get("__builtin_unreachable");
+    clang::FunctionProtoType::ExtProtoInfo EPI;
+    clang::QualType FnTy = Ctx.getFunctionType(Ctx.VoidTy, {}, EPI);
+    UnreachableFunctionDecl = clang::FunctionDecl::Create(
+        Ctx, DC, clang::SourceLocation(), clang::SourceLocation(), II, FnTy,
+        nullptr, clang::SC_Extern);
+    return UnreachableFunctionDecl;
+  }
+
+  clang::Stmt *makeUnreachableCall() {
+    clang::FunctionDecl *Fn = getOrCreateUnreachableFunctionDecl();
+    return clang::CallExpr::Create(
+        Ctx, makeDeclRefExpr(Fn), {}, Ctx.VoidTy, clang::VK_PRValue,
+        clang::SourceLocation(), clang::FPOptionsOverride());
+  }
+
   void emitSyntheticTargetLabel(std::vector<clang::Stmt *> &Stmts,
                                 st::BlockId Block) {
     if (Block == st::InvalidBlockId || TargetedLabels.count(Block) == 0 ||
@@ -3107,7 +3137,17 @@ private:
         }
         for (clang::Stmt *Case : Term.cases()) {
           assert(SuccIt != Block->succ_end());
-          NewBlock.Cases.push_back({addPayload(Case), (*SuccIt)->getBlockID()});
+          st::SwitchCase NewCase;
+          NewCase.Value = addPayload(Case);
+          NewCase.Target = (*SuccIt)->getBlockID();
+          if (auto *Literal =
+                  llvm::dyn_cast_or_null<clang::IntegerLiteral>(Case)) {
+            const llvm::APInt &Bits = Literal->getValue();
+            if (Bits.getBitWidth() <= 64) {
+              NewCase.CaseValue = Bits.getSExtValue();
+            }
+          }
+          NewBlock.Cases.push_back(NewCase);
           ++SuccIt;
         }
       }
@@ -3196,7 +3236,9 @@ private:
       }
       break;
     case st::StructuredNodeKind::Return:
+      break;
     case st::StructuredNodeKind::Unreachable:
+      Stmts.push_back(makeUnreachableCall());
       break;
     case st::StructuredNodeKind::Break:
       if (!canRenderBreak(Context, Node->Target) &&
@@ -3315,6 +3357,20 @@ private:
   static bool isRenderedTransfer(const clang::Stmt *Stmt) {
     if (Stmt == nullptr) {
       return false;
+    }
+    if (const auto *Call = llvm::dyn_cast<clang::CallExpr>(Stmt)) {
+      const clang::Expr *Callee = Call->getCallee();
+      while (const auto *Cast = llvm::dyn_cast<clang::CastExpr>(Callee)) {
+        Callee = Cast->getSubExpr();
+      }
+      if (const auto *DeclRef =
+              llvm::dyn_cast<clang::DeclRefExpr>(Callee)) {
+        const clang::NamedDecl *CalleeDecl = DeclRef->getDecl();
+        if (CalleeDecl != nullptr &&
+            CalleeDecl->getName() == "__builtin_unreachable") {
+          return true;
+        }
+      }
     }
     if (llvm::isa<clang::GotoStmt>(Stmt) ||
         llvm::isa<clang::BreakStmt>(Stmt) ||

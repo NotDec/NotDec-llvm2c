@@ -333,6 +333,64 @@ void testParseSwitchFallthrough() {
   }
 }
 
+void testParseUnreachableAndWideCaseValues() {
+  SkeletonProgram Unreachable = PARSE_OK("B1;\nunreachable;\n");
+  CHECK_EQ(Unreachable.Statements.size(), std::size_t{2});
+  if (Unreachable.Statements.size() == 2) {
+    CHECK(Unreachable.Statements[1]->Kind == StatementKind::Unreachable);
+  }
+  const std::string UnreachableText = formatSkeleton(Unreachable);
+  CHECK(UnreachableText.find("unreachable;") != std::string::npos);
+  CHECK(PARSE_OK(UnreachableText) == Unreachable);
+
+  EXPECT_ERROR("unreachable", SkeletonValidationOptions{}, 1, 12,
+               "expected ';'");
+
+  SkeletonProgram Wide = PARSE_OK(
+      "switch (s0) {\n"
+      "  case -9223372036854775808:\n"
+      "    unreachable;\n"
+      "  case -1:\n"
+      "    B1;\n"
+      "    unreachable;\n"
+      "  case 9223372036854775807:\n"
+      "    B1;\n"
+      "    break;\n"
+      "  default:\n"
+      "    B1;\n"
+      "    break;\n"
+      "}\n");
+  const Statement *WideSwitch = statementAt(Wide, 0);
+  CHECK(WideSwitch != nullptr && WideSwitch->Kind == StatementKind::Switch);
+  if (WideSwitch != nullptr && WideSwitch->Groups.size() == 4) {
+    const SwitchGroup &IntMinGroup = WideSwitch->Groups[0];
+    const SwitchGroup &NegativeGroup = WideSwitch->Groups[1];
+    const SwitchGroup &IntMaxGroup = WideSwitch->Groups[2];
+    CHECK(IntMinGroup.Labels.size() == 1 &&
+          IntMinGroup.Labels[0].Value ==
+              std::optional<std::int64_t>{
+                  std::numeric_limits<std::int64_t>::min()});
+    CHECK(NegativeGroup.Labels.size() == 1 &&
+          NegativeGroup.Labels[0].Value == std::optional<std::int64_t>{-1});
+    CHECK(IntMaxGroup.Labels.size() == 1 &&
+          IntMaxGroup.Labels[0].Value ==
+              std::optional<std::int64_t>{
+                  std::numeric_limits<std::int64_t>::max()});
+    if (!IntMinGroup.Body.empty()) {
+      CHECK(IntMinGroup.Body[0]->Kind == StatementKind::Unreachable);
+    }
+  }
+  const std::string WideText = formatSkeleton(Wide);
+  CHECK(WideText.find("case -9223372036854775808:") != std::string::npos);
+  CHECK(WideText.find("case -1:") != std::string::npos);
+  CHECK(WideText.find("case 9223372036854775807:") != std::string::npos);
+  CHECK(PARSE_OK(WideText) == Wide);
+
+  EXPECT_ERROR("switch (s0) { case 9223372036854775808: break; }",
+               SkeletonValidationOptions{}, 1, 20,
+               "integer constant out of range");
+}
+
 void testParseIndicators() {
   const std::string Source = "int x = 0;\n"
                              "int _flag = true;\n"
@@ -712,6 +770,22 @@ void testBuildStructuredTreeBasics() {
   CHECK_EQ(countIn(Result.BlockReferenceCounts, BlockId{1}), std::size_t{1});
   CHECK_EQ(countIn(Result.BlockReferenceCounts, BlockId{2}), std::size_t{1});
   CHECK(Result.MaterializationRequests.empty());
+
+  SkeletonProgram UnreachableProgram = PARSE_OK("B1;\nunreachable;\n");
+  StructuredTreeBuildResult UnreachableResult =
+      buildStructuredTree(UnreachableProgram, Cfg);
+  CHECK(UnreachableResult.ok());
+  const StructuredNode *UnreachableRoot =
+      UnreachableResult.Tree.getNode(UnreachableResult.Root);
+  CHECK(UnreachableRoot != nullptr &&
+        UnreachableRoot->Children.size() == 2);
+  if (UnreachableRoot != nullptr &&
+      UnreachableRoot->Children.size() == 2) {
+    const StructuredNode *Terminal =
+        UnreachableResult.Tree.getNode(UnreachableRoot->Children[1]);
+    CHECK(Terminal != nullptr &&
+          Terminal->Kind == StructuredNodeKind::Unreachable);
+  }
 }
 
 void testBuildIfConditionNegated() {
@@ -1338,6 +1412,7 @@ void testBuildSwitchCasePayloadValidation() {
       buildStructuredTree(NegativeProgram, Cfg, CustomOptions);
   CHECK(CustomMapped.ok());
   CHECK(SawNegativeValue);
+  bool SawNegativeCaseValue = false;
   const StructuredNode *CustomRoot =
       CustomMapped.Tree.getNode(CustomMapped.Root);
   CHECK(CustomRoot != nullptr && CustomRoot->Children.size() == 1);
@@ -1351,8 +1426,13 @@ void testBuildSwitchCasePayloadValidation() {
       CHECK_EQ(SwitchNode->StructuredCases[0].Value.Id, PayloadId{7000});
       CHECK_EQ(SwitchNode->StructuredCases[0].Target, BlockId{1});
       CHECK_EQ(SwitchNode->DefaultTarget, BlockId{1});
+      if (SwitchNode->Cases.size() == 1 &&
+          SwitchNode->Cases[0].CaseValue.has_value()) {
+        SawNegativeCaseValue = *SwitchNode->Cases[0].CaseValue == -1;
+      }
     }
   }
+  CHECK(SawNegativeCaseValue);
 
   StructuredTreeBuildOptions InvalidOptions;
   InvalidOptions.SwitchCasePayload =
@@ -1615,6 +1695,149 @@ void testErrorSwitchNonFinalGroupTermination() {
                "  }\n"
                "}\n");
   CHECK_EQ(TerminatingContinue.Statements.size(), std::size_t{1});
+
+  SkeletonProgram TerminatingUnreachable =
+      PARSE_OK("switch (s0) {\n"
+               "  case 0:\n"
+               "    B1;\n"
+               "    unreachable;\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n");
+  CHECK_EQ(TerminatingUnreachable.Statements.size(), std::size_t{1});
+
+  SkeletonProgram TerminatingInfiniteLoop =
+      PARSE_OK("switch (s0) {\n"
+               "  case 0:\n"
+               "    while (1) {\n"
+               "      B1;\n"
+               "      switch (s1) {\n"
+               "        case 0:\n"
+               "          break;\n"
+               "      }\n"
+               "    }\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n");
+  CHECK_EQ(TerminatingInfiniteLoop.Statements.size(), std::size_t{1});
+
+  SkeletonProgram TerminatingDoWhileTrue =
+      PARSE_OK("switch (s0) {\n"
+               "  case 0:\n"
+               "    do {\n"
+               "      B1;\n"
+               "    } while (true);\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n");
+  CHECK_EQ(TerminatingDoWhileTrue.Statements.size(), std::size_t{1});
+
+  SkeletonProgram TerminatingInfiniteLoopInternalGoto =
+      PARSE_OK("switch (s0) {\n"
+               "  case 0:\n"
+               "    while (1) {\n"
+               "      if (c1) goto IN;\n"
+               "      IN: B1;\n"
+               "    }\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n");
+  CHECK_EQ(TerminatingInfiniteLoopInternalGoto.Statements.size(),
+           std::size_t{1});
+
+  // A goto out of an otherwise statically infinite loop may escape it.
+  EXPECT_ERROR("switch (s0) {\n"
+               "  case 0:\n"
+               "    while (1) {\n"
+               "      if (c1) goto L;\n"
+               "    }\n"
+               "    L: B1;\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n",
+               SkeletonValidationOptions{}, 2, 3,
+               "non-final switch group must end with");
+
+  EXPECT_ERROR("switch (s0) {\n"
+               "  case 0:\n"
+               "    while (1) {\n"
+               "      if (c1) goto L;\n"
+               "    }\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n"
+               "L: B1;\n",
+               SkeletonValidationOptions{}, 2, 3,
+               "non-final switch group must end with");
+
+  EXPECT_ERROR("switch (s0) {\n"
+               "  case 0:\n"
+               "    do {\n"
+               "      if (c1) goto L;\n"
+               "    } while (1);\n"
+               "    L: B1;\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n",
+               SkeletonValidationOptions{}, 2, 3,
+               "non-final switch group must end with");
+
+  EXPECT_ERROR("switch (s0) {\n"
+               "  case 0:\n"
+               "    do {\n"
+               "      if (c1) goto L;\n"
+               "    } while (1);\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n"
+               "L: B1;\n",
+               SkeletonValidationOptions{}, 2, 3,
+               "non-final switch group must end with");
+
+  // A label after an unconditional transfer is a possible goto target, so
+  // the following non-terminating statement keeps the group fall-through-able.
+  EXPECT_ERROR("switch (s0) {\n"
+               "  case 0:\n"
+               "    goto L;\n"
+               "    L: B1;\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n",
+               SkeletonValidationOptions{}, 2, 3,
+               "non-final switch group must end with");
+
+  EXPECT_ERROR("switch (s0) {\n"
+               "  case 0:\n"
+               "    while (true) {\n"
+               "      if (c1) break;\n"
+               "    }\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n",
+               SkeletonValidationOptions{}, 2, 3,
+               "non-final switch group must end with");
+
+  EXPECT_ERROR("switch (s0) {\n"
+               "  case 0:\n"
+               "    while (c1) {\n"
+               "      B1;\n"
+               "    }\n"
+               "  case 1:\n"
+               "    B2;\n"
+               "    break;\n"
+               "}\n",
+               SkeletonValidationOptions{}, 2, 3,
+               "non-final switch group must end with");
 }
 
 struct TestCase {
@@ -1631,6 +1854,8 @@ int main() {
       {"parse_while_true_break", testParseWhileTrueBreak},
       {"parse_do_while", testParseDoWhile},
       {"parse_switch_fallthrough", testParseSwitchFallthrough},
+      {"parse_unreachable_and_wide_case_values",
+       testParseUnreachableAndWideCaseValues},
       {"parse_indicators", testParseIndicators},
       {"parse_block_copies_regions_comments",
        testParseBlockCopiesRegionsAndComments},

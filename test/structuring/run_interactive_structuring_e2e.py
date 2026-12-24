@@ -152,17 +152,135 @@ default:
 SWITCH_SKELETON = """\
 B0;
 switch (s0) {
-  case 1:
+  case 0:
     B3;
     return;
-  case 2:
+  case 1:
     B2;
     return;
-  case 3:
+  case 2:
     B1;
     return;
   default:
     B4;
+    return;
+}
+"""
+
+SWITCH_OFFSET_IR = r"""
+declare void @tick()
+
+define i32 @switch_offset_base(i32 %x) {
+entry:
+  switch i32 %x, label %default [ i32 0, label %case0 i32 1, label %case1 i32 2, label %case2 ]
+case0:
+  call void @tick()
+  ret i32 10
+case1:
+  ret i32 20
+case2:
+  ret i32 40
+default:
+  ret i32 30
+}
+
+define i32 @switch_offset_shifted(i32 %x) {
+entry:
+  call void @tick()
+  switch i32 %x, label %default [ i32 0, label %case0 i32 1, label %case1 i32 2, label %case2 ]
+case0:
+  call void @tick()
+  ret i32 10
+case1:
+  ret i32 20
+case2:
+  ret i32 40
+default:
+  ret i32 30
+}
+
+define i32 @switch_offset_negative(i32 %x) {
+entry:
+  call void @tick()
+  switch i32 %x, label %default [ i32 -1, label %neg i32 5, label %pos ]
+neg:
+  ret i32 -1
+pos:
+  ret i32 5
+default:
+  ret i32 0
+}
+"""
+
+SWITCH_OFFSET_SKELETON = """\
+B0;
+switch (s0) {
+  case 0:
+    B3;
+    return;
+  case 1:
+    B2;
+    return;
+  case 2:
+    B1;
+    return;
+  default:
+    B4;
+    return;
+}
+"""
+
+SWITCH_NEGATIVE_SKELETON = """\
+B0;
+switch (s0) {
+  case -1:
+    B2;
+    return;
+  case 5:
+    B1;
+    return;
+  default:
+    B3;
+    return;
+}
+"""
+
+SWITCH_UNREACHABLE_IR = r"""
+define i32 @switch_unreachable(i32 %x) {
+entry:
+  switch i32 %x, label %default [ i32 0, label %trap i32 1, label %ok ]
+trap:
+  unreachable
+ok:
+  ret i32 2
+default:
+  ret i32 3
+}
+"""
+
+SWITCH_UNREACHABLE_SKELETON = """\
+switch (s0) {
+  case 0:
+    unreachable;
+  case 1:
+    B1;
+    return;
+  default:
+    B3;
+    return;
+}
+"""
+
+SWITCH_UNREACHABLE_WHILE_SKELETON = """\
+switch (s0) {
+  case 0:
+    while (true) {
+    }
+  case 1:
+    B1;
+    return;
+  default:
+    B3;
     return;
 }
 """
@@ -1241,6 +1359,27 @@ def main() -> int:
         switch_skel.write_text(SWITCH_SKELETON)
         switch_config = work / "switch-structuring.json"
         switch_preview = work / "switch-preview.c"
+        switch_inspect = run_cmd(
+            [
+                str(exe),
+                "--cfg-inspect=switch_e2e",
+                str(switch_ir),
+            ]
+        )
+        switch_inspect_out = switch_inspect.stdout + switch_inspect.stderr
+        if switch_inspect.returncode != 0:
+            failures.append(
+                f"switch inspect failed:\n{switch_inspect_out}"
+            )
+        for key, target in ((0, "B3"), (1, "B2"), (2, "B1")):
+            if not re.search(
+                rf"\|\s*s0\s*\|\s*{key}\s*\|\s*payload#\d+\s*\|\s*{target}\s*\|",
+                switch_inspect_out,
+            ):
+                failures.append(
+                    f"switch inspect did not expose real case key {key} -> "
+                    f"{target}:\n{switch_inspect_out}"
+                )
         switch_check = run_cmd(
             [
                 str(exe),
@@ -1337,6 +1476,333 @@ def main() -> int:
                         "switch render output is invalid C:\n"
                         + switch_clang.stdout
                         + switch_clang.stderr
+                    )
+
+        # 13b. CaseKey must be the real LLVM constant regardless of payload
+        #      id offsets, and negative 64-bit case constants must round-trip.
+        switch_offset_ir = work / "switch-offset.ll"
+        switch_offset_ir.write_text(SWITCH_OFFSET_IR.strip() + "\n")
+
+        def parse_switch_rows(output, switch_ref="s0"):
+            rows = []
+            for match in re.finditer(
+                rf"^\|\s*{switch_ref}\s*\|\s*(-?\d+)\s*\|\s*payload#(\d+)"
+                rf"\s*\|\s*([A-Za-z0-9_]+)\s*\|",
+                output,
+                re.MULTILINE,
+            ):
+                rows.append(
+                    (int(match.group(1)), int(match.group(2)), match.group(3))
+                )
+            return rows
+
+        inspect_rows = {}
+        for function_name in (
+            "switch_offset_base",
+            "switch_offset_shifted",
+            "switch_offset_negative",
+        ):
+            inspect_run = run_cmd(
+                [
+                    str(exe),
+                    f"--cfg-inspect={function_name}",
+                    str(switch_offset_ir),
+                ]
+            )
+            inspect_out = inspect_run.stdout + inspect_run.stderr
+            if inspect_run.returncode != 0:
+                failures.append(
+                    f"{function_name} inspect failed:\n{inspect_out}"
+                )
+                continue
+            rows = parse_switch_rows(inspect_out)
+            inspect_rows[function_name] = rows
+            expected = (
+                [(-1, "B2"), (5, "B1")]
+                if function_name == "switch_offset_negative"
+                else [(0, "B3"), (1, "B2"), (2, "B1")]
+            )
+            actual = [(key, target) for key, _, target in rows]
+            if actual != expected:
+                failures.append(
+                    f"{function_name} inspect case keys/targets {actual!r} != "
+                    f"{expected!r}:\n{inspect_out}"
+                )
+
+        base_rows = inspect_rows.get("switch_offset_base", [])
+        shifted_rows = inspect_rows.get("switch_offset_shifted", [])
+        if base_rows and shifted_rows:
+            base_payloads = [payload for _, payload, _ in base_rows]
+            shifted_payloads = [payload for _, payload, _ in shifted_rows]
+            if base_payloads == shifted_payloads:
+                failures.append(
+                    "switch-offset regression did not observe shifted payload "
+                    f"ids: base={base_payloads!r} shifted={shifted_payloads!r}"
+                )
+
+        offset_skeleton = work / "switch-offset.dsl"
+        offset_skeleton.write_text(SWITCH_OFFSET_SKELETON)
+        negative_skeleton = work / "switch-negative.dsl"
+        negative_skeleton.write_text(SWITCH_NEGATIVE_SKELETON)
+        for function_name, skeleton_path in (
+            ("switch_offset_base", offset_skeleton),
+            ("switch_offset_shifted", offset_skeleton),
+            ("switch_offset_negative", negative_skeleton),
+        ):
+            check_run = run_cmd(
+                [
+                    str(exe),
+                    f"--cfg-check={function_name}",
+                    f"--cfg-skeleton={skeleton_path}",
+                    str(switch_offset_ir),
+                ]
+            )
+            check_out = check_run.stdout + check_run.stderr
+            if check_run.returncode != 0 or "EQUIVALENT" not in check_out:
+                failures.append(
+                    f"{function_name} CF-GKAT check failed:\n{check_out}"
+                )
+
+        # The same constant-key skeleton must survive both --cfg-apply and the
+        # top-level notdec --interactive-config joint pipeline even though the
+        # two functions have different payload id offsets.
+        offset_config = work / "switch-offset-structuring.json"
+        for function_name in (
+            "switch_offset_base",
+            "switch_offset_shifted",
+        ):
+            apply_run = run_cmd(
+                [
+                    str(exe),
+                    f"--cfg-apply={function_name}",
+                    f"--cfg-skeleton={offset_skeleton}",
+                    f"--structuring-config={offset_config}",
+                    "-o",
+                    str(work / f"{function_name}-preview.c"),
+                    str(switch_offset_ir),
+                ]
+            )
+            apply_out = apply_run.stdout + apply_run.stderr
+            if apply_run.returncode != 0:
+                failures.append(
+                    f"{function_name} --cfg-apply failed:\n{apply_out}"
+                )
+        top_notdec = resolve_top_level_notdec(exe)
+        if not top_notdec.exists():
+            failures.append(
+                f"top-level notdec executable not found: {top_notdec}"
+            )
+        elif offset_config.exists():
+            offset_staged_ir = work / "switch-offset-staged.ll"
+            offset_staged_ir.write_text(
+                'target triple = "x86_64-unknown-linux-gnu"\n\n'
+                + SWITCH_OFFSET_IR.strip()
+                + "\n"
+            )
+            offset_semantic = work / "switch-offset-semantic.json"
+            offset_semantic.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "mode": "auto",
+                        "structuring": offset_config.name,
+                    }
+                )
+            )
+            offset_joint_output = work / "switch-offset-joint.c"
+            offset_joint_run = run_cmd(
+                [
+                    str(top_notdec),
+                    "--tr-level=2",
+                    f"--interactive-config={offset_semantic}",
+                    str(offset_staged_ir),
+                    "-o",
+                    str(offset_joint_output),
+                ]
+            )
+            offset_joint_out = (
+                offset_joint_run.stdout + offset_joint_run.stderr
+            )
+            if offset_joint_run.returncode != 0:
+                failures.append(
+                    "notdec --interactive-config switch offset joint run "
+                    f"failed:\n{offset_joint_out}"
+                )
+            elif not offset_joint_output.exists():
+                failures.append(
+                    "notdec --interactive-config switch offset joint run "
+                    "wrote no output C"
+                )
+            else:
+                joint_text = offset_joint_output.read_text()
+                for function_name in (
+                    "switch_offset_base",
+                    "switch_offset_shifted",
+                ):
+                    body = function_body(joint_text, function_name)
+                    if not body or "switch (" not in body:
+                        failures.append(
+                            f"joint switch output missing switch for "
+                            f"{function_name}:\n{joint_text}"
+                        )
+                    if "goto " in body or "structured_block_" in body:
+                        failures.append(
+                            f"joint switch output has goto for "
+                            f"{function_name}:\n{body}"
+                        )
+
+        # 13c. A non-final switch group ending in unreachable; needs no break;
+        #      while (true) {} is diverging and must not verify as unreachable.
+        switch_unreachable_ir = work / "switch-unreachable.ll"
+        switch_unreachable_ir.write_text(SWITCH_UNREACHABLE_IR.strip() + "\n")
+        unreachable_skeleton = work / "switch-unreachable.dsl"
+        unreachable_skeleton.write_text(SWITCH_UNREACHABLE_SKELETON)
+        unreachable_check = run_cmd(
+            [
+                str(exe),
+                "--cfg-check=switch_unreachable",
+                f"--cfg-skeleton={unreachable_skeleton}",
+                str(switch_unreachable_ir),
+            ]
+        )
+        unreachable_out = (
+            unreachable_check.stdout + unreachable_check.stderr
+        )
+        if (
+            unreachable_check.returncode != 0
+            or "EQUIVALENT" not in unreachable_out
+        ):
+            failures.append(
+                "switch unreachable group check failed:\n" + unreachable_out
+            )
+        unreachable_while_skeleton = (
+            work / "switch-unreachable-while.dsl"
+        )
+        unreachable_while_skeleton.write_text(
+            SWITCH_UNREACHABLE_WHILE_SKELETON
+        )
+        unreachable_while_check = run_cmd(
+            [
+                str(exe),
+                "--cfg-check=switch_unreachable",
+                f"--cfg-skeleton={unreachable_while_skeleton}",
+                str(switch_unreachable_ir),
+            ]
+        )
+        unreachable_while_out = (
+            unreachable_while_check.stdout
+            + unreachable_while_check.stderr
+        )
+        if (
+            unreachable_while_check.returncode == 0
+            or "EQUIVALENT" in unreachable_while_out
+        ):
+            failures.append(
+                "switch while(true) diverging group unexpectedly verified "
+                "as unreachable:\n" + unreachable_while_out
+            )
+        unreachable_config = (
+            work / "switch-unreachable-structuring.json"
+        )
+        unreachable_preview = work / "switch-unreachable-preview.c"
+        unreachable_apply = run_cmd(
+            [
+                str(exe),
+                "--cfg-apply=switch_unreachable",
+                f"--cfg-skeleton={unreachable_skeleton}",
+                f"--structuring-config={unreachable_config}",
+                "-o",
+                str(unreachable_preview),
+                str(switch_unreachable_ir),
+            ]
+        )
+        unreachable_apply_out = (
+            unreachable_apply.stdout + unreachable_apply.stderr
+        )
+        if unreachable_apply.returncode != 0:
+            failures.append(
+                "switch unreachable apply failed:\n"
+                + unreachable_apply_out
+            )
+        if not unreachable_preview.exists():
+            failures.append(
+                "switch unreachable apply did not write preview C"
+            )
+        else:
+            unreachable_preview_body = function_body(
+                unreachable_preview.read_text(), "switch_unreachable"
+            )
+            if "__builtin_unreachable();" not in unreachable_preview_body:
+                failures.append(
+                    "switch unreachable preview missing "
+                    "__builtin_unreachable();:\n"
+                    + unreachable_preview_body
+                )
+            if (
+                "goto " in unreachable_preview_body
+                or "structured_block_" in unreachable_preview_body
+            ):
+                failures.append(
+                    "switch unreachable preview has goto or labels:\n"
+                    + unreachable_preview_body
+                )
+        unreachable_render = work / "switch-unreachable-render.c"
+        unreachable_render_run = run_cmd(
+            [
+                str(exe),
+                f"--structuring-config={unreachable_config}",
+                str(switch_unreachable_ir),
+                "-o",
+                str(unreachable_render),
+            ]
+        )
+        unreachable_render_out = (
+            unreachable_render_run.stdout
+            + unreachable_render_run.stderr
+        )
+        if unreachable_render_run.returncode != 0:
+            failures.append(
+                "switch unreachable render failed:\n"
+                + unreachable_render_out
+            )
+        if not unreachable_render.exists():
+            failures.append(
+                "switch unreachable render did not write output C"
+            )
+        else:
+            unreachable_render_body = function_body(
+                unreachable_render.read_text(), "switch_unreachable"
+            )
+            if "__builtin_unreachable();" not in unreachable_render_body:
+                failures.append(
+                    "switch unreachable render missing "
+                    "__builtin_unreachable();:\n"
+                    + unreachable_render_body
+                )
+            if (
+                "goto " in unreachable_render_body
+                or "structured_block_" in unreachable_render_body
+            ):
+                failures.append(
+                    "switch unreachable render has goto or labels:\n"
+                    + unreachable_render_body
+                )
+        clang = resolve_clang()
+        if clang is None:
+            failures.append("clang executable not found for syntax check")
+        else:
+            for c_path in (unreachable_preview, unreachable_render):
+                if not c_path.exists():
+                    continue
+                unreachable_clang = run_cmd(
+                    [str(clang), "-fsyntax-only", str(c_path)]
+                )
+                if unreachable_clang.returncode != 0:
+                    failures.append(
+                        f"switch unreachable output {c_path.name} is "
+                        "invalid C:\n"
+                        + unreachable_clang.stdout
+                        + unreachable_clang.stderr
                     )
 
         # 14. A local SESE override whose blocks include a Return terminal

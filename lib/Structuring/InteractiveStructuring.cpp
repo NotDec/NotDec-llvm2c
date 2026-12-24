@@ -596,6 +596,10 @@ RegionView extractRegionViewImpl(const StructuredCFG &Cfg,
         Case.Target = mapTarget(Block.Cases[I].Target);
         if (CasesMatch) {
           Case.Payload = Body.Cases[I].Value;
+          Case.CaseValue = Body.Cases[I].CaseValue;
+        }
+        if (!Case.CaseValue.has_value()) {
+          Case.CaseValue = Block.Cases[I].CaseValue;
         }
         Node.Cases.push_back(Case);
       }
@@ -656,9 +660,10 @@ RegionView extractRegionViewImpl(const StructuredCFG &Cfg,
     }
   }
 
-  // Assign stable s<0..m> switch ids and stable case keys. Valid unique case
-  // payload ids are kept as keys when possible; collisions fall back to the
-  // next free nonnegative key.
+  // Assign stable s<0..m> switch ids and stable case keys. Real source case
+  // constants (SwitchCase::CaseValue) are preferred so renderer payload id
+  // offsets never leak into CF-GKAT keys. Without a constant, keep the old
+  // payload-id fallback and finally the case ordinal.
   std::map<PayloadId, cfgkat::SwitchId> PayloadToSwitch;
   cfgkat::SwitchId NextSwitch = 0;
   for (RegionViewNode &Node : View.Nodes) {
@@ -706,7 +711,9 @@ RegionView extractRegionViewImpl(const StructuredCFG &Cfg,
     for (std::size_t I = 0; I < Node.Cases.size(); ++I) {
       RegionViewSwitchCase &Case = Node.Cases[I];
       cfgkat::CaseKey Key = static_cast<cfgkat::CaseKey>(I);
-      if (Case.Payload.isValid()) {
+      if (Case.CaseValue.has_value()) {
+        Key = *Case.CaseValue;
+      } else if (Case.Payload.isValid()) {
         const std::uint64_t Raw =
             static_cast<std::uint64_t>(Case.Payload.Id);
         if (Raw <= static_cast<std::uint64_t>(
@@ -857,7 +864,8 @@ cfgkat::CFExpr buildSourceExpr(const StructuredCFG &Cfg, const RegionView &View,
       Block.Condition = PayloadRef{static_cast<PayloadId>(Node.Switch)};
       for (const RegionViewSwitchCase &Case : Node.Cases) {
         Block.Cases.push_back(SwitchCase{
-            PayloadRef{static_cast<PayloadId>(Case.Key)}, Case.Target});
+            PayloadRef{static_cast<PayloadId>(Case.Key)}, Case.Target,
+            Case.Key});
       }
     }
     Temp.addBlock(std::move(Block));
@@ -1201,6 +1209,9 @@ private:
     case skeleton::StatementKind::Return:
       Terminated = true;
       return cfgkat::CFExpr::Return();
+    case skeleton::StatementKind::Unreachable:
+      Terminated = true;
+      return cfgkat::CFExpr::Unreachable();
     case skeleton::StatementKind::Goto: {
       auto It = LabelIds.find(Stmt.Name);
       if (It == LabelIds.end()) {

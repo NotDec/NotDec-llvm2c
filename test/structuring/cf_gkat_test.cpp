@@ -298,6 +298,64 @@ void testSwitchMutexEntailment() {
   expectEquivalent("switch_mutex_entailment", Lhs, Rhs);
 }
 
+void testUnreachableSemantics() {
+  expectEquivalent("unreachable_self", CFExpr::Unreachable(),
+                   CFExpr::Unreachable());
+
+  VerifyResult VsExit = expectNotEquivalent(
+      "unreachable_vs_exit", CFExpr::Unreachable(), CFExpr::Empty());
+  if (VsExit.Witness && !VsExit.Witness->Steps.empty()) {
+    const std::string &Divergence = VsExit.Witness->Steps.back().Divergence;
+    check(Divergence.find("unreachable") != std::string::npos,
+          "unreachable_vs_exit: divergence should mention unreachable: '" +
+              Divergence + "'");
+    check(Divergence.find("region exit") != std::string::npos,
+          "unreachable_vs_exit: divergence should mention region exit: '" +
+              Divergence + "'");
+  }
+  expectNotEquivalent("unreachable_vs_return_local", CFExpr::Unreachable(),
+                      CFExpr::Return(), VerifyMode::LocalRegion);
+  expectNotEquivalent("unreachable_vs_return_whole", CFExpr::Unreachable(),
+                      CFExpr::Return(), VerifyMode::WholeFunction);
+  expectNotEquivalent(
+      "unreachable_vs_while_true", CFExpr::Unreachable(),
+      CFExpr::While(BoolExpr::True(), CFExpr::Empty()));
+  expectNotEquivalent("unreachable_vs_reject", CFExpr::Unreachable(),
+                      CFExpr::Assert(BoolExpr::False()));
+
+  CFExpr ActionThenUnreachable =
+      CFExpr::Seq(CFExpr::Action(7), CFExpr::Unreachable());
+  expectEquivalent("action_then_unreachable_self", ActionThenUnreachable,
+                   CFExpr::Seq(CFExpr::Action(7), CFExpr::Unreachable()));
+  expectNotEquivalent(
+      "action_then_unreachable_vs_while_true", ActionThenUnreachable,
+      CFExpr::Seq(CFExpr::Action(7),
+                  CFExpr::While(BoolExpr::True(), CFExpr::Empty())));
+  expectNotEquivalent("action_then_unreachable_vs_unreachable",
+                      ActionThenUnreachable, CFExpr::Unreachable());
+
+  CFExpr SwitchUnreachable = CFExpr::Switch(
+      5,
+      {
+          {0, CFExpr::Seq(CFExpr::Action(10), CFExpr::Unreachable())},
+          {1, CFExpr::Action(20)},
+      },
+      CFExpr::Action(30));
+  expectEquivalent("switch_unreachable_self", SwitchUnreachable,
+                   SwitchUnreachable);
+  expectNotEquivalent(
+      "switch_unreachable_vs_while_true", SwitchUnreachable,
+      CFExpr::Switch(
+          5,
+          {
+              {0, CFExpr::Seq(CFExpr::Action(10),
+                              CFExpr::While(BoolExpr::True(),
+                                            CFExpr::Empty()))},
+              {1, CFExpr::Action(20)},
+          },
+          CFExpr::Action(30)));
+}
+
 void testNodeSplittingBlockCopy() {
   StructuredCFG Cfg;
   Cfg.addBlock(makeBranchBlock(0, {1, 2}, 4, false));
@@ -601,6 +659,108 @@ void testBuildFromStructuredCFGCopiedSwitchBlock() {
   expectEquivalent("structured_cfg_copied_switch_block", Copied, Expected);
 }
 
+void testBuildFromStructuredCFGUnreachable() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(
+      makeCFGBlock(0, {}, TerminatorKind::Unreachable, /*HasStatements=*/true));
+  std::map<BlockId, ActionId> Actions = {{0, 42}};
+  std::string Error;
+  CFExpr Built =
+      buildFromStructuredCFG(Cfg, 0, std::nullopt, {0}, Actions, &Error);
+  check(Error.empty(),
+        "structured_cfg_unreachable: build failed: '" + Error + "'");
+  expectEquivalent(
+      "structured_cfg_unreachable", Built,
+      CFExpr::Seq(CFExpr::Action(42), CFExpr::Unreachable()));
+  expectNotEquivalent(
+      "structured_cfg_unreachable_vs_while_true", Built,
+      CFExpr::Seq(CFExpr::Action(42),
+                  CFExpr::While(BoolExpr::True(), CFExpr::Empty())));
+  expectNotEquivalent("structured_cfg_unreachable_block_vs_exit", Built,
+                      CFExpr::Action(42));
+
+  StructuredCFG EmptyCfg;
+  EmptyCfg.addBlock(
+      makeCFGBlock(0, {}, TerminatorKind::Unreachable, /*HasStatements=*/false));
+  Error.clear();
+  CFExpr EmptyBuilt =
+      buildFromStructuredCFG(EmptyCfg, 0, std::nullopt, {0}, {}, &Error);
+  check(Error.empty(),
+        "structured_cfg_empty_unreachable: build failed: '" + Error + "'");
+  expectEquivalent("structured_cfg_empty_unreachable", EmptyBuilt,
+                   CFExpr::Unreachable());
+}
+
+void testBuildFromStructuredCFGSwitchCaseValue() {
+  StructuredCFG Cfg;
+  CFGBlock SwitchBlock;
+  SwitchBlock.Id = 0;
+  SwitchBlock.Terminator = TerminatorKind::Switch;
+  SwitchBlock.Condition = PayloadRef{50};
+  SwitchBlock.Statements.push_back(PayloadRef{100});
+  SwitchBlock.Successors = {3, 1, 2};
+  SwitchBlock.Cases = {
+      {PayloadRef{11}, 1, std::int64_t{-1}},
+      {PayloadRef{12}, 2, std::numeric_limits<std::int64_t>::max()},
+  };
+  Cfg.addBlock(std::move(SwitchBlock));
+  Cfg.addBlock(makeCFGBlock(1, {9}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(2, {9}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(3, {9}, TerminatorKind::Fallthrough, true));
+  std::map<BlockId, ActionId> Actions = {
+      {0, 5}, {1, 10}, {2, 20}, {3, 40}};
+  std::string Error;
+  CFExpr Built = buildFromStructuredCFG(
+      Cfg, 0, BlockId{9}, {0, 1, 2, 3}, Actions, &Error);
+  check(Error.empty(),
+        "switch_case_value: build failed: '" + Error + "'");
+  CFExpr Expected = CFExpr::Seq(
+      CFExpr::Action(5),
+      CFExpr::Switch(
+          50,
+          {
+              {std::int64_t{-1}, CFExpr::Action(10)},
+              {std::numeric_limits<std::int64_t>::max(),
+               CFExpr::Action(20)},
+          },
+          CFExpr::Action(40)));
+  expectEquivalent("switch_case_value_keys", Built, Expected);
+
+  // An invalid payload id must fall back to the case ordinal, never to -1
+  // (which is a valid signed switch constant).
+  StructuredCFG FallbackCfg;
+  CFGBlock FallbackSwitch;
+  FallbackSwitch.Id = 0;
+  FallbackSwitch.Terminator = TerminatorKind::Switch;
+  FallbackSwitch.Condition = PayloadRef{50};
+  FallbackSwitch.Successors = {3, 1, 2};
+  FallbackSwitch.Cases = {
+      {PayloadRef{}, 1, std::int64_t{-1}},
+      {PayloadRef{}, 2},
+  };
+  FallbackCfg.addBlock(std::move(FallbackSwitch));
+  FallbackCfg.addBlock(makeCFGBlock(1, {9}, TerminatorKind::Fallthrough,
+                                    /*HasStatements=*/true));
+  FallbackCfg.addBlock(makeCFGBlock(2, {9}, TerminatorKind::Fallthrough,
+                                    /*HasStatements=*/true));
+  FallbackCfg.addBlock(makeCFGBlock(3, {9}, TerminatorKind::Fallthrough,
+                                    /*HasStatements=*/true));
+  Error.clear();
+  CFExpr FallbackBuilt = buildFromStructuredCFG(
+      FallbackCfg, 0, BlockId{9}, {0, 1, 2, 3}, Actions, &Error);
+  check(Error.empty(),
+        "switch_case_value_fallback: build failed: '" + Error + "'");
+  CFExpr FallbackExpected = CFExpr::Switch(
+      50,
+      {
+          {std::int64_t{-1}, CFExpr::Action(10)},
+          {std::int64_t{1}, CFExpr::Action(20)},
+      },
+      CFExpr::Action(40));
+  expectEquivalent("switch_case_value_fallback_keys", FallbackBuilt,
+                   FallbackExpected);
+}
+
 void testBuildFromStructuredCFGErrors() {
   StructuredCFG Cfg;
   Cfg.addBlock(makeCFGBlock(0, {9}, TerminatorKind::Fallthrough, true));
@@ -897,6 +1057,7 @@ int main() {
        testSwitchFallthroughDefaultFromCFG},
       {"switch_case_order", testSwitchCaseOrder},
       {"switch_mutex_entailment", testSwitchMutexEntailment},
+      {"unreachable_semantics", testUnreachableSemantics},
       {"node_splitting_block_copy", testNodeSplittingBlockCopy},
       {"empty_condition_blocks_conjunction",
        testEmptyConditionBlocksConjunction},
@@ -916,6 +1077,10 @@ int main() {
        testBuildFromStructuredCFGCopiedBranchBlock},
       {"structured_cfg_copied_switch_block",
        testBuildFromStructuredCFGCopiedSwitchBlock},
+      {"structured_cfg_unreachable",
+       testBuildFromStructuredCFGUnreachable},
+      {"structured_cfg_switch_case_value",
+       testBuildFromStructuredCFGSwitchCaseValue},
       {"structured_cfg_build_errors", testBuildFromStructuredCFGErrors},
       {"multiple_indicator_variables", testMultipleIndicatorVariables},
       {"compiled_automata_api", testCompiledAutomataAPI},

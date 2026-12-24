@@ -95,6 +95,8 @@ struct CFExpr {
     Break,
     Continue,
     Return,
+    Unreachable, // terminator with no outgoing behavior (distinct from exit,
+                 // return, and diverging while(true) loops)
     Goto,        // LabelValue
     Label,       // LabelValue: label marker (usually used in Seq)
   };
@@ -138,6 +140,7 @@ struct CFExpr {
   static CFExpr Break();
   static CFExpr Continue();
   static CFExpr Return();
+  static CFExpr Unreachable();
   static CFExpr Goto(LabelId Label);
   static CFExpr Label(LabelId Label);
 };
@@ -241,8 +244,9 @@ VerifyResult verifyExprs(const CFExpr &Lhs, const CFExpr &Rhs,
 // Empty blocks (no statements) directly test their terminator condition;
 // non-empty blocks execute Action first.  ActionId defaults to BlockId unless
 // BlockActions overrides it.  Condition payload ids become CondIds, and switch
-// condition payload ids / case value payload ids become SwitchIds / CaseKeys
-// (an absent payload id falls back to block id / case ordinal).  Statement,
+// condition payload ids / switch case constants become SwitchIds / CaseKeys
+// (SwitchCase::CaseValue is preferred; without it an absent payload id falls
+// back to block id / case ordinal).  Statement,
 // condition and switch case value payloads are read through the block's body
 // block so unmaterialized copied blocks keep the original semantics while
 // control-flow edges still come from the block itself.  Edges leaving the

@@ -69,6 +69,8 @@ struct RegionViewSwitchCase {
   cfgkat::CaseKey Key = 0;
   PayloadRef Payload;
   BlockId Target = InvalidBlockId;
+  // Source case constant carried through from CFGBlock::Cases when available.
+  std::optional<std::int64_t> CaseValue;
 };
 
 struct RegionViewSwitch {

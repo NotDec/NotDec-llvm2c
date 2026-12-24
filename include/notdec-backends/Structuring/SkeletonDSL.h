@@ -99,6 +99,7 @@ enum class StatementKind {
   Break,              // break;
   Continue,           // continue;
   Return,             // return;
+  Unreachable,        // unreachable;
   Goto,               // goto <label>;
   Label,              // <label>: stmt
 };

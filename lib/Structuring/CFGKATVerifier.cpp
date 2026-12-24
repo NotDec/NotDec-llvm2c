@@ -192,6 +192,12 @@ CFExpr CFExpr::Return() {
   return Expr;
 }
 
+CFExpr CFExpr::Unreachable() {
+  CFExpr Expr;
+  Expr.Kind = Kind::Unreachable;
+  return Expr;
+}
+
 CFExpr CFExpr::Goto(LabelId Label) {
   CFExpr Expr;
   Expr.Kind = Kind::Goto;
@@ -348,6 +354,8 @@ bool collectExpr(const CFExpr &Expr, Alphabet &Alpha, std::string &Error,
     }
     return true;
   case CFExpr::Kind::Return:
+    return true;
+  case CFExpr::Kind::Unreachable:
     return true;
   case CFExpr::Kind::Goto:
     Alpha.GotoLabels.insert(Expr.LabelValue);
@@ -640,7 +648,15 @@ struct AtomTest {
   }
 };
 
-enum class OutcomeKind { Reject, Accept, Break, Return, Goto, Action };
+enum class OutcomeKind {
+  Reject,
+  Accept,
+  Break,
+  Return,
+  Unreachable,
+  Goto,
+  Action,
+};
 
 struct Outcome {
   OutcomeKind Kind = OutcomeKind::Reject;
@@ -766,6 +782,10 @@ Outcome makeBreak(std::uint32_t Env) {
 
 Outcome makeReturn(std::uint32_t Env) {
   return makeOutcome(OutcomeKind::Return, Env);
+}
+
+Outcome makeUnreachable(std::uint32_t Env) {
+  return makeOutcome(OutcomeKind::Unreachable, Env);
 }
 
 // ---------------------------------------------------------------------------
@@ -1528,6 +1548,12 @@ PhiAut buildExpr(BuilderContext &Ctx, const CFExpr &Expr) {
         makeConstantDyn(Ctx, [](std::uint32_t E) { return makeReturn(E); });
     return Result;
   }
+  case CFExpr::Kind::Unreachable: {
+    PhiAut Result;
+    Result.Start =
+        makeConstantDyn(Ctx, [](std::uint32_t E) { return makeUnreachable(E); });
+    return Result;
+  }
   case CFExpr::Kind::Goto: {
     PhiAut Result;
     Result.Start = makeConstantDyn(
@@ -1789,7 +1815,8 @@ public:
           Tree, Assignment{},
           [&](const Outcome &Value, const Assignment &) -> bool {
             if (Value.Kind == OutcomeKind::Accept ||
-                Value.Kind == OutcomeKind::Return) {
+                Value.Kind == OutcomeKind::Return ||
+                Value.Kind == OutcomeKind::Unreachable) {
               AcceptCapable[CurrentIndex] = true;
             } else if (Value.Kind == OutcomeKind::Action) {
               OutTargets[CurrentIndex].push_back(Value.Next);
@@ -1858,6 +1885,10 @@ private:
     return Factory.leaf(makeOutcome(OutcomeKind::Return, Env));
   }
 
+  TreePtr unreachableLeaf(std::uint32_t Env = 0) {
+    return Factory.leaf(makeOutcome(OutcomeKind::Unreachable, Env));
+  }
+
   TreePtr lowerJumpTree(
       const TreePtr &Tree,
       const std::function<TreePtr(LabelId, std::uint32_t)> &LookupJump,
@@ -1874,6 +1905,8 @@ private:
         return acceptLeaf(Value.Env);
       case OutcomeKind::Return:
         return returnLeaf(Value.Env);
+      case OutcomeKind::Unreachable:
+        return unreachableLeaf(Value.Env);
       case OutcomeKind::Break:
         return rejectLeaf();
       case OutcomeKind::Goto:
@@ -2044,6 +2077,8 @@ private:
         return acceptLeaf(Value.Env);
       case OutcomeKind::Return:
         return returnLeaf(Value.Env);
+      case OutcomeKind::Unreachable:
+        return unreachableLeaf(Value.Env);
       case OutcomeKind::Break:
         return rejectLeaf();
       case OutcomeKind::Goto:
@@ -2164,6 +2199,8 @@ std::string describeMismatch(const Outcome &Lhs, const Outcome &Rhs) {
       return "reaches region exit";
     case OutcomeKind::Return:
       return "returns directly (function return)";
+    case OutcomeKind::Unreachable:
+      return "hits unreachable";
     case OutcomeKind::Action:
       return "executes action";
     case OutcomeKind::Break:
@@ -2233,6 +2270,10 @@ void compareTrees(LoweredSide &LhsSide, LoweredSide &RhsSide,
     if (Mode == VerifyMode::LocalRegion &&
         LhsValue.Kind == OutcomeKind::Return &&
         RhsValue.Kind == OutcomeKind::Return) {
+      return;
+    }
+    if (LhsValue.Kind == OutcomeKind::Unreachable &&
+        RhsValue.Kind == OutcomeKind::Unreachable) {
       return;
     }
     if (LhsValue.Kind == OutcomeKind::Action &&
@@ -2827,9 +2868,28 @@ CFExpr buildFromStructuredCFG(
       std::set<CaseKey> SeenKeys;
       for (std::size_t I = 0; I < Block.Cases.size(); ++I) {
         const SwitchCase &Case = Block.Cases[I];
-        CaseKey Key = BodyBlock.Cases[I].Value.isValid()
-                          ? static_cast<CaseKey>(BodyBlock.Cases[I].Value.Id)
-                          : static_cast<CaseKey>(I);
+        const SwitchCase &MetaCase = BodyBlock.Cases[I];
+        std::optional<std::int64_t> CaseValue = MetaCase.CaseValue;
+        if (!CaseValue.has_value()) {
+          CaseValue = Case.CaseValue;
+        }
+        CaseKey Key = static_cast<CaseKey>(I);
+        if (CaseValue.has_value()) {
+          Key = *CaseValue;
+        } else if (MetaCase.Value.isValid()) {
+          const std::uint64_t Raw =
+              static_cast<std::uint64_t>(MetaCase.Value.Id);
+          if (Raw <= static_cast<std::uint64_t>(
+                         std::numeric_limits<CaseKey>::max())) {
+            Key = static_cast<CaseKey>(Raw);
+          }
+        } else if (Case.Value.isValid()) {
+          const std::uint64_t Raw = static_cast<std::uint64_t>(Case.Value.Id);
+          if (Raw <= static_cast<std::uint64_t>(
+                         std::numeric_limits<CaseKey>::max())) {
+            Key = static_cast<CaseKey>(Raw);
+          }
+        }
         if (!SeenKeys.insert(Key).second) {
           setError("duplicate switch case key " + std::to_string(Key) +
                    " in block " + std::to_string(Id));
@@ -2852,7 +2912,7 @@ CFExpr buildFromStructuredCFG(
       Terminator = CFExpr::Return();
       break;
     case TerminatorKind::Unreachable:
-      Terminator = CFExpr::While(BoolExpr::True(), CFExpr::Empty());
+      Terminator = CFExpr::Unreachable();
       break;
     }
     if (!LocalError.empty()) {
