@@ -870,6 +870,7 @@ void renderStructuredNode(const StructuredTree &Tree,
   }
   case StructuredNodeKind::Switch:
   {
+    bool isBoolValuedExpr(const ExprPtr &Expr);
     if (Node->Children.empty() &&
         (!Node->StructuredCases.empty() || Node->Default != InvalidNodeId)) {
       const Expression *CondExpr =
@@ -881,6 +882,8 @@ void renderStructuredNode(const StructuredTree &Tree,
           renderStructuredNode(Tree, Payloads, Node->Default, Out, InLoop);
           break;
         }
+        const bool CondIsBool = isBoolValuedExpr(
+            std::make_shared<Expression>(*CondExpr));
         bool AllCasesResolvable = true;
         for (const auto &Case : Node->StructuredCases) {
           const Expression *CaseVal =
@@ -891,6 +894,16 @@ void renderStructuredNode(const StructuredTree &Tree,
             AllCasesResolvable = false;
             break;
           }
+          if (CondIsBool) {
+            const auto *Lit =
+                std::get_if<LiteralExpr>(&CaseVal->Node);
+            if (Lit == nullptr ||
+                (Lit->Text != "0" && Lit->Text != "false" &&
+                 Lit->Text != "1" && Lit->Text != "true")) {
+              AllCasesResolvable = false;
+              break;
+            }
+          }
         }
         if (AllCasesResolvable) {
           IfStatement Chain;
@@ -899,10 +912,20 @@ void renderStructuredNode(const StructuredTree &Tree,
             const auto &Case = Node->StructuredCases[I];
             const Expression *CaseVal =
                 payloadExpression(Payloads, Case.Value);
+            ExprPtr CaseExpr = std::make_shared<Expression>(*CaseVal);
+            if (CondIsBool) {
+              const auto *Lit =
+                  std::get_if<LiteralExpr>(&CaseVal->Node);
+              const bool IsTrue =
+                  Lit != nullptr &&
+                  (Lit->Text == "1" || Lit->Text == "true");
+              CaseExpr = makeExpr(
+                  LiteralExpr{IsTrue ? "true" : "false", ""});
+            }
             IfStatement If;
             If.Condition = makeExpr(BinaryExpr{
                 std::make_shared<Expression>(*CondExpr), "==",
-                std::make_shared<Expression>(*CaseVal), 100});
+                CaseExpr, 100});
             If.Then = makeBlock(Block{});
             renderStructuredNode(Tree, Payloads, Case.Body, *If.Then,
                                  InLoop);
