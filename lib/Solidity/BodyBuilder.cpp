@@ -2368,6 +2368,9 @@ std::optional<ExprPtr> evmCallEscapeExpr(const llvm::CallBase &Call) {
 // materialize memory as Solidity variables, so such a read has no high-level
 // expression, but it is still a real value; render it as the __evm_mload
 // intrinsic instead of collapsing it to an unresolved placeholder.
+std::optional<ExprPtr> allocPointerAddressExpr(const llvm::Value *Ptr,
+                                               unsigned Depth = 0);
+
 std::optional<ExprPtr> rawMemoryLoadExpr(const llvm::LoadInst &Load) {
   if (!Load.getType()->isIntegerTy(256)) {
     return std::nullopt;
@@ -2378,8 +2381,25 @@ std::optional<ExprPtr> rawMemoryLoadExpr(const llvm::LoadInst &Load) {
                              {makeExpr(LiteralExpr{"0", ""})},
                              {}});
   }
-  const llvm::Value *Offset = memoryOffsetOfPointer(Load.getPointerOperand());
-  if (Offset == nullptr || dependsOnPointerAddress(*Offset)) {
+  const llvm::Value *Pointer = Load.getPointerOperand();
+  const llvm::Value *Offset = memoryOffsetOfPointer(Pointer);
+  if (Offset == nullptr) {
+    // A direct calloc-backed pointer (or a GEP off one) has no EVM memory
+    // offset; render its load through the symbolic allocation base.  Never
+    // reinterpret a demoted-slot load as an allocation address here.
+    if (demotedSlotName(Pointer) != nullptr) {
+      return std::nullopt;
+    }
+    auto AllocAddr = allocPointerAddressExpr(Pointer);
+    if (!AllocAddr || containsBareDynamicValue(*AllocAddr) ||
+        containsUnresolvedValue(*AllocAddr)) {
+      return std::nullopt;
+    }
+    recordIntrinsicUse("__evm_mload");
+    return makeExpr(CallExpr{makeExpr(IdentifierExpr{"__evm_mload"}),
+                             {std::move(*AllocAddr)}, {}});
+  }
+  if (dependsOnPointerAddress(*Offset)) {
     return std::nullopt;
   }
   ExprPtr OffsetExpr = valueExpr(*Offset);
@@ -2408,7 +2428,7 @@ ExprPtr makeEvmMloadExpr(ExprPtr OffsetExpr, std::uint64_t ByteOff) {
 }
 
 std::optional<ExprPtr> allocPointerAddressExpr(const llvm::Value *Ptr,
-                                               unsigned Depth = 0) {
+                                               unsigned Depth) {
   if (Depth > 8) {
     return std::nullopt;
   }
@@ -3424,6 +3444,19 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
   // A rewritten dynamic-buffer base is a symbolic allocation, not a word.
   if (std::optional<ExprPtr> AllocBase = allocBaseExpr(V)) {
     return *AllocBase;
+  }
+  if (V.getType()->isPointerTy() && isHostAllocationPointer(&V)) {
+    if (std::optional<ExprPtr> Base = allocBaseForPointer(&V)) {
+      return *Base;
+    }
+  }
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(&V);
+      CE != nullptr && CE->getOpcode() == llvm::Instruction::IntToPtr) {
+    if (const auto *CI =
+            llvm::dyn_cast_or_null<llvm::ConstantInt>(CE->getOperand(0));
+        CI != nullptr && CI->getBitWidth() > 1 && CI->getBitWidth() <= 256) {
+      return makeExpr(LiteralExpr{formatInteger(CI->getValue()), ""});
+    }
   }
   if (std::optional<llvm::APInt> Int = constantIntValue(&V)) {
     return makeExpr(LiteralExpr{formatInteger(*Int), ""});
@@ -4764,42 +4797,6 @@ Block BodyBuilder::readBody(const llvm::Function &F,
       }
     }
 
-    // A call to a helper that returns several words is destructured into locals
-    // at the call position ("(t0, t1) = helper(...);"): Solidity cannot project
-    // a tuple inside an expression, so the extractvalue uses read the locals.
-    for (const llvm::BasicBlock &BB : F) {
-      for (const llvm::Instruction &I : BB) {
-        const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
-        if (Call == nullptr || !isMultiWordStructType(Call->getType()) ||
-            !renderedHelperCallExpr(*Call).has_value()) {
-          continue;
-        }
-        bool Destructured = false;
-        for (const llvm::User *User : Call->users()) {
-          if (llvm::isa<llvm::ExtractValueInst>(User)) {
-            Destructured = true;
-            break;
-          }
-        }
-        if (!Destructured) {
-          continue;
-        }
-        unsigned Count =
-            llvm::cast<llvm::StructType>(Call->getType())->getNumElements();
-        std::vector<std::string> Names;
-        for (unsigned Index = 0; Index < Count; ++Index) {
-          std::string Name;
-          do {
-            Name = "temp_" + std::to_string(TempCount++);
-          } while (nameIsTaken(Name, ParameterTypes, ArgumentNames,
-                               StorageSlots));
-          HoistedNames.push_back(Name);
-          Names.push_back(std::move(Name));
-        }
-        StructReturns.emplace(Call, std::move(Names));
-      }
-    }
-
     // Each phi merge gets a dephication variable (see PhiValueNameMap).  The
     // assignment targets and the merge's read both go through this name, so it
     // has to be declared like a materialized temporary.  Phis whose SSA name is
@@ -4829,10 +4826,10 @@ Block BodyBuilder::readBody(const llvm::Function &F,
 
     // SSA values demoted back to memory by demoteSSA(): the value lives in an
     // i256 alloca and every read is a "<name>.reload" load.  Render the slot as
-    // a local so values that crossed a merge point stay expressible.  A slot is
-    // only taken when all of its stores are recovered, and accepting a slot can
-    // make another one recoverable (its store may read the accepted slot), so
-    // accept in rounds until nothing changes.
+    // a local so values that crossed a merge point stay expressible.  Every
+    // candidate starts addressable; the joint fixed point below drops slots
+    // whose stores stay unresolved, propagating to the slots whose stores read
+    // them (mutually dependent loop slots survive together).
     std::vector<std::pair<const llvm::Value *, std::string>> Pending;
     for (const llvm::BasicBlock &BB : F) {
       for (const llvm::Instruction &I : BB) {
@@ -4840,21 +4837,64 @@ Block BodyBuilder::readBody(const llvm::Function &F,
         if (Alloca == nullptr || !isDemotedSlotCandidate(*Alloca)) {
           continue;
         }
-        Pending.emplace_back(
-            Alloca, demotedSlotLocalName(*Alloca, TempCount, ParameterTypes,
-                                         ArgumentNames, StorageSlots,
-                                         ReservedNames));
+        std::string Name = demotedSlotLocalName(
+            *Alloca, TempCount, ParameterTypes, ArgumentNames, StorageSlots,
+            ReservedNames);
+        DemotedValues.emplace(Alloca, Name);
+        Pending.emplace_back(Alloca, std::move(Name));
       }
     }
-    // Start with every slot addressable and drop the ones whose stores stay
-    // unresolved, propagating to a fixed point (dropping a slot taints the
-    // slots whose stores read it).  Accepting already-clean slots one by one
-    // instead would never accept the mutually dependent slots that loops
-    // produce: a loop counter's store reads the slot of the value it
-    // increments, and that slot's store reads the counter's.
-    for (const auto &Entry : Pending) {
-      DemotedValues.emplace(Entry.first, Entry.second);
+
+    // A call to a helper that returns several words is destructured into locals
+    // at the call position ("(t0, t1) = helper(...);"): Solidity cannot project
+    // a tuple inside an expression, so the extractvalue uses read the locals.
+    // A helper call whose pointer arguments pass through a demoted slot only
+    // becomes renderable once the demoted slots are known; collect every such
+    // call while all slots are provisionally addressable, but defer its names
+    // until the joint fixed point decides which entries survive.
+    std::vector<std::pair<const llvm::Value *, std::vector<std::string>>>
+        PendingStructReturns;
+    for (const llvm::BasicBlock &BB : F) {
+      for (const llvm::Instruction &I : BB) {
+        const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+        if (Call == nullptr || !isMultiWordStructType(Call->getType()) ||
+            !renderedHelperCallExpr(*Call).has_value()) {
+          continue;
+        }
+        bool Destructured = false;
+        for (const llvm::User *User : Call->users()) {
+          if (llvm::isa<llvm::ExtractValueInst>(User)) {
+            Destructured = true;
+            break;
+          }
+        }
+        if (!Destructured) {
+          continue;
+        }
+        unsigned Count =
+            llvm::cast<llvm::StructType>(Call->getType())->getNumElements();
+        std::vector<std::string> Names;
+        for (unsigned Index = 0; Index < Count; ++Index) {
+          std::string Name;
+          do {
+            Name = "temp_" + std::to_string(TempCount++);
+          } while (nameIsTaken(Name, ParameterTypes, ArgumentNames,
+                               StorageSlots) ||
+                   !ReservedNames.insert(Name).second);
+          Names.push_back(std::move(Name));
+        }
+        auto &PendingEntry =
+            PendingStructReturns.emplace_back(Call, std::move(Names));
+        StructReturns.emplace(Call, PendingEntry.second);
+      }
     }
+
+    // Start with every slot addressable and every collected struct return
+    // present, then shrink both tables jointly to a fixed point.  Dropping a
+    // slot taints slots whose stores read it and calls whose arguments pass
+    // through it; dropping a struct return can taint a slot whose store reads
+    // the call's extractvalue.  Both tables only shrink, so this terminates with
+    // the greatest mutually consistent subset.
     bool Changed = true;
     while (Changed) {
       Changed = false;
@@ -4865,6 +4905,23 @@ Block BodyBuilder::readBody(const llvm::Function &F,
         }
         It = DemotedValues.erase(It);
         Changed = true;
+      }
+      for (auto It = StructReturns.begin(); It != StructReturns.end();) {
+        const auto *Call = llvm::cast<llvm::CallBase>(It->first);
+        if (renderedHelperCallExpr(*Call).has_value()) {
+          ++It;
+          continue;
+        }
+        It = StructReturns.erase(It);
+        Changed = true;
+      }
+    }
+    for (const auto &Entry : PendingStructReturns) {
+      if (StructReturns.count(Entry.first) == 0) {
+        continue;
+      }
+      for (const std::string &Name : Entry.second) {
+        HoistedNames.push_back(Name);
       }
     }
     for (const auto &Entry : Pending) {
