@@ -21,6 +21,7 @@ private:
   Contract readContract(const llvm::Module &M,
                         const ::notdec::llvm2c::HTypeResult *HT);
   static void readEvents(const llvm::Module &M, Contract &Result);
+  static void readErrors(const llvm::Module &M, Contract &Result);
   static void readStateVariables(const ::notdec::llvm2c::HTypeResult &HT,
                                  Contract &Result,
                                  StorageSlotMap &StorageSlots);

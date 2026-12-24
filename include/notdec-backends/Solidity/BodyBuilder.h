@@ -75,6 +75,16 @@ public:
   };
   static std::optional<KnownEventSpec>
   lookupKnownEvent(const llvm::Instruction &I);
+  struct KnownCustomErrorParam {
+    std::string Type;
+    std::string Name;
+  };
+  struct KnownCustomErrorSpec {
+    std::string Name;
+    std::vector<KnownCustomErrorParam> Params;
+  };
+  static std::optional<KnownCustomErrorSpec>
+  lookupKnownCustomError(const llvm::Instruction &I);
   static std::optional<std::string>
   getEventName(const llvm::Instruction &I, llvm::StringRef Kind);
   static std::vector<ExprPtr> getEventTopicArguments(const llvm::Instruction &I);

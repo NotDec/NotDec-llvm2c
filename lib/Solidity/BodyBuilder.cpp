@@ -2278,6 +2278,18 @@ std::optional<ExprPtr> rawMemoryLoadExpr(const llvm::LoadInst &Load) {
       {wordOperandExpr(std::move(OffsetExpr), *Offset)}, {}});
 }
 
+ExprPtr makeEvmMloadExpr(ExprPtr OffsetExpr, std::uint64_t ByteOff) {
+  ExprPtr Addr = std::move(OffsetExpr);
+  if (ByteOff != 0) {
+    Addr = makeBinaryExpr(std::move(Addr), "+",
+                          makeExpr(LiteralExpr{std::to_string(ByteOff), ""}),
+                          11);
+  }
+  recordIntrinsicUse("__evm_mload");
+  return makeExpr(CallExpr{makeExpr(IdentifierExpr{"__evm_mload"}),
+                           {std::move(Addr)}, {}});
+}
+
 std::optional<ExprPtr> allocPointerAddressExpr(const llvm::Value *Ptr,
                                                unsigned Depth = 0) {
   if (Depth > 8) {
@@ -5216,6 +5228,145 @@ BodyBuilder::lookupKnownEvent(const llvm::Instruction &I) {
   return std::nullopt;
 }
 
+std::optional<BodyBuilder::KnownCustomErrorSpec>
+BodyBuilder::lookupKnownCustomError(const llvm::Instruction &I) {
+  if (getStringMetadata(I, "notdec.solidity.revert") !=
+      "custom_error_candidate") {
+    return std::nullopt;
+  }
+  std::optional<std::string> Selector =
+      getStringMetadata(I, "notdec.solidity_revert.selector");
+  if (!Selector.has_value()) {
+    return std::nullopt;
+  }
+  llvm::StringRef Raw(*Selector);
+  if (Raw.starts_with("0x") || Raw.starts_with("0X")) {
+    Raw = Raw.drop_front(2);
+  }
+  if (Raw.empty() || Raw.size() > 8) {
+    return std::nullopt;
+  }
+  std::string Normalized(8 - Raw.size(), '0');
+  for (char C : Raw) {
+    if (!std::isxdigit(static_cast<unsigned char>(C))) {
+      return std::nullopt;
+    }
+    Normalized.push_back(
+        static_cast<char>(std::tolower(static_cast<unsigned char>(C))));
+  }
+
+  struct Entry {
+    const char *Selector;
+    const char *Name;
+    std::initializer_list<KnownCustomErrorParam> Params;
+  };
+  static const Entry kKnownCustomErrors[] = {
+      {"118cdaa7", "OwnableUnauthorizedAccount",
+       {{"address", "account"}}},
+      {"1e4fbdf7", "OwnableInvalidOwner", {{"address", "owner"}}},
+      {"e450d38c", "ERC20InsufficientBalance",
+       {{"address", "sender"}, {"uint256", "balance"}, {"uint256", "needed"}}},
+      {"96c6fd1e", "ERC20InvalidSender", {{"address", "sender"}}},
+      {"ec442f05", "ERC20InvalidReceiver", {{"address", "receiver"}}},
+      {"fb8f41b2", "ERC20InsufficientAllowance",
+       {{"address", "spender"}, {"uint256", "allowance"}, {"uint256", "needed"}}},
+      {"e602df05", "ERC20InvalidApprover", {{"address", "approver"}}},
+      {"94280d62", "ERC20InvalidSpender", {{"address", "spender"}}},
+      {"89c62b64", "ERC721InvalidOwner", {{"address", "owner"}}},
+      {"7e273289", "ERC721NonexistentToken", {{"uint256", "tokenId"}}},
+      {"64283d7b", "ERC721IncorrectOwner",
+       {{"address", "sender"}, {"uint256", "tokenId"}, {"address", "owner"}}},
+      {"73c6ac6e", "ERC721InvalidSender", {{"address", "sender"}}},
+      {"64a0ae92", "ERC721InvalidReceiver", {{"address", "receiver"}}},
+      {"177e802f", "ERC721InsufficientApproval",
+       {{"address", "operator"}, {"uint256", "tokenId"}}},
+      {"a9fbf51f", "ERC721InvalidApprover", {{"address", "approver"}}},
+      {"5b08ba18", "ERC721InvalidOperator", {{"address", "operator"}}},
+      {"9996b315", "AddressEmptyCode", {{"address", "target"}}},
+      {"cd786059", "AddressInsufficientBalance", {{"address", "account"}}},
+      {"1425ea42", "FailedInnerCall", {}},
+      {"5274afe7", "SafeERC20FailedOperation", {{"address", "token"}}},
+      {"f92ee8a9", "InvalidInitialization", {}},
+      {"d7e6bcf8", "NotInitializing", {}},
+      {"e07c8dba", "UUPSUnauthorizedCallContext", {}},
+      {"aa1d49a4", "UUPSUnsupportedProxiableUUID", {{"bytes32", "slot"}}},
+      {"4c9c8ce3", "ERC1967InvalidImplementation",
+       {{"address", "implementation"}}},
+      {"b398979f", "ERC1967NonPayable", {}},
+      {"e2517d3f", "AccessControlUnauthorizedAccount",
+       {{"address", "account"}, {"bytes32", "neededRole"}}},
+      {"6697b232", "AccessControlBadConfirmation", {}},
+      {"d93c0665", "EnforcedPause", {}},
+      {"8dfc202b", "ExpectedPause", {}},
+      {"3ee5aeb5", "ReentrancyGuardReentrantCall", {}},
+      {"f645eedf", "ECDSAInvalidSignature", {}},
+      {"fce698f7", "ECDSAInvalidSignatureLength", {{"uint256", "length"}}},
+      {"d78bce0c", "ECDSAInvalidSignatureS", {{"bytes32", "s"}}},
+      {"09bde339", "InvalidProof", {}},
+      {"1f2a2005", "ZeroAmount", {}},
+      {"62791302", "ERC2612ExpiredSignature", {{"uint256", "deadline"}}},
+      {"4b800e46", "ERC2612InvalidSigner",
+       {{"address", "signer"}, {"address", "owner"}}},
+      {"b3512b0c", "InvalidShortString", {}},
+  };
+  const Entry *Matched = nullptr;
+  for (const Entry &E : kKnownCustomErrors) {
+    if (Normalized == E.Selector) {
+      Matched = &E;
+      break;
+    }
+  }
+  if (Matched == nullptr) {
+    return std::nullopt;
+  }
+  KnownCustomErrorSpec Spec{
+      Matched->Name,
+      std::vector<KnownCustomErrorParam>(Matched->Params.begin(),
+                                         Matched->Params.end())};
+
+  if (std::optional<std::string> CountStr = getStringMetadata(
+          I, "notdec.solidity_revert.custom_error_arg_count")) {
+    std::uint64_t Count = 0;
+    if (llvm::StringRef(*CountStr).getAsInteger(10, Count) ||
+        Count != Spec.Params.size()) {
+      return std::nullopt;
+    }
+  } else if (!Spec.Params.empty()) {
+    const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+    if (Call == nullptr || Call->arg_size() < 3) {
+      return std::nullopt;
+    }
+    const llvm::Value *OffsetVal = Call->getArgOperand(1);
+    const llvm::Value *Size = Call->getArgOperand(2);
+    const std::uint64_t Expected = 4 + 32 * Spec.Params.size();
+    bool SizeMatches = false;
+    if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(Size)) {
+      SizeMatches = CI->getValue() == Expected;
+    } else if (const auto *Sub = llvm::dyn_cast<llvm::BinaryOperator>(Size);
+               Sub != nullptr &&
+               Sub->getOpcode() == llvm::Instruction::Sub &&
+               Sub->getOperand(1) == OffsetVal) {
+      const auto *Add =
+          llvm::dyn_cast<llvm::BinaryOperator>(Sub->getOperand(0));
+      if (Add != nullptr && Add->getOpcode() == llvm::Instruction::Add) {
+        for (unsigned K = 0; K < 2; ++K) {
+          if (Add->getOperand(K) == OffsetVal) {
+            if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(
+                    Add->getOperand(1 - K));
+                CI != nullptr && CI->getValue() == Expected) {
+              SizeMatches = true;
+            }
+          }
+        }
+      }
+    }
+    if (!SizeMatches) {
+      return std::nullopt;
+    }
+  }
+  return Spec;
+}
+
 std::optional<std::string>
 BodyBuilder::getEventName(const llvm::Instruction &I, llvm::StringRef Kind) {
   const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
@@ -5810,6 +5961,145 @@ Statement BodyBuilder::formatRevertStatement(const llvm::Instruction &I,
               return std::move(*Recovered);
             }
           }
+        }
+      }
+    }
+  }
+
+  if (Kind == "custom_error_candidate") {
+    if (std::optional<KnownCustomErrorSpec> Spec = lookupKnownCustomError(I)) {
+      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+      if (Call != nullptr && Call->arg_size() >= 3) {
+        const llvm::Value *OffsetVal = Call->getArgOperand(1);
+        const llvm::Value *BasePtr = nullptr;
+        if (const auto *P2I = llvm::dyn_cast<llvm::PtrToIntInst>(OffsetVal)) {
+          BasePtr = P2I->getOperand(0)->stripPointerCasts();
+        }
+        auto getConstOffsetFrom =
+            [&](const llvm::Value *V,
+                const llvm::Value *Base) -> std::optional<std::uint64_t> {
+          std::uint64_t Total = 0;
+          for (unsigned Depth = 0; Depth < 8; ++Depth) {
+            if (V == Base) {
+              return Total;
+            }
+            const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V);
+            if (BO == nullptr || BO->getOpcode() != llvm::Instruction::Add) {
+              return std::nullopt;
+            }
+            const llvm::Value *Next = BO->getOperand(0);
+            const auto *CI =
+                llvm::dyn_cast<llvm::ConstantInt>(BO->getOperand(1));
+            if (CI == nullptr) {
+              Next = BO->getOperand(1);
+              CI = llvm::dyn_cast<llvm::ConstantInt>(BO->getOperand(0));
+            }
+            if (CI == nullptr || CI->getValue().getActiveBits() > 64) {
+              return std::nullopt;
+            }
+            Total += CI->getValue().getZExtValue();
+            V = Next;
+          }
+          return std::nullopt;
+        };
+        auto matchStoreOffset = [&](const llvm::Value *Ptr,
+                                    std::uint64_t ByteOff) -> bool {
+          Ptr = Ptr->stripPointerCasts();
+          if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr);
+              GEP != nullptr && BasePtr != nullptr &&
+              GEP->getPointerOperand()->stripPointerCasts() == BasePtr &&
+              GEP->getNumIndices() == 1 &&
+              GEP->getSourceElementType()->isIntegerTy(8)) {
+            if (const auto *CI =
+                    llvm::dyn_cast<llvm::ConstantInt>(GEP->getOperand(1));
+                CI != nullptr && CI->getValue() == ByteOff) {
+              return true;
+            }
+          }
+          if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr)) {
+            if (std::optional<std::uint64_t> Off =
+                    getConstOffsetFrom(ITP->getOperand(0), OffsetVal);
+                Off.has_value() && *Off == ByteOff) {
+              return true;
+            }
+          }
+          if (ByteOff == 0 && BasePtr != nullptr && Ptr == BasePtr) {
+            return true;
+          }
+          return false;
+        };
+        auto toWord = [](ExprPtr E) -> ExprPtr {
+          E = wordCastAddressExpr(std::move(E));
+          if (isBoolValuedExpr(E)) {
+            E = makeExpr(ConditionalExpr{
+                std::move(E), makeExpr(LiteralExpr{"1", ""}),
+                makeExpr(LiteralExpr{"0", ""})});
+          }
+          return E;
+        };
+
+        ExprPtr OffsetExpr =
+            wordOperandExpr(valueExpr(*OffsetVal), *OffsetVal);
+        bool OffsetResolved = !containsUnresolvedValue(OffsetExpr) &&
+                              !containsBareDynamicValue(OffsetExpr);
+        bool AllRendered = true;
+        std::vector<ExprPtr> Args;
+        Args.reserve(Spec->Params.size());
+        for (std::size_t W = 0; W < Spec->Params.size(); ++W) {
+          const std::uint64_t ByteOff = 4 + 32 * W;
+          bool FoundStore = false;
+          bool StoreUnresolved = false;
+          ExprPtr Arg;
+          unsigned Steps = 0;
+          for (const llvm::Instruction *Prev = I.getPrevNode();
+               Prev != nullptr && Steps < 48;
+               Prev = Prev->getPrevNode(), ++Steps) {
+            const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Prev);
+            if (Store == nullptr ||
+                !matchStoreOffset(Store->getPointerOperand(), ByteOff)) {
+              continue;
+            }
+            FoundStore = true;
+            Arg = valueExpr(*Store->getValueOperand());
+            if (containsUnresolvedValue(Arg) ||
+                containsBareDynamicValue(Arg)) {
+              StoreUnresolved = true;
+            }
+            break;
+          }
+          if (StoreUnresolved) {
+            AllRendered = false;
+            break;
+          }
+          if (!FoundStore) {
+            if (!OffsetResolved) {
+              AllRendered = false;
+              break;
+            }
+            Arg = makeEvmMloadExpr(OffsetExpr, ByteOff);
+          }
+          llvm::StringRef Type(Spec->Params[W].Type);
+          if (Type == "address") {
+            if (!isMsgSenderExpr(Arg)) {
+              Arg = toWord(std::move(Arg));
+              Arg = makeExpr(CallExpr{
+                  makeExpr(IdentifierExpr{"address"}),
+                  {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
+                                     {std::move(Arg)}, {}})},
+                  {}});
+            }
+          } else if (Type == "uint256") {
+            Arg = toWord(std::move(Arg));
+          } else {
+            Arg = toWord(std::move(Arg));
+            Arg = makeExpr(CallExpr{
+                makeExpr(IdentifierExpr{Type.str()}), {std::move(Arg)}, {}});
+          }
+          Args.push_back(std::move(Arg));
+        }
+        if (AllRendered) {
+          return makeStmt(RevertStatement{
+              makeExpr(IdentifierExpr{Spec->Name}), std::move(Args), ""});
         }
       }
     }

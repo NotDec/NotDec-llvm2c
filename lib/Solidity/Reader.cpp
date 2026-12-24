@@ -474,6 +474,7 @@ Contract Reader::readContract(const llvm::Module &M,
   BodyBuilder::clearUsedIntrinsics();
   StorageSlotMap StorageSlots;
   readEvents(M, Result);
+  readErrors(M, Result);
   EventParamTypeMap EventParamTypes;
   for (const EventDecl &Event : Result.Events) {
     std::vector<std::string> Types;
@@ -657,6 +658,36 @@ void Reader::readEvents(const llvm::Module &M, Contract &Result) {
         }
         Names.push_back(*Name);
         Result.Events.push_back(EventDecl{*Name, std::move(Params)});
+      }
+    }
+  }
+}
+
+void Reader::readErrors(const llvm::Module &M, Contract &Result) {
+  for (const llvm::Function &F : M.functions()) {
+    if (F.isDeclaration()) {
+      continue;
+    }
+    for (const llvm::BasicBlock &BB : F) {
+      for (const llvm::Instruction &I : BB) {
+        std::optional<BodyBuilder::KnownCustomErrorSpec> Spec =
+            BodyBuilder::lookupKnownCustomError(I);
+        if (!Spec.has_value()) {
+          continue;
+        }
+        auto Existing = std::find_if(
+            Result.Errors.begin(), Result.Errors.end(),
+            [&](const ErrorDecl &Error) { return Error.Name == Spec->Name; });
+        if (Existing != Result.Errors.end()) {
+          continue;
+        }
+        std::vector<Parameter> Params;
+        Params.reserve(Spec->Params.size());
+        for (const BodyBuilder::KnownCustomErrorParam &P : Spec->Params) {
+          Params.push_back(Parameter{TypeRef{P.Type}, P.Name,
+                                     /*DataLocation=*/"", false});
+        }
+        Result.Errors.push_back(ErrorDecl{Spec->Name, std::move(Params)});
       }
     }
   }
