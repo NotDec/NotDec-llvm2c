@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -28,6 +30,8 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/Path.h>
 
 namespace notdec::backend::solidity {
 
@@ -5589,6 +5593,58 @@ const std::set<std::string> &BodyBuilder::usedIntrinsics() {
   return ActiveIntrinsicUses;
 }
 
+namespace {
+
+std::string resolveEventSignaturesPath() {
+  if (const char *EnvPath = std::getenv("NOTDEC_EVENT_SIGNATURES");
+      EnvPath != nullptr) {
+    std::string Value(EnvPath);
+    std::size_t Begin = 0;
+    while (Begin < Value.size() &&
+           std::isspace(static_cast<unsigned char>(Value[Begin]))) {
+      ++Begin;
+    }
+    std::size_t End = Value.size();
+    while (End > Begin &&
+           std::isspace(static_cast<unsigned char>(Value[End - 1]))) {
+      --End;
+    }
+    std::string Trimmed = Value.substr(Begin, End - Begin);
+    if (!Trimmed.empty()) {
+      std::string Lower;
+      Lower.reserve(Trimmed.size());
+      for (unsigned char C : Trimmed) {
+        Lower.push_back(static_cast<char>(std::tolower(C)));
+      }
+      if (Lower == "0" || Lower == "off" || Lower == "false" ||
+          Lower == "none") {
+        return std::string();
+      }
+      return Trimmed;
+    }
+  }
+  std::string ExePath = llvm::sys::fs::getMainExecutable(
+      nullptr, reinterpret_cast<void *>(&resolveEventSignaturesPath));
+  if (ExePath.empty()) {
+    return std::string();
+  }
+  llvm::StringRef ExeDir = llvm::sys::path::parent_path(ExePath);
+  llvm::SmallString<256> Candidate(ExeDir);
+  llvm::sys::path::append(Candidate, "EventSignature.facts");
+  if (llvm::sys::fs::is_regular_file(Candidate)) {
+    return std::string(Candidate.str());
+  }
+  llvm::SmallString<256> ShareCandidate(ExeDir);
+  llvm::sys::path::append(ShareCandidate, "..", "share", "notdec",
+                          "EventSignature.facts");
+  if (llvm::sys::fs::is_regular_file(ShareCandidate)) {
+    return std::string(ShareCandidate.str());
+  }
+  return std::string();
+}
+
+} // namespace
+
 std::optional<BodyBuilder::KnownEventSpec>
 BodyBuilder::lookupKnownEvent(const llvm::Instruction &I) {
   const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
@@ -5868,50 +5924,79 @@ BodyBuilder::lookupKnownEvent(const llvm::Instruction &I) {
     }
   }
 
-  // Optional external event signature DB (Gigahorse EventSignature.facts format:
-  // "0x<64hex>\tEventName(type1,type2,...)"), enabled only when
-  // NOTDEC_EVENT_SIGNATURES is explicitly set.
-  if (const char *SigPath = std::getenv("NOTDEC_EVENT_SIGNATURES");
-      SigPath != nullptr && SigPath[0] != '\0' && ConstDataWords.has_value()) {
-    static const std::unordered_map<std::string, std::string> ExternalSigs =
-        [SigPath]() {
-          std::unordered_map<std::string, std::string> Map;
-          std::ifstream In(SigPath);
-          std::string Line;
-          while (std::getline(In, Line)) {
-            std::size_t Tab = Line.find('\t');
-            if (Tab == std::string::npos) {
-              continue;
-            }
-            std::string Key = Line.substr(0, Tab);
-            if (Key.size() >= 2 && Key[0] == '0' &&
-                (Key[1] == 'x' || Key[1] == 'X')) {
-              Key = Key.substr(2);
-            }
-            if (Key.size() > 64) {
-              continue;
-            }
-            std::string Padded(64 - Key.size(), '0');
-            for (char C : Key) {
-              Padded.push_back(
-                  static_cast<char>(std::toupper(static_cast<unsigned char>(C))));
-            }
-            std::string Sig = Line.substr(Tab + 1);
-            while (!Sig.empty() && (Sig.back() == '\r' || Sig.back() == '\n' ||
-                                    Sig.back() == ' ')) {
-              Sig.pop_back();
-            }
-            Map.emplace(std::move(Padded), std::move(Sig));
+  // Optional external event signature DB (Gigahorse EventSignature.facts
+  // format: "0x<64hex>\tEventName(type1,type2,...)"). Resolved from
+  // NOTDEC_EVENT_SIGNATURES (with explicit OFF semantics) or auto-detected
+  // relative to the executable. Cached per resolved path with a mutex.
+  if (ConstDataWords.has_value()) {
+    struct ExternalEventSignaturesCache {
+      std::mutex Mutex;
+      std::string Path;
+      std::unordered_map<std::string, std::string> Signatures;
+    };
+    static ExternalEventSignaturesCache Cache;
+    std::string ResolvedPath = resolveEventSignaturesPath();
+    std::string Sig;
+    bool Found = false;
+    bool PathMatches = false;
+    {
+      std::lock_guard<std::mutex> Lock(Cache.Mutex);
+      PathMatches = (Cache.Path == ResolvedPath);
+      if (PathMatches) {
+        auto It = Cache.Signatures.find(TopicHex);
+        if (It != Cache.Signatures.end()) {
+          Sig = It->second;
+          Found = true;
+        }
+      }
+    }
+    if (!PathMatches) {
+      std::unordered_map<std::string, std::string> Loaded;
+      if (!ResolvedPath.empty()) {
+        std::ifstream In(ResolvedPath);
+        std::string Line;
+        while (std::getline(In, Line)) {
+          std::size_t Tab = Line.find('\t');
+          if (Tab == std::string::npos) {
+            continue;
           }
-          return Map;
-        }();
-    auto It = ExternalSigs.find(TopicHex);
-    if (It != ExternalSigs.end()) {
-      llvm::StringRef Sig(It->second);
-      std::size_t LParen = Sig.find('(');
-      if (LParen != llvm::StringRef::npos && Sig.ends_with(")")) {
-        llvm::StringRef EvName = Sig.take_front(LParen);
-        llvm::StringRef ArgList = Sig.slice(LParen + 1, Sig.size() - 1);
+          std::string Key = Line.substr(0, Tab);
+          if (Key.size() >= 2 && Key[0] == '0' &&
+              (Key[1] == 'x' || Key[1] == 'X')) {
+            Key = Key.substr(2);
+          }
+          if (Key.size() > 64) {
+            continue;
+          }
+          std::string Padded(64 - Key.size(), '0');
+          for (char C : Key) {
+            Padded.push_back(static_cast<char>(
+                std::toupper(static_cast<unsigned char>(C))));
+          }
+          std::string EntrySig = Line.substr(Tab + 1);
+          while (!EntrySig.empty() &&
+                 (EntrySig.back() == '\r' || EntrySig.back() == '\n' ||
+                  EntrySig.back() == ' ')) {
+            EntrySig.pop_back();
+          }
+          Loaded.emplace(std::move(Padded), std::move(EntrySig));
+        }
+      }
+      std::lock_guard<std::mutex> Lock(Cache.Mutex);
+      Cache.Signatures = std::move(Loaded);
+      Cache.Path = ResolvedPath;
+      auto It = Cache.Signatures.find(TopicHex);
+      if (It != Cache.Signatures.end()) {
+        Sig = It->second;
+        Found = true;
+      }
+    }
+    if (Found) {
+      llvm::StringRef SigRef(Sig);
+      std::size_t LParen = SigRef.find('(');
+      if (LParen != llvm::StringRef::npos && SigRef.ends_with(")")) {
+        llvm::StringRef EvName = SigRef.take_front(LParen);
+        llvm::StringRef ArgList = SigRef.slice(LParen + 1, SigRef.size() - 1);
         // Require PascalCase identifier to avoid colliding with camelCase functions.
         bool ValidName = !EvName.empty() &&
                          std::isupper(static_cast<unsigned char>(EvName.front())) &&
