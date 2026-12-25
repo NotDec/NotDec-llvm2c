@@ -20,6 +20,7 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/Debug.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
 
 #include "notdec-llvm2c/Interface.h"
@@ -1217,6 +1218,157 @@ bool mergeIdenticalColdBlocks(llvm::Function &F) {
   return Changed;
 }
 
+bool hasForbiddenEvmTailInstr(const llvm::BasicBlock &BB) {
+  using namespace llvm;
+  for (const Instruction &I : BB) {
+    if (isa<AllocaInst>(&I) || isa<InvokeInst>(&I) ||
+        I.getOpcode() == Instruction::CallBr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+unsigned countNonTermNonPhi(const llvm::BasicBlock &BB) {
+  unsigned Count = 0;
+  for (const llvm::Instruction &I : BB) {
+    if (I.isTerminator() || llvm::isa<llvm::PHINode>(&I)) {
+      continue;
+    }
+    ++Count;
+  }
+  return Count;
+}
+
+// EVM-only: small no-PHI terminal tails (direct return/unreachable or a
+// branch to one) with a handful of simple branch/switch predecessors are
+// duplicated per predecessor so each guard/branch owns its terminal block.
+bool isEvmSmallTailDupCandidate(
+    llvm::BasicBlock *B,
+    llvm::SmallVectorImpl<llvm::BasicBlock *> &UniquePreds) {
+  using namespace llvm;
+  UniquePreds.clear();
+  if (B == nullptr || B->isEntryBlock() || B->hasAddressTaken() ||
+      B->isEHPad() || !B->phis().empty()) {
+    return false;
+  }
+  if (coldTailDefsUsedOutside(B)) {
+    return false;
+  }
+  if (hasForbiddenEvmTailInstr(*B)) {
+    return false;
+  }
+  for (BasicBlock *Succ : successors(B)) {
+    if (Succ == B) {
+      return false;
+    }
+  }
+  SmallPtrSet<BasicBlock *, 8> Seen;
+  for (BasicBlock *Pred : predecessors(B)) {
+    if (Pred == B) {
+      return false;
+    }
+    if (Seen.insert(Pred).second) {
+      UniquePreds.push_back(Pred);
+      if (UniquePreds.size() > 8) {
+        return false;
+      }
+    }
+  }
+  if (UniquePreds.size() < 2) {
+    return false;
+  }
+  for (BasicBlock *Pred : UniquePreds) {
+    Instruction *PredTerm = Pred->getTerminator();
+    if (PredTerm == nullptr ||
+        (!isa<BranchInst>(PredTerm) && !isa<SwitchInst>(PredTerm))) {
+      return false;
+    }
+  }
+  Instruction *Term = B->getTerminator();
+  if (Term == nullptr) {
+    return false;
+  }
+  if (isa<ReturnInst>(Term) || isa<UnreachableInst>(Term)) {
+    return countNonTermNonPhi(*B) <= 6;
+  }
+  auto *BI = dyn_cast<BranchInst>(Term);
+  if (BI == nullptr || !BI->isUnconditional() ||
+      BI->getNumSuccessors() != 1) {
+    return false;
+  }
+  BasicBlock *Target = BI->getSuccessor(0);
+  if (Target == nullptr || Target == B || Target->isEHPad() ||
+      Target->hasAddressTaken() || !Target->phis().empty()) {
+    return false;
+  }
+  Instruction *TargetTerm = Target->getTerminator();
+  if (TargetTerm == nullptr ||
+      (!isa<ReturnInst>(TargetTerm) && !isa<UnreachableInst>(TargetTerm))) {
+    return false;
+  }
+  if (hasForbiddenEvmTailInstr(*Target)) {
+    return false;
+  }
+  return countNonTermNonPhi(*B) + countNonTermNonPhi(*Target) <= 6;
+}
+
+bool duplicateEvmSmallTerminalTails(llvm::Function &F) {
+  using namespace llvm;
+  unsigned OriginalInstrCount = 0;
+  for (const BasicBlock &BB : F) {
+    OriginalInstrCount += static_cast<unsigned>(BB.size());
+  }
+  const unsigned Budget = std::min<unsigned>(120, OriginalInstrCount / 4);
+  if (Budget == 0) {
+    return false;
+  }
+  unsigned ClonedInstrs = 0;
+  bool Changed = false;
+  constexpr unsigned MaxRounds = 2;
+  for (unsigned Round = 0; Round < MaxRounds; ++Round) {
+    SmallVector<BasicBlock *, 16> Blocks;
+    for (BasicBlock &BB : F) {
+      Blocks.push_back(&BB);
+    }
+    bool RoundChanged = false;
+    for (BasicBlock *B : Blocks) {
+      if (ClonedInstrs >= Budget) {
+        break;
+      }
+      SmallVector<BasicBlock *, 8> UniquePreds;
+      if (!isEvmSmallTailDupCandidate(B, UniquePreds)) {
+        continue;
+      }
+      const unsigned CloneCount =
+          static_cast<unsigned>(UniquePreds.size() - 1);
+      const unsigned Cost =
+          CloneCount * static_cast<unsigned>(B->size());
+      if (ClonedInstrs + Cost > Budget) {
+        continue;
+      }
+      for (unsigned i = 1; i < UniquePreds.size(); ++i) {
+        BasicBlock *Pred = UniquePreds[i];
+        ValueToValueMapTy VMap;
+        BasicBlock *Cloned = CloneBasicBlock(B, VMap, "_evmdup", &F);
+        Cloned->moveBefore(B);
+        for (Instruction &I : *Cloned) {
+          RemapInstruction(&I, VMap,
+                           RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+        }
+        Pred->getTerminator()->replaceSuccessorWith(B, Cloned);
+        ClonedInstrs += static_cast<unsigned>(Cloned->size());
+        Changed = true;
+        RoundChanged = true;
+      }
+    }
+    if (!RoundChanged) {
+      break;
+    }
+  }
+  return Changed;
+}
+
 } // namespace
 
 llvm::PreservedAnalyses ColdTailDupPass::run(llvm::Function &F,
@@ -1376,6 +1528,10 @@ llvm::PreservedAnalyses ColdTailDupPass::run(llvm::Function &F,
       B->dropAllReferences();
       B->eraseFromParent();
     }
+  }
+  if (const llvm::Module *M = F.getParent();
+      M != nullptr && isEvmModule(*M)) {
+    Changed |= duplicateEvmSmallTerminalTails(F);
   }
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

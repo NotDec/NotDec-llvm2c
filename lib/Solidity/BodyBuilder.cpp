@@ -658,7 +658,7 @@ BodyCompletion analyzeBodyCompletion(const StructuredCFG &Cfg,
     for (structuring::NodeId Child : Node->Children) {
       BodyCompletion ChildResult = analyzeBodyCompletion(Cfg, Tree, Child);
       Result.HasGoto |= ChildResult.HasGoto;
-      Result.ReachesExit = ChildResult.ReachesExit;
+      Result.ReachesExit = Result.ReachesExit || ChildResult.ReachesExit;
     }
     return Result;
   }
@@ -668,6 +668,19 @@ BodyCompletion analyzeBodyCompletion(const StructuredCFG &Cfg,
     return {Then.HasGoto || Else.HasGoto, Then.ReachesExit && Else.ReachesExit};
   }
   case StructuredNodeKind::Switch: {
+    if (!(Node->Children.empty() &&
+          (!Node->StructuredCases.empty() ||
+           Node->Default != InvalidNodeId))) {
+      BodyCompletion Result;
+      for (structuring::NodeId Child : Node->Children) {
+        BodyCompletion ChildResult =
+            analyzeBodyCompletion(Cfg, Tree, Child);
+        Result.HasGoto |= ChildResult.HasGoto;
+        Result.ReachesExit =
+            Result.ReachesExit || ChildResult.ReachesExit;
+      }
+      return Result;
+    }
     BodyCompletion Result;
     bool AllReachExit = Node->Default != InvalidNodeId;
     for (const structuring::StructuredSwitchCase &Case :
