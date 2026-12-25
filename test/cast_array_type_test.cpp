@@ -346,6 +346,94 @@ int main() {
     checkClangSyntax(Code, "rebuilt/kept literal casts are valid C");
   }
 
+  // C 限定符兼容矩阵：顶层值比较忽略 cv，指针 pointee 只允许安全方向
+  // （T * -> const T *），更深层指针要求 const 完全一致。
+  {
+    auto &Ctx = F.clangCtx();
+    clang::QualType Char = Ctx.CharTy;
+    clang::QualType ConstChar = Char.withConst();
+    clang::QualType VolatileChar = Char.withVolatile();
+    clang::QualType ConstVolatileChar = Char.withConst().withVolatile();
+    clang::QualType CharPtr = Ctx.getPointerType(Char);
+    clang::QualType ConstCharPtr = Ctx.getPointerType(ConstChar);
+    clang::QualType VolatileCharPtr = Ctx.getPointerType(VolatileChar);
+    clang::QualType ConstVolatileCharPtr =
+        Ctx.getPointerType(ConstVolatileChar);
+    clang::QualType CharPtrPtr = Ctx.getPointerType(CharPtr);
+    clang::QualType ConstCharPtrPtr = Ctx.getPointerType(ConstCharPtr);
+    clang::QualType VolatileCharPtrPtr = Ctx.getPointerType(VolatileCharPtr);
+    clang::QualType CharPtrConstPtr =
+        Ctx.getPointerType(CharPtr.withConst());
+    clang::QualType CharPtrVolatilePtr =
+        Ctx.getPointerType(CharPtr.withVolatile());
+    clang::QualType ConstCharPtrConstPtr =
+        Ctx.getPointerType(ConstCharPtr.withConst());
+    clang::QualType VoidPtr = Ctx.getPointerType(Ctx.VoidTy);
+    clang::QualType ConstVoidPtr = Ctx.getPointerType(Ctx.VoidTy.withConst());
+    auto MakeArray = [&](clang::QualType Elem) {
+      return Ctx.getConstantArrayType(Elem, llvm::APInt(32, 5), nullptr,
+                                      clang::ArraySizeModifier::Normal, 0);
+    };
+    clang::QualType CharArray = MakeArray(Char);
+    clang::QualType ConstCharArray = MakeArray(ConstChar);
+    auto CheckCompat = [&](const char *What, clang::QualType From,
+                           clang::QualType To, bool Expected) {
+      bool Actual =
+          llvm2c::ClangTypeResult::isTypeCompatible(Ctx, From, To, true);
+      if (Actual != Expected) {
+        llvm::errs() << What << ": expected " << (Expected ? "true" : "false")
+                     << ", got " << (Actual ? "true" : "false") << "\n";
+      }
+      check(What, Actual == Expected);
+    };
+
+    CheckCompat("char * -> const char *", CharPtr, ConstCharPtr, true);
+    CheckCompat("const char * -> char *", ConstCharPtr, CharPtr, false);
+    CheckCompat("char ** -> const char **", CharPtrPtr, ConstCharPtrPtr,
+                false);
+    CheckCompat("char ** -> char *const *", CharPtrPtr, CharPtrConstPtr, true);
+    CheckCompat("char ** -> const char *const *", CharPtrPtr,
+                ConstCharPtrConstPtr, false);
+    CheckCompat("const char ** -> const char **", ConstCharPtrPtr,
+                ConstCharPtrPtr, true);
+    CheckCompat("const char[N] -> const char *", ConstCharArray, ConstCharPtr,
+                true);
+    CheckCompat("const char[N] -> char *", ConstCharArray, CharPtr, false);
+    CheckCompat("char[N] -> const char *", CharArray, ConstCharPtr, true);
+    CheckCompat("char * vs void *", CharPtr, VoidPtr, false);
+    CheckCompat("void * vs char *", VoidPtr, CharPtr, false);
+    CheckCompat("void * -> const void *", VoidPtr, ConstVoidPtr, true);
+    CheckCompat("const void * -> void *", ConstVoidPtr, VoidPtr, false);
+    CheckCompat("const void * -> const void *", ConstVoidPtr, ConstVoidPtr,
+                true);
+
+    CheckCompat("volatile char * -> char *", VolatileCharPtr, CharPtr,
+                false);
+    CheckCompat("char * -> volatile char *", CharPtr, VolatileCharPtr, true);
+    CheckCompat("volatile char * -> volatile char *", VolatileCharPtr,
+                VolatileCharPtr, true);
+    CheckCompat("const volatile char * -> const char *",
+                ConstVolatileCharPtr, ConstCharPtr, false);
+    CheckCompat("const volatile char * -> volatile char *",
+                ConstVolatileCharPtr, VolatileCharPtr, false);
+    CheckCompat("const char * -> const volatile char *", ConstCharPtr,
+                ConstVolatileCharPtr, true);
+    CheckCompat("char * -> const volatile char *", CharPtr,
+                ConstVolatileCharPtr, true);
+    CheckCompat("volatile char ** -> char **", VolatileCharPtrPtr,
+                CharPtrPtr, false);
+    CheckCompat("char ** -> volatile char **", CharPtrPtr,
+                VolatileCharPtrPtr, false);
+    CheckCompat("volatile char ** -> volatile char **", VolatileCharPtrPtr,
+                VolatileCharPtrPtr, true);
+    CheckCompat("char ** -> char *volatile *", CharPtrPtr,
+                CharPtrVolatilePtr, true);
+    CheckCompat("char ** -> volatile char *const *", CharPtrPtr,
+                Ctx.getPointerType(
+                    Ctx.getPointerType(VolatileChar).withConst()),
+                false);
+  }
+
   llvm::errs() << "cast-array-type-test: " << Passed << " checks passed\n";
   return 0;
 }

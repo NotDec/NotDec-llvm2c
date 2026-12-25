@@ -404,6 +404,10 @@ void CFGBuilder::visitStoreInst(llvm::StoreInst &I) {
     return;
   }
   Ty = toLValueType(Ctx, Ty);
+  // Dereferencing a pointer-to-const yields a const lvalue for assignment
+  // checks; strip the top-level const so the explicit cast to T * is emitted
+  // instead of producing an invalid write through const.
+  Ty.removeLocalConst();
   if (Val1 == nullptr) {
     Val1 = new (Ctx) clang::ImplicitValueInitExpr(Ty.getNonReferenceType());
   }
@@ -487,8 +491,13 @@ void CFGBuilder::visitLoadInst(llvm::LoadInst &I) {
   // 获取一个槽位用来放临时表达式
   auto Ind = allocateSlot();
 
+  // A loaded value is an rvalue: top-level cv qualifiers on the pointee must
+  // not turn the cached temporary/local variable into a const object.
+  clang::QualType ValueTy = Ty;
+  ValueTy.removeLocalConst();
+
   // 调用专用函数，暂存到Map同时，存储相关Info
-  LoadExprCreater LEC(Ind, getFCtx(), *getBlk(), I, Ptr1, Ty);
+  LoadExprCreater LEC(Ind, getFCtx(), *getBlk(), I, Ptr1, ValueTy);
   FCtx.addLoadExpr(I, Ptr1, LEC);
 
   // TODO然后去改addExprOrStmt里面加入语句的地方，都wrap起来。
@@ -1116,13 +1125,39 @@ void CFGBuilder::visitSelectInst(llvm::SelectInst &I) {
     }
   }
   // TODO: find a common type, ensure same type.
-  clang::Expr *tr = EB.visitValue(I.getTrueValue(), &I, 1, RTy);
-  clang::Expr *fl = EB.visitValue(I.getFalseValue(), &I, 2, RTy);
+  const bool DelayPointerCast =
+      !RTy.isNull() && RTy->isPointerType() && !RTy->isRecordType();
+  const clang::QualType BranchHint =
+      DelayPointerCast ? clang::QualType() : RTy;
+  clang::Expr *tr = EB.visitValue(I.getTrueValue(), &I, 1, BranchHint);
+  clang::Expr *fl = EB.visitValue(I.getFalseValue(), &I, 2, BranchHint);
   if ((RTy.isNull() || !RTy->isRecordType()) && tr != nullptr &&
       fl != nullptr && tr->getType()->isRecordType() &&
       fl->getType()->isRecordType() &&
       TB.isTypeCompatible(tr->getType(), fl->getType())) {
     RTy = tr->getType();
+  }
+  if (DelayPointerCast && tr != nullptr && fl != nullptr) {
+    auto DecayBranchType = [&](clang::QualType Ty) {
+      if (!Ty.isNull() && (Ty->isArrayType() || Ty->canDecayToPointerType())) {
+        return Ctx.getDecayedType(Ty);
+      }
+      return Ty;
+    };
+    clang::QualType TrTy = DecayBranchType(tr->getType());
+    clang::QualType FlTy = DecayBranchType(fl->getType());
+    // Only adopt a branch type as the conditional result when it is still a
+    // pointer type: two null pointer branches can lower to bare integer 0,
+    // which must not degrade the select's pointer result type.
+    if (!TrTy.isNull() && TrTy->isPointerType() &&
+        TB.isTypeCompatible(FlTy, TrTy)) {
+      RTy = TrTy;
+    } else if (!FlTy.isNull() && FlTy->isPointerType() &&
+               TB.isTypeCompatible(TrTy, FlTy)) {
+      RTy = FlTy;
+    }
+  }
+  if (!RTy.isNull()) {
     tr = TB.checkCast(tr, RTy);
     fl = TB.checkCast(fl, RTy);
   }

@@ -891,14 +891,19 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
       if (useDualPointerTemplateMode()) {
         return convertDualPointerTemplateType(DPT);
       }
-      HType *Chosen = DPT->getLoadType();
-      if (Chosen == nullptr) {
-        Chosen = DPT->getStoreType();
-      }
+      HType *Load = DPT->getLoadType();
+      HType *Store = DPT->getStoreType();
+      HType *Chosen = Load != nullptr ? Load : Store;
       if (Chosen == nullptr) {
         return Ctx.VoidPtrTy;
       }
-      return Ctx.getPointerType(convertType(Chosen));
+      clang::QualType Pointee = convertType(Chosen);
+      if (Load != nullptr && Store == nullptr && !Pointee.isNull() &&
+          !Pointee->isVoidType() && !Pointee->isFunctionType()) {
+        // load-only pointer capability lowers to C const T *.
+        Pointee = Pointee.withConst();
+      }
+      return Ctx.getPointerType(Pointee);
     } else if (T->isSetUnionType() || T->isSetInterType()) {
       return lowerSetLikeType(T);
     } else if (auto *AT = llvm::dyn_cast<ast::ArrayType>(T)) {
@@ -1782,9 +1787,11 @@ void ClangTypeResult::createMemoryDecls() {
   }
 }
 
-bool ClangTypeResult::isTypeCompatible(clang::ASTContext &Ctx,
-                                       clang::QualType FromQ,
-                                       clang::QualType ToQ, bool canDecay) {
+namespace {
+
+bool isTypeCompatibleImpl(clang::ASTContext &Ctx, clang::QualType FromQ,
+                          clang::QualType ToQ, bool canDecay,
+                          unsigned Depth) {
   // char[0] vs char (*)[32]
   // if (From->isPointerType() && From->getPointeeType()->isArrayType()) {
   //   return isTypeCompatible(From->getPointeeType(), To);
@@ -1802,10 +1809,14 @@ bool ClangTypeResult::isTypeCompatible(clang::ASTContext &Ctx,
     }
   }
 
-  const clang::Type *From = FromQ.getCanonicalType().getTypePtr();
-  const clang::Type *To = ToQ.getCanonicalType().getTypePtr();
+  clang::QualType FromC = FromQ.getCanonicalType();
+  clang::QualType ToC = ToQ.getCanonicalType();
+  const clang::Type *From = FromC.getUnqualifiedType().getTypePtr();
+  const clang::Type *To = ToC.getUnqualifiedType().getTypePtr();
 
-  if (From == To) {
+  // Top-level cv qualifiers do not affect value compatibility; pointee
+  // qualifiers are checked explicitly in the pointer branch below.
+  if (FromC.getUnqualifiedType() == ToC.getUnqualifiedType()) {
     return true;
   }
   if (From->isReferenceType() || To->isReferenceType()) {
@@ -1814,8 +1825,26 @@ bool ClangTypeResult::isTypeCompatible(clang::ASTContext &Ctx,
   }
 
   if (From->isPointerType() && To->isPointerType()) {
-    return isTypeCompatible(Ctx, From->getPointeeType(), To->getPointeeType(),
-                            false);
+    clang::QualType FromPte = From->getPointeeType();
+    clang::QualType ToPte = To->getPointeeType();
+    if (Depth == 0) {
+      // T * -> const T * / volatile T * is safe, but dropping const or
+      // volatile is not.
+      if ((FromPte.isConstQualified() && !ToPte.isConstQualified()) ||
+          (FromPte.isVolatileQualified() && !ToPte.isVolatileQualified())) {
+        return false;
+      }
+    } else {
+      // Deeper pointer levels require identical const/volatile qualification:
+      // char ** cannot become const char ** (nor const char *const *),
+      // while char ** -> char *const * and const char ** -> const char **
+      // are allowed.
+      if (FromPte.isConstQualified() != ToPte.isConstQualified() ||
+          FromPte.isVolatileQualified() != ToPte.isVolatileQualified()) {
+        return false;
+      }
+    }
+    return isTypeCompatibleImpl(Ctx, FromPte, ToPte, false, Depth + 1);
   } else if (From->isPointerType() != To->isPointerType()) {
     // pointer and non-pointer
     return false;
@@ -1865,6 +1894,14 @@ bool ClangTypeResult::isTypeCompatible(clang::ASTContext &Ctx,
   assert(false && "TODO isTypeCompatible: implement the rest.");
 }
 
+} // namespace
+
+bool ClangTypeResult::isTypeCompatible(clang::ASTContext &Ctx,
+                                       clang::QualType FromQ,
+                                       clang::QualType ToQ, bool canDecay) {
+  return isTypeCompatibleImpl(Ctx, FromQ, ToQ, canDecay, 0);
+}
+
 clang::Expr *ClangTypeResult::gepCast(clang::Expr *Val, clang::QualType To) {
   // try to cast using gep
   if (Val->getType()->isPointerType()) {
@@ -1898,7 +1935,8 @@ std::vector<clang::Expr *> ClangTypeResult::tryAddZero(clang::Expr *Val) {
   assert(Val->getType()->isPointerType());
 
   std::function<void(clang::Expr *)> addZero = [&](clang::Expr *Val) {
-    auto PointeeTy = Val->getType()->getPointeeOrArrayElementType();
+    clang::QualType PointeeQTy = Val->getType()->getPointeeType();
+    const clang::Type *PointeeTy = PointeeQTy.getTypePtr();
     if (llvm::isa<clang::RecordType>(PointeeTy)) {
       auto *Decl = llvm::cast<clang::RecordDecl>(PointeeTy->getAsTagDecl());
       auto *StructVal = deref(Ctx, Val);
@@ -1933,14 +1971,14 @@ std::vector<clang::Expr *> ClangTypeResult::tryAddZero(clang::Expr *Val) {
             << "Error: Unsupported Record DeclKind for pointer arithmetic: "
             << Decl->getKindName() << "\n";
       }
-    } else if (auto ArrayTy = PointeeTy->getAsArrayTypeUnsafe()) {
-      auto ElemTy = ArrayTy->getElementType();
+    } else if (PointeeQTy->isArrayType()) {
+      clang::QualType DecayedTy = Ctx.getDecayedType(PointeeQTy);
+      clang::QualType ElemTy = Ctx.getAsArrayType(PointeeQTy)->getElementType();
       auto Index = clang::IntegerLiteral::Create(
           Ctx, llvm::APInt(32, 0, false), Ctx.IntTy, clang::SourceLocation());
       Result.push_back(ImplicitCastExpr::Create(
-          Ctx, Ctx.getDecayedType(QualType(ArrayTy, 0)),
-          CastKind::CK_ArrayToPointerDecay, deref(Ctx, Val), nullptr,
-          ExprValueKind::VK_PRValue, FPOptionsOverride()));
+          Ctx, DecayedTy, CastKind::CK_ArrayToPointerDecay, deref(Ctx, Val),
+          nullptr, ExprValueKind::VK_PRValue, FPOptionsOverride()));
       auto AS = new (Ctx) clang::ArraySubscriptExpr(
           addParenthesis<clang::ArraySubscriptExpr>(Ctx, deref(Ctx, Val),
                                                     false),

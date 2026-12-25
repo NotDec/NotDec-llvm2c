@@ -225,12 +225,19 @@ clang::Expr *createMemberExpr(clang::ASTContext &Ctx, clang::Expr *Base,
     Base = DerefInner;
     useArrow = true;
   }
+  // Propagate the base object's cv qualifiers to the member lvalue so that
+  // `const struct S *p; p->field = ...` is caught by checkCast and receives
+  // an explicit cast instead of printing an invalid read-only assignment.
+  clang::QualType BaseTy =
+      useArrow ? Base->getType()->getPointeeType() : Base->getType();
+  const unsigned BaseCVR = BaseTy.getCVRQualifiers();
+  clang::QualType FieldTy = Field->getType().withCVRQualifiers(BaseCVR);
   return clang::MemberExpr::Create(
       Ctx, addParenthesis<clang::MemberExpr>(Ctx, Base, true), useArrow,
       clang::SourceLocation(), clang::NestedNameSpecifierLoc(),
       clang::SourceLocation(), Field,
       clang::DeclAccessPair::make(Field, Field->getAccess()),
-      clang::DeclarationNameInfo(), nullptr, Field->getType(), clang::VK_LValue,
+      clang::DeclarationNameInfo(), nullptr, FieldTy, clang::VK_LValue,
       clang::OK_Ordinary, clang::NOUR_None);
 }
 

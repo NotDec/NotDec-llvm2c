@@ -76,7 +76,10 @@ clang::Expr *tryStructuralGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
                               llvm::ArrayRef<clang::Expr *> Indexes,
                               std::string &Why) {
   const llvm::DataLayout &DL = TB.DL;
-  const clang::Type *Ty = Val->getType().getTypePtr();
+  // Keep the full QualType through the traversal: qualifiers on the base
+  // object (e.g. const struct S * or const char (*)[N]) must reach the final
+  // member/subscript lvalue so stores can cast away const explicitly.
+  clang::QualType Ty = Val->getType();
   llvm::Type *IRTy = I.getSourceElementType();
 
   auto ClangSize = [&](clang::QualType T) -> std::optional<int64_t> {
@@ -101,19 +104,19 @@ clang::Expr *tryStructuralGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
     clang::Expr *Index = Indexes[i];
     if (i == 0) {
       // 第 0 个索引按 SourceElementType 的整个对象大小步进。
-      auto *PointerTy = Ty->getAs<clang::PointerType>();
+      const auto *PointerTy = Ty->getAs<clang::PointerType>();
       if (PointerTy == nullptr) {
         Why = "base expression is not a pointer";
         return nullptr;
       }
-      auto PointeeTy = PointerTy->getPointeeType();
+      clang::QualType PointeeTy = PointerTy->getPointeeType();
       auto CTSize = ClangSize(PointeeTy);
       auto IRStep = IRSize(IRTy);
       if (!CTSize || !IRStep || *CTSize != *IRStep) {
         Why = "pointer step size does not match the GEP source element type";
         return nullptr;
       }
-      Ty = PointeeTy.getTypePtr();
+      Ty = PointeeTy;
       if (IsZeroIndex(Index)) {
         Val = deref(Ctx, Val);
       } else {
@@ -128,7 +131,8 @@ clang::Expr *tryStructuralGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
       continue;
     }
 
-    if (auto *ArrayTy = Ty->getAsArrayTypeUnsafe()) {
+    if (const clang::ArrayType *ArrayTy = Ctx.getAsArrayType(Ty)) {
+      clang::QualType ElemTy = ArrayTy->getElementType();
       auto *IRArray = llvm::dyn_cast<llvm::ArrayType>(IRTy);
       auto *IRVector = llvm::dyn_cast<llvm::VectorType>(IRTy);
       auto IRStep = IRArray != nullptr
@@ -137,18 +141,18 @@ clang::Expr *tryStructuralGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
                                ? IRSize(llvm::cast<llvm::VectorType>(IRTy)
                                             ->getElementType())
                                : std::nullopt);
-      auto CTSize = ClangSize(ArrayTy->getElementType());
+      auto CTSize = ClangSize(ElemTy);
       if (!IRStep || !CTSize || *CTSize != *IRStep) {
         Why = "array element size does not match the GEP element type";
         return nullptr;
       }
-      Ty = ArrayTy->getElementType().getTypePtr();
+      Ty = ElemTy;
       IRTy = IRArray != nullptr ? IRArray->getElementType()
                                 : llvm::cast<llvm::VectorType>(IRTy)
                                       ->getElementType();
       Val = new (Ctx) clang::ArraySubscriptExpr(
           addParenthesis<ArraySubscriptExpr>(Ctx, Val, false), Index,
-          ArrayTy->getElementType(), clang::VK_LValue, clang::OK_Ordinary,
+          ElemTy, clang::VK_LValue, clang::OK_Ordinary,
           clang::SourceLocation());
       continue;
     }
@@ -204,7 +208,7 @@ clang::Expr *tryStructuralGEP(clang::ASTContext &Ctx, TypeBuilder &TB,
         return nullptr;
       }
       Val = createMemberExpr(Ctx, Val, TargetField);
-      Ty = TargetField->getType().getTypePtr();
+      Ty = Val->getType();
       IRTy = IRStruct->getElementType(IndexNum);
       continue;
     }
