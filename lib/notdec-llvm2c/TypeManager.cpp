@@ -811,15 +811,33 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
         return convertType(UniqueConcreteTypes.front());
       }
 
+      auto CompleteRecordRank = [](HType *Ty) -> int {
+        if (Ty == nullptr) {
+          return 0;
+        }
+        auto *PT = llvm::dyn_cast<ast::PointerType>(Ty->getCanonicalType());
+        if (PT == nullptr || PT->getPointeeType() == nullptr) {
+          return 0;
+        }
+        auto *RT = llvm::dyn_cast<ast::RecordType>(
+            PT->getPointeeType()->getCanonicalType());
+        if (RT == nullptr || RT->getDecl() == nullptr) {
+          return 0;
+        }
+        return RT->getDecl()->getFields().empty() ? 1 : 2;
+      };
+
       HType *Chosen = UniqueConcreteTypes.front();
       const uint64_t PointerWidthBits = Ctx.getTypeSize(Ctx.VoidPtrTy);
       auto ChosenWidthBits =
           estimateTypeWidthBits(Chosen, PointerWidthBits);
       int ChosenRank = getSetLoweringRank(Chosen);
+      int ChosenCompleteRank = CompleteRecordRank(Chosen);
       for (auto *Candidate : llvm::drop_begin(UniqueConcreteTypes)) {
         auto CandidateWidthBits =
             estimateTypeWidthBits(Candidate, PointerWidthBits);
         int CandidateRank = getSetLoweringRank(Candidate);
+        int CandidateCompleteRank = CompleteRecordRank(Candidate);
         bool CandidateIsBetter = false;
         if (CandidateWidthBits && !ChosenWidthBits) {
           // 已知位宽优先于未知位宽（保留原有主规则）。
@@ -829,14 +847,20 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
           CandidateIsBetter =
               *CandidateWidthBits > *ChosenWidthBits ||
               (*CandidateWidthBits == *ChosenWidthBits &&
-               CandidateRank > ChosenRank);
+               (CandidateRank > ChosenRank ||
+                (CandidateRank == ChosenRank &&
+                 CandidateCompleteRank > ChosenCompleteRank)));
         } else if (!CandidateWidthBits && !ChosenWidthBits) {
-          CandidateIsBetter = CandidateRank > ChosenRank;
+          CandidateIsBetter =
+              CandidateRank > ChosenRank ||
+              (CandidateRank == ChosenRank &&
+               CandidateCompleteRank > ChosenCompleteRank);
         }
         if (CandidateIsBetter) {
           Chosen = Candidate;
           ChosenWidthBits = CandidateWidthBits;
           ChosenRank = CandidateRank;
+          ChosenCompleteRank = CandidateCompleteRank;
         }
       }
 
@@ -922,6 +946,29 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
       // `struct_77 *field;`，在 C 里非法（clang: must use 'struct' tag）。
       // IR 结构体走 visitStructType 时用的是同一个关键字，两条路径因此一致。
       // C++ 模式下 `struct <name>` 同样合法，不需要额外分支。
+      if (auto *ASTRecord = llvm::dyn_cast_or_null<ast::RecordDecl>(
+              RT->getDecl());
+          ASTRecord != nullptr &&
+          ASTRecord->getName().rfind("_notdec_opaque_", 0) == 0) {
+        // Field/memory lowering canonicalizes PointerType(TypedefType(FILE))
+        // back to PointerType(RecordType(_notdec_opaque_FILE)).  Print the
+        // opaque handle through its typedef alias so struct fields and locals
+        // consistently read `FILE *` instead of the implementation tag.
+        const std::string TypedefName =
+            ASTRecord->getName().substr(strlen("_notdec_opaque_"));
+        if (auto *TD = llvm::dyn_cast_or_null<ast::TypedefDecl>(
+                Result->HTCtx->getDecl(TypedefName))) {
+          if (auto *URT =
+                  llvm::dyn_cast_or_null<ast::RecordType>(TD->getType());
+              URT != nullptr && URT->getDecl() == ASTRecord) {
+            if (auto *ClangTD = llvm::dyn_cast_or_null<clang::TypedefDecl>(
+                    getDecl(TD))) {
+              return Ctx.getTypedefType(clang::ElaboratedTypeKeyword::None,
+                                        std::nullopt, ClangTD);
+            }
+          }
+        }
+      }
       return Ctx.getTagType(clang::ElaboratedTypeKeyword::Struct,
                             std::nullopt,
                             llvm::cast<clang::RecordDecl>(getDecl(RT->getDecl())),
@@ -960,6 +1007,10 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
   };
 
   auto Ret = doConvert(T);
+  if (!Ret.isNull() && T->isConst() && !Ret->isVoidType() &&
+      !Ret->isFunctionType()) {
+    Ret = Ret.withConst();
+  }
   assert(!Ret.isNull() && "convertType: Ret is null?");
   TypeMap[T] = Ret;
   return Ret;
@@ -1236,6 +1287,14 @@ clang::RecordDecl *ClangTypeResult::convertStruct(ast::RecordDecl *RD,
   if (isMemory) {
     TUD = AM->getGlobalDefinitions();
   }
+  if (RD->getFields().empty()) {
+    // Empty/incomplete records are opaque forward declarations in C11; never
+    // complete them into an invalid empty `struct X { };` definition.
+    auto *Ret = createRecordDecl(Ctx, TUD, clang::TagTypeKind::Struct,
+                                 RD->getName());
+    TUD->addDecl(Ret);
+    return Ret;
+  }
   auto Ret = createRecordDecl(Ctx, TUD, clang::TagTypeKind::Struct,
                               RD->getName());
   Ret->startDefinition();
@@ -1368,6 +1427,11 @@ void ClangTypeResult::defineDecls() {
       for (auto &Field : RD->getFields()) {
         VisitType(Field.Type);
       }
+      if (RD->getFields().empty()) {
+        // declareDecls() already emitted the incomplete forward declaration in
+        // TypeDeclarations; keep it instead of emitting an empty definition.
+        return;
+      }
       auto *CDecl = convertStruct(RD);
       CDecl->setPreviousDecl(llvm::cast<clang::TagDecl>(OldDecl));
       ASTDecl = CDecl;
@@ -1410,39 +1474,59 @@ void ClangTypeResult::declareDecls() {
   // }
 
   auto *TUD = AM->getTypeDeclarations();
-  // Declare all decls but memory
+  // Declare all record/union tags before typedefs so a typedef's underlying
+  // `struct X` already has its C tag declaration when convertType() lowers the
+  // typedef (e.g. FILE -> struct _notdec_opaque_FILE).
   for (auto &Ent : Result->HTCtx->getDecls()) {
     auto *Decl = Ent.second.get();
     if (Decl == Result->MemoryDecl) {
       continue;
     }
-    clang::Decl *ASTDecl = nullptr;
     if (auto *RD = llvm::dyn_cast<ast::RecordDecl>(Decl)) {
       auto *CDecl =
           createRecordDecl(Ctx, TUD, clang::TagTypeKind::Struct,
                            RD->getName());
-      ASTDecl = CDecl;
+      CDecl->setFreeStanding(true);
+      Decl->setASTDecl(CDecl);
+      TUD->addDecl(CDecl);
     } else if (auto *UD = llvm::dyn_cast<ast::UnionDecl>(Decl)) {
       auto *CDecl = createRecordDecl(Ctx, TUD, clang::TagTypeKind::Union,
                                      UD->getName());
-      ASTDecl = CDecl;
-    } else if (auto *TD = llvm::dyn_cast<ast::TypedefDecl>(Decl)) {
+      CDecl->setFreeStanding(true);
+      Decl->setASTDecl(CDecl);
+      TUD->addDecl(CDecl);
+    }
+  }
+  for (auto &Ent : Result->HTCtx->getDecls()) {
+    auto *Decl = Ent.second.get();
+    if (Decl == Result->MemoryDecl) {
+      continue;
+    }
+    if (auto *TD = llvm::dyn_cast<ast::TypedefDecl>(Decl)) {
+      clang::QualType UnderlyingType;
+      if (auto *RT =
+              llvm::dyn_cast_or_null<ast::RecordType>(TD->getType());
+          RT != nullptr && RT->getDecl() != nullptr &&
+          RT->getDecl()->getName().rfind("_notdec_opaque_", 0) == 0) {
+        // The typedef's own underlying type is the forward record tag; do not
+        // route it back through the opaque-alias redirect in convertType().
+        UnderlyingType = Ctx.getTagType(
+            clang::ElaboratedTypeKeyword::Struct, std::nullopt,
+            llvm::cast<clang::RecordDecl>(getDecl(RT->getDecl())), false);
+      } else {
+        UnderlyingType = convertType(TD->getType());
+      }
       clang::TypeSourceInfo *TInfo =
-          Ctx.getTrivialTypeSourceInfo(convertType(TD->getType()));
+          Ctx.getTrivialTypeSourceInfo(UnderlyingType);
       auto *CDecl = clang::TypedefDecl::Create(
           Ctx, TUD, clang::SourceLocation(), clang::SourceLocation(),
           &Ctx.Idents.get(TD->getName()), TInfo);
-      ASTDecl = CDecl;
-    } else {
+      Decl->setASTDecl(CDecl);
+      TUD->addDecl(CDecl);
+    } else if (!llvm::isa<ast::RecordDecl>(Decl) &&
+               !llvm::isa<ast::UnionDecl>(Decl)) {
       assert(false && "Unknown Decl type");
     }
-
-    if (isa<TagDecl>(ASTDecl)) {
-      cast<TagDecl>(ASTDecl)->setFreeStanding(true);
-    }
-    // declaration in this field will be replaced with definition later.
-    Decl->setASTDecl(ASTDecl);
-    TUD->addDecl(ASTDecl);
   }
 }
 
@@ -1693,6 +1777,11 @@ clang::VarDecl *convertDeclaration(clang::ASTContext &Ctx,
 
 void ClangTypeResult::createMemoryDecls() {
   auto *MDecl = Result->MemoryDecl;
+  if (MDecl == nullptr || MDecl->getFields().empty()) {
+    // An empty memory record has no complete layout; skip it rather than
+    // emitting an incomplete by-value global definition.
+    return;
+  }
   auto *TUD = AM->getGlobalDefinitions();
 
   if (MDecl) {
@@ -1852,6 +1941,13 @@ bool isTypeCompatibleImpl(clang::ASTContext &Ctx, clang::QualType FromQ,
   if (From->isBooleanType() && To->isIntegerType()) {
     return false;
   } else if (From->isIntegerType() && To->isBooleanType()) {
+    return false;
+  }
+  // Incomplete/opaque records and unions cannot be queried for size (Clang
+  // asserts in getASTRecordLayout). Different record/union types are never
+  // value-compatible here anyway.
+  if (From->isStructureOrClassType() || To->isStructureOrClassType() ||
+      From->isUnionType() || To->isUnionType()) {
     return false;
   }
   // uncompatible if different size
@@ -2056,17 +2152,31 @@ llvm::Expected<int64_t> ClangTypeResult::getTypeSize(const clang::Type *Ty) {
     // 由 TypeBuilder::visitStructType 直接从 IR 建，不属于 HTypeResult。降级
     // 到 ASTContext 的真实布局而不是终止进程。
     auto It = DeclMap.find(Ty->getAsRecordDecl());
-    if (It == DeclMap.end()) {
-      return Ctx.getTypeSize(Ty);
+    if (It != DeclMap.end()) {
+      auto ASTDecl = It->second;
+      auto Range = ast::getRange(ASTDecl);
+      if (Range.Start < 0) {
+        return llvm::createStringError(
+            llvm::inconvertibleErrorCode(),
+            "Invalid start offset for a valid size: %d", Range.Start);
+      }
+      return (Range.Start + Range.Size) * 8;
     }
-    auto ASTDecl = It->second;
-    auto Range = ast::getRange(ASTDecl);
-    if (Range.Start < 0) {
+  }
+  // Clang's getTypeSize() asserts when asked for an incomplete type layout.
+  // Checking isIncompleteType() (canonical/sugar-aware) protects TypedefType
+  // opaque handles (FILE, DIR, ...), incomplete arrays, and incomplete records
+  // that are not in DeclMap instead of only direct RecordType nodes.
+  if (Ty->isIncompleteType()) {
+    if (const auto *RD = Ty->getAsRecordDecl();
+        RD != nullptr && !RD->getName().empty()) {
       return llvm::createStringError(
           llvm::inconvertibleErrorCode(),
-          "Invalid start offset for a valid size: %d", Range.Start);
+          "incomplete type has no size: %s",
+          RD->getNameAsString().c_str());
     }
-    return (Range.Start + Range.Size) * 8;
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "incomplete type has no size");
   }
   return Ctx.getTypeSize(Ty);
 }
@@ -2075,17 +2185,27 @@ llvm::Expected<int64_t>
 ClangTypeResult::getTypeSizeInChars(const clang::Type *Ty) {
   if (llvm::isa<clang::RecordType>(Ty)) {
     auto It = DeclMap.find(Ty->getAsRecordDecl());
-    if (It == DeclMap.end()) {
-      return Ctx.getTypeSizeInChars(Ty).getQuantity();
+    if (It != DeclMap.end()) {
+      auto ASTDecl = It->second;
+      auto Range = ast::getRange(ASTDecl);
+      if (Range.Start < 0) {
+        return llvm::createStringError(
+            llvm::inconvertibleErrorCode(),
+            "Invalid start offset for a valid size: %d", Range.Start);
+      }
+      return Range.Start + Range.Size;
     }
-    auto ASTDecl = It->second;
-    auto Range = ast::getRange(ASTDecl);
-    if (Range.Start < 0) {
+  }
+  if (Ty->isIncompleteType()) {
+    if (const auto *RD = Ty->getAsRecordDecl();
+        RD != nullptr && !RD->getName().empty()) {
       return llvm::createStringError(
           llvm::inconvertibleErrorCode(),
-          "Invalid start offset for a valid size: %d", Range.Start);
+          "incomplete type has no size: %s",
+          RD->getNameAsString().c_str());
     }
-    return Range.Start + Range.Size;
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "incomplete type has no size");
   }
   return Ctx.getTypeSizeInChars(Ty).getQuantity();
 }
