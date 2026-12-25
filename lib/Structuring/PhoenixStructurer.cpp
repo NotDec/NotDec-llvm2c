@@ -126,6 +126,110 @@ void dropGotoIntoFollowingNode(StructuredNode &Node,
                                StructuredTree &Tree);
 NodeId rewriteTrailingGotoToBreak(StructuredTree &Tree, NodeId Id,
                                   BlockId Target, bool &Changed);
+// Two return blocks have identical semantics only when both terminate with
+// Return and either share the same body block (copied/synthetic blocks) or
+// carry the same non-empty statement payload sequence.  Empty bodies on
+// distinct blocks and Return-vs-Unreachable pairs must never be merged.
+bool hasIdenticalReturnBlockSemantics(const StructuredCFG &Cfg, BlockId LhsId,
+                                      BlockId RhsId) {
+  if (LhsId == InvalidBlockId || RhsId == InvalidBlockId) {
+    return false;
+  }
+  const CFGBlock *Lhs = Cfg.getBlock(LhsId);
+  const CFGBlock *Rhs = Cfg.getBlock(RhsId);
+  if (Lhs == nullptr || Rhs == nullptr ||
+      Lhs->Terminator != TerminatorKind::Return ||
+      Rhs->Terminator != TerminatorKind::Return) {
+    return false;
+  }
+  const CFGBlock *LhsBody = Cfg.getBodyBlock(LhsId);
+  const CFGBlock *RhsBody = Cfg.getBodyBlock(RhsId);
+  if (LhsBody == nullptr || RhsBody == nullptr) {
+    return false;
+  }
+  if (LhsBody->Id == RhsBody->Id) {
+    return true;
+  }
+  if (LhsBody->Statements.empty() ||
+      LhsBody->Statements.size() != RhsBody->Statements.size()) {
+    return false;
+  }
+  for (std::size_t I = 0; I < LhsBody->Statements.size(); ++I) {
+    if (!Cfg.samePayloadSemantics(LhsBody->Statements[I],
+                                  RhsBody->Statements[I])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A targeted Break whose terminal Return target has the same body as the
+// enclosing loop's break target can use the normal loop break instead of
+// rendering an explicit targeted exit.
+NodeId normalizeLoopBreakTargets(const StructuredCFG &Cfg,
+                                 StructuredTree &Tree, NodeId Id,
+                                 BlockId LoopBreakTarget) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return Id;
+  }
+  const bool IsLoop = Node->Kind == StructuredNodeKind::While ||
+                      Node->Kind == StructuredNodeKind::DoWhile ||
+                      Node->Kind == StructuredNodeKind::InfiniteLoop;
+  const bool IsSwitch = Node->Kind == StructuredNodeKind::Switch;
+  // break inside a switch targets the switch, and break inside a loop targets
+  // that loop unconditionally (even when its BreakTarget is unset).  Only
+  // other nodes inherit the enclosing loop's break target.
+  BlockId NextBreakTarget = LoopBreakTarget;
+  if (IsSwitch) {
+    NextBreakTarget = InvalidBlockId;
+  } else if (IsLoop) {
+    NextBreakTarget = Node->BreakTarget;
+  }
+  if (Node->Kind == StructuredNodeKind::Break &&
+      Node->Target != InvalidBlockId && NextBreakTarget != InvalidBlockId &&
+      Node->Target != NextBreakTarget) {
+    if (hasIdenticalReturnBlockSemantics(Cfg, Node->Target,
+                                         NextBreakTarget)) {
+      StructuredNode Copy = *Node;
+      Copy.Target = NextBreakTarget;
+      return Tree.addNode(std::move(Copy));
+    }
+  }
+  StructuredNode Copy = *Node;
+  bool LocalChanged = false;
+  for (NodeId &Child : Copy.Children) {
+    NodeId NewChild =
+        normalizeLoopBreakTargets(Cfg, Tree, Child, NextBreakTarget);
+    if (NewChild != Child) {
+      Child = NewChild;
+      LocalChanged = true;
+    }
+  }
+  for (StructuredSwitchCase &Case : Copy.StructuredCases) {
+    NodeId NewBody =
+        normalizeLoopBreakTargets(Cfg, Tree, Case.Body, NextBreakTarget);
+    if (NewBody != Case.Body) {
+      Case.Body = NewBody;
+      LocalChanged = true;
+    }
+  }
+  for (NodeId *Slot : {&Copy.Then, &Copy.Else, &Copy.Body, &Copy.Default}) {
+    if (*Slot == InvalidNodeId) continue;
+    NodeId NewChild =
+        normalizeLoopBreakTargets(Cfg, Tree, *Slot, NextBreakTarget);
+    if (NewChild != *Slot) {
+      *Slot = NewChild;
+      LocalChanged = true;
+    }
+  }
+  if (!LocalChanged) {
+    return Id;
+  }
+  return Tree.addNode(std::move(Copy));
+}
+
+
 void cleanupStructuredGotos(const StructuredCFG &Cfg, StructuredTree &Tree,
                             NodeId Id);
 bool gotoTargetDeep(const StructuredTree &Tree, NodeId Id, BlockId &Target);
@@ -880,6 +984,8 @@ struct LoopBreakSite {
   GraphNodeId Node = InvalidGraphNodeId;
   GraphNodeId ExitNode = InvalidGraphNodeId;
   bool NegateCondition = false;
+  bool InlineTerminal = false;
+  bool EmitGoto = false;
 };
 
 bool isTerminalGraphNode(const StructuredCFG &Cfg,
@@ -894,28 +1000,76 @@ bool isTerminalGraphNode(const StructuredCFG &Cfg,
                               Block->Terminator == TerminatorKind::Unreachable);
 }
 
-bool isLoopBreakExit(const StructuredCFG &Cfg, const MutableRegionGraph &Graph,
-                     GraphNodeId CandidateId, GraphNodeId FollowId,
-                     GraphNodeId FromId) {
+// Real (non-placeholder) single-predecessor terminal exits are inlined into
+// the loop body so the branch executes the exit block's own body.
+bool isInlineTerminalLoopExit(const StructuredCFG &Cfg,
+                              const MutableRegionGraph &Graph,
+                              GraphNodeId CandidateId, GraphNodeId FollowId,
+                              GraphNodeId FromId) {
   if (CandidateId == FollowId) {
-    return true;
+    return false;
   }
-
   const MutableRegionNode *Candidate = Graph.getNode(CandidateId);
-  if (Candidate == nullptr || Candidate->Preds.size() != 1 ||
+  if (Candidate == nullptr || Candidate->ExternalPlaceholder ||
+      Candidate->Preds.size() != 1 ||
       Candidate->Preds[0] != FromId) {
     return false;
   }
-  const bool CandidateIsTerminal =
-      isTerminalGraphNode(Cfg, Graph, CandidateId);
-  if (Candidate->ExternalPlaceholder && !CandidateIsTerminal) {
+  if (Candidate->StructuredRoot == InvalidNodeId) {
+    if (Candidate->Blocks.empty()) {
+      return false;
+    }
+    for (std::size_t I = 0; I + 1 < Candidate->Blocks.size(); ++I) {
+      const CFGBlock *Block = Cfg.getBlock(Candidate->Blocks[I]);
+      if (Block == nullptr ||
+          Block->Terminator != TerminatorKind::Fallthrough) {
+        return false;
+      }
+    }
+    const CFGBlock *Tail = Cfg.getBlock(Candidate->Blocks.back());
+    return Tail != nullptr &&
+           (Tail->Terminator == TerminatorKind::Return ||
+            Tail->Terminator == TerminatorKind::Unreachable);
+  }
+  return isTerminalGraphNode(Cfg, Graph, CandidateId);
+}
+
+// Placeholder terminal exits live in the parent region.  The loop reducer
+// routes them through a Goto (never a Break to FollowId); the parent cleanup
+// then folds that single-reference terminal exit into the guard arm.
+bool isPlaceholderTerminalLoopExit(const StructuredCFG &Cfg,
+                                   const MutableRegionGraph &Graph,
+                                   GraphNodeId CandidateId,
+                                   GraphNodeId FollowId, GraphNodeId FromId) {
+  if (CandidateId == FollowId) {
     return false;
   }
-  // Terminal placeholders still stand for real return exits (e.g. duplicated
-  // return blocks) and keep break rendering; non-terminal placeholders are
-  // model-only exit edges and are rejected above.
-  return CandidateIsTerminal &&
-         isTerminalGraphNode(Cfg, Graph, FollowId);
+  const MutableRegionNode *Candidate = Graph.getNode(CandidateId);
+  if (Candidate == nullptr || !Candidate->ExternalPlaceholder ||
+      Candidate->Preds.size() != 1 || Candidate->Preds[0] != FromId) {
+    return false;
+  }
+  return isTerminalGraphNode(Cfg, Graph, CandidateId);
+}
+
+// Legacy compatibility for placeholder Return exits whose Follow is also
+// terminal: keep them as loop breaks so existing C structured output remains
+// stable.
+bool isPlaceholderTerminalReturnLoopExit(
+    const StructuredCFG &Cfg, const MutableRegionGraph &Graph,
+    GraphNodeId CandidateId, GraphNodeId FollowId, GraphNodeId FromId) {
+  if (!isPlaceholderTerminalLoopExit(Cfg, Graph, CandidateId, FollowId,
+                                     FromId)) {
+    return false;
+  }
+  const MutableRegionNode *Candidate = Graph.getNode(CandidateId);
+  const MutableRegionNode *Follow = Graph.getNode(FollowId);
+  if (Candidate == nullptr || Follow == nullptr ||
+      Candidate->Blocks.size() != 1 || Follow->Blocks.size() != 1) {
+    return false;
+  }
+  return hasIdenticalReturnBlockSemantics(Cfg, Candidate->Blocks.back(),
+                                          Follow->Blocks.back());
 }
 
 NodeId buildBreakIfNode(const CFGBlock &Block, bool NegateCondition,
@@ -937,13 +1091,87 @@ NodeId buildBreakIfNode(const CFGBlock &Block, bool NegateCondition,
   return Tree.addNode(std::move(IfNode));
 }
 
+NodeId buildLoopInlineExitBody(const StructuredCFG &Cfg,
+                               const MutableRegionNode &ExitNode,
+                               StructuredTree &Tree) {
+  StructuredNode Body;
+  Body.Kind = StructuredNodeKind::Sequence;
+  if (ExitNode.StructuredRoot != InvalidNodeId) {
+    Body.Children.push_back(ExitNode.StructuredRoot);
+    return Tree.addNode(std::move(Body));
+  }
+  for (BlockId BlockId : ExitNode.Blocks) {
+    appendBlockLabel(BlockId, Body, Tree);
+    appendBlockBody(Cfg, BlockId, Body, Tree);
+  }
+  const CFGBlock *Tail = ExitNode.Blocks.empty()
+                             ? nullptr
+                             : Cfg.getBlock(ExitNode.Blocks.back());
+  if (Tail != nullptr &&
+      (Tail->Terminator == TerminatorKind::Return ||
+       Tail->Terminator == TerminatorKind::Unreachable)) {
+    StructuredNode Terminal;
+    Terminal.Kind = Tail->Terminator == TerminatorKind::Return
+                        ? StructuredNodeKind::Return
+                        : StructuredNodeKind::Unreachable;
+    Body.Children.push_back(Tree.addNode(std::move(Terminal)));
+  }
+  return Tree.addNode(std::move(Body));
+}
+
+NodeId buildLoopInlineExitIfNode(const StructuredCFG &Cfg,
+                                 const MutableRegionNode &ExitNode,
+                                 const CFGBlock &Block, bool NegateCondition,
+                                 StructuredTree &Tree) {
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Block = Block.Id;
+  IfNode.Condition = Block.Condition;
+  IfNode.ConditionNegated = NegateCondition;
+  if (!Block.Successors.empty()) {
+    IfNode.TrueTarget = Block.Successors[0];
+  }
+  if (Block.Successors.size() > 1) {
+    IfNode.FalseTarget = Block.Successors[1];
+  }
+  IfNode.Then = buildLoopInlineExitBody(Cfg, ExitNode, Tree);
+  return Tree.addNode(std::move(IfNode));
+}
+
+NodeId buildLoopGotoIfNode(const MutableRegionGraph &Graph,
+                           const LoopBreakSite &Site, const CFGBlock &Block,
+                           StructuredTree &Tree) {
+  BlockId Target = graphNodeEntryBlock(Graph, Site.ExitNode);
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Block = Block.Id;
+  IfNode.Condition = Block.Condition;
+  IfNode.ConditionNegated = Site.NegateCondition;
+  if (!Block.Successors.empty()) {
+    IfNode.TrueTarget = Block.Successors[0];
+  }
+  if (Block.Successors.size() > 1) {
+    IfNode.FalseTarget = Block.Successors[1];
+  }
+  StructuredNode Goto;
+  Goto.Kind = StructuredNodeKind::Goto;
+  Goto.Target = Target;
+  IfNode.Then = Tree.addNode(std::move(Goto));
+  return Tree.addNode(std::move(IfNode));
+}
+
 NodeId buildLoopBodyWithBreak(const StructuredCFG &Cfg,
                               const MutableRegionGraph &Graph,
                               const std::vector<GraphNodeId> &BodyIds,
-                              const LoopBreakSite &BreakSite,
+                              const std::vector<LoopBreakSite> &BreakSites,
                               StructuredTree &Tree) {
   StructuredNode Sequence;
   Sequence.Kind = StructuredNodeKind::Sequence;
+
+  std::map<GraphNodeId, const LoopBreakSite *> SiteByNode;
+  for (const LoopBreakSite &Site : BreakSites) {
+    SiteByNode[Site.Node] = &Site;
+  }
 
   for (GraphNodeId BodyId : BodyIds) {
     const MutableRegionNode *Node = Graph.getNode(BodyId);
@@ -952,13 +1180,26 @@ NodeId buildLoopBodyWithBreak(const StructuredCFG &Cfg,
     }
     appendRegionNode(Cfg, *Node, Sequence, Tree);
 
-    if (BodyId != BreakSite.Node || Node->Blocks.empty()) {
+    auto SiteIt = SiteByNode.find(BodyId);
+    if (SiteIt == SiteByNode.end() || Node->Blocks.empty()) {
       continue;
     }
+    const LoopBreakSite &BreakSite = *SiteIt->second;
     const CFGBlock *Tail = Cfg.getBlock(Node->Blocks.back());
     if (Tail != nullptr) {
-      Sequence.Children.push_back(
-          buildBreakIfNode(*Tail, BreakSite.NegateCondition, Tree));
+      if (BreakSite.InlineTerminal) {
+        const MutableRegionNode *ExitNode = Graph.getNode(BreakSite.ExitNode);
+        if (ExitNode != nullptr) {
+          Sequence.Children.push_back(buildLoopInlineExitIfNode(
+              Cfg, *ExitNode, *Tail, BreakSite.NegateCondition, Tree));
+        }
+      } else if (BreakSite.EmitGoto) {
+        Sequence.Children.push_back(
+            buildLoopGotoIfNode(Graph, BreakSite, *Tail, Tree));
+      } else {
+        Sequence.Children.push_back(
+            buildBreakIfNode(*Tail, BreakSite.NegateCondition, Tree));
+      }
     }
   }
 
@@ -968,16 +1209,17 @@ NodeId buildLoopBodyWithBreak(const StructuredCFG &Cfg,
 bool collectLinearLoopBodyWithBreak(
     const StructuredCFG &Cfg, const MutableRegionGraph &Graph,
     GraphNodeId HeaderId, GraphNodeId BodyEntryId, GraphNodeId FollowId,
-    std::vector<GraphNodeId> &BodyIds, LoopBreakSite &BreakSite) {
-  // This is a conservative fast path for `while (...) { ... if (...) break; }`.
-  // It only accepts a linear loop body and at most one break edge.
+    std::vector<GraphNodeId> &BodyIds,
+    std::vector<LoopBreakSite> &BreakSites) {
+  // This is a conservative fast path for linear loop bodies with early exits.
+  // It accepts multiple breaks to FollowId and multiple single-predecessor
+  // inline terminal exits; each branch must keep one linear continuation.
   const MutableRegionNode *BodyEntry = Graph.getNode(BodyEntryId);
   if (BodyEntry == nullptr || BodyEntry->Preds.size() != 1 ||
       BodyEntry->Preds[0] != HeaderId) {
     return false;
   }
 
-  bool SawBreak = false;
   std::set<GraphNodeId> Seen;
   GraphNodeId CurrentId = BodyEntryId;
   while (true) {
@@ -995,7 +1237,7 @@ bool collectLinearLoopBodyWithBreak(
     if (Current->Succs.size() == 1) {
       GraphNodeId NextId = Current->Succs[0];
       if (NextId == HeaderId) {
-        return SawBreak;
+        return !BreakSites.empty();
       }
       const MutableRegionNode *Next = Graph.getNode(NextId);
       if (Next == nullptr || Next->Preds.size() != 1 ||
@@ -1007,7 +1249,7 @@ bool collectLinearLoopBodyWithBreak(
       continue;
     }
 
-    if (SawBreak || Current->Succs.size() != 2) {
+    if (Current->Succs.size() != 2) {
       return false;
     }
 
@@ -1019,16 +1261,37 @@ bool collectLinearLoopBodyWithBreak(
 
     GraphNodeId TrueId = Graph.getNodeForBlock(Tail->Successors[0]);
     GraphNodeId FalseId = Graph.getNodeForBlock(Tail->Successors[1]);
-    if (isLoopBreakExit(Cfg, Graph, TrueId, FollowId, CurrentId) &&
-        FalseId != FollowId) {
-      BreakSite = {CurrentId, TrueId, false};
-      CurrentId = FalseId;
-    } else if (isLoopBreakExit(Cfg, Graph, FalseId, FollowId, CurrentId) &&
-               TrueId != FollowId) {
-      BreakSite = {CurrentId, FalseId, true};
-      CurrentId = TrueId;
-    } else {
+    const bool TrueBreak = TrueId == FollowId;
+    const bool FalseBreak = FalseId == FollowId;
+    const bool TrueInline =
+        isInlineTerminalLoopExit(Cfg, Graph, TrueId, FollowId, CurrentId);
+    const bool FalseInline =
+        isInlineTerminalLoopExit(Cfg, Graph, FalseId, FollowId, CurrentId);
+    const bool TrueGoto =
+        isPlaceholderTerminalLoopExit(Cfg, Graph, TrueId, FollowId, CurrentId);
+    const bool FalseGoto = isPlaceholderTerminalLoopExit(
+        Cfg, Graph, FalseId, FollowId, CurrentId);
+    const bool TrueLegacy =
+        isPlaceholderTerminalReturnLoopExit(Cfg, Graph, TrueId, FollowId,
+                                            CurrentId);
+    const bool FalseLegacy =
+        isPlaceholderTerminalReturnLoopExit(Cfg, Graph, FalseId, FollowId,
+                                            CurrentId);
+    const bool TrueExit = TrueBreak || TrueInline || TrueGoto;
+    const bool FalseExit = FalseBreak || FalseInline || FalseGoto;
+    if (TrueExit == FalseExit) {
       return false;
+    }
+    if (TrueExit) {
+      bool Inline = TrueInline;
+      bool Goto = TrueGoto && !TrueLegacy;
+      BreakSites.push_back({CurrentId, TrueId, false, Inline, Goto});
+      CurrentId = FalseId;
+    } else {
+      bool Inline = FalseInline;
+      bool Goto = FalseGoto && !FalseLegacy;
+      BreakSites.push_back({CurrentId, FalseId, true, Inline, Goto});
+      CurrentId = TrueId;
     }
 
     if (CurrentId == HeaderId) {
@@ -1039,7 +1302,6 @@ bool collectLinearLoopBodyWithBreak(
         Next->Preds[0] != Current->Id) {
       return false;
     }
-    SawBreak = true;
   }
 }
 
@@ -1139,17 +1401,17 @@ bool reduceLinearWhileWithBreakOnce(const StructuredCFG &Cfg,
     GraphNodeId BodyEntryId = InvalidGraphNodeId;
     GraphNodeId FollowId = InvalidGraphNodeId;
     bool NegateCondition = false;
-    LoopBreakSite BreakSite;
+    std::vector<LoopBreakSite> BreakSites;
     std::vector<GraphNodeId> BodyIds;
     if (collectLinearLoopBodyWithBreak(Cfg, Graph, HeaderId, TrueId, FalseId,
-                                       BodyIds, BreakSite)) {
+                                       BodyIds, BreakSites)) {
       BodyEntryId = TrueId;
       FollowId = FalseId;
     } else {
       BodyIds.clear();
-      BreakSite = {};
+      BreakSites.clear();
       if (collectLinearLoopBodyWithBreak(Cfg, Graph, HeaderId, FalseId, TrueId,
-                                         BodyIds, BreakSite)) {
+                                         BodyIds, BreakSites)) {
         BodyEntryId = FalseId;
         FollowId = TrueId;
         NegateCondition = true;
@@ -1167,14 +1429,25 @@ bool reduceLinearWhileWithBreakOnce(const StructuredCFG &Cfg,
     WhileNode.Condition = Tail->Condition;
     WhileNode.ConditionNegated = NegateCondition;
     WhileNode.Body =
-        buildLoopBodyWithBreak(Cfg, Graph, BodyIds, BreakSite, Tree);
+        buildLoopBodyWithBreak(Cfg, Graph, BodyIds, BreakSites, Tree);
 
     std::vector<GraphNodeId> Members;
     Members.push_back(HeaderId);
     Members.insert(Members.end(), BodyIds.begin(), BodyIds.end());
-    if (BreakSite.ExitNode != FollowId &&
-        BreakSite.ExitNode != InvalidGraphNodeId) {
-      Members.push_back(BreakSite.ExitNode);
+    for (const LoopBreakSite &BreakSite : BreakSites) {
+      if (BreakSite.ExitNode == InvalidGraphNodeId ||
+          BreakSite.ExitNode == FollowId) {
+        continue;
+      }
+      const MutableRegionNode *ExitNode = Graph.getNode(BreakSite.ExitNode);
+      bool LegacyPlaceholderBreak =
+          ExitNode != nullptr && ExitNode->ExternalPlaceholder &&
+          !BreakSite.EmitGoto && !BreakSite.InlineTerminal;
+      if ((BreakSite.InlineTerminal || LegacyPlaceholderBreak) &&
+          std::find(Members.begin(), Members.end(), BreakSite.ExitNode) ==
+              Members.end()) {
+        Members.push_back(BreakSite.ExitNode);
+      }
     }
     collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, Members, Header->Block,
                                 Tree.addNode(std::move(WhileNode)),
@@ -3026,6 +3299,34 @@ NodeId rewriteTrailingGotoToBreak(StructuredTree &Tree, NodeId Id,
   return Tree.addNode(std::move(Copy));
 }
 
+NodeId dropTrailingGotoToTarget(StructuredTree &Tree, NodeId Id,
+                                BlockId Target, bool &Changed) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return Id;
+  }
+  if (Node->Kind == StructuredNodeKind::Goto && Node->Target == Target) {
+    Changed = true;
+    return InvalidNodeId;
+  }
+  if (Node->Kind != StructuredNodeKind::Sequence || Node->Children.empty()) {
+    return Id;
+  }
+  StructuredNode Copy = *Node;
+  bool ChildChanged = false;
+  NodeId NewLast = dropTrailingGotoToTarget(Tree, Copy.Children.back(), Target,
+                                            ChildChanged);
+  if (!ChildChanged) {
+    return Id;
+  }
+  Copy.Children.pop_back();
+  if (NewLast != InvalidNodeId) {
+    Copy.Children.push_back(NewLast);
+  }
+  Changed = true;
+  return Tree.addNode(std::move(Copy));
+}
+
 void dropGotoIntoFollowingNode(StructuredNode &Node, StructuredTree &Tree) {
   if (Node.Kind != StructuredNodeKind::Sequence || Node.Children.size() < 2) {
     return;
@@ -3046,13 +3347,12 @@ void dropGotoIntoFollowingNode(StructuredNode &Node, StructuredTree &Tree) {
     Current = Tree.getNode(Node.Children[Index]);
     if (Current != nullptr && Current->Kind == StructuredNodeKind::Sequence &&
         NextEntry != InvalidBlockId && !Current->Children.empty()) {
-      const StructuredNode *Last = Tree.getNode(Current->Children.back());
-      if (Last != nullptr && Last->Kind == StructuredNodeKind::Goto &&
-          Last->Target == NextEntry) {
-        StructuredNode Copy = *Current;
-        Copy.Children.pop_back();
-        Node.Children[Index] = Tree.addNode(std::move(Copy));
-        Current = Tree.getNode(Node.Children[Index]);
+      bool TransferChanged = false;
+      NodeId NewCurrent = dropTrailingGotoToTarget(
+          Tree, Node.Children[Index], NextEntry, TransferChanged);
+      if (TransferChanged) {
+        Node.Children[Index] = NewCurrent;
+        Current = Tree.getNode(NewCurrent);
       }
     }
     if (Current != nullptr && NextEntry != InvalidBlockId &&
@@ -3427,6 +3727,36 @@ void collectSubtreeBlocks(const StructuredTree &Tree, NodeId Id,
   collectSubtreeBlocks(Tree, Node->Default, Blocks, Visited);
 }
 
+void collectStructuredBreakTargets(const StructuredTree &Tree, NodeId Id,
+                                   std::set<BlockId> &Targets,
+                                   std::set<NodeId> &Visited) {
+  if (Id == InvalidNodeId || !Visited.insert(Id).second) {
+    return;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  if (Node->Kind == StructuredNodeKind::While ||
+      Node->Kind == StructuredNodeKind::DoWhile ||
+      Node->Kind == StructuredNodeKind::InfiniteLoop ||
+      Node->Kind == StructuredNodeKind::Switch) {
+    if (Node->BreakTarget != InvalidBlockId) {
+      Targets.insert(Node->BreakTarget);
+    }
+  }
+  for (NodeId Child : Node->Children) {
+    collectStructuredBreakTargets(Tree, Child, Targets, Visited);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    collectStructuredBreakTargets(Tree, Case.Body, Targets, Visited);
+  }
+  collectStructuredBreakTargets(Tree, Node->Then, Targets, Visited);
+  collectStructuredBreakTargets(Tree, Node->Else, Targets, Visited);
+  collectStructuredBreakTargets(Tree, Node->Body, Targets, Visited);
+  collectStructuredBreakTargets(Tree, Node->Default, Targets, Visited);
+}
+
 NodeId buildSequenceFromRange(StructuredTree &Tree,
                               const std::vector<NodeId> &Children,
                               unsigned Begin, unsigned End);
@@ -3530,10 +3860,68 @@ bool foldGuardedTerminalIntoSequence(const StructuredCFG &Cfg,
   return false;
 }
 
-// Fold a preheader guard that only skips the immediately following loop:
-// "prefix; if (skip) goto after; loop; after:" becomes
-// "prefix; if (!skip) { loop; } after:".
-bool foldGuardedLoopSkipIntoSequence(StructuredTree &Tree, NodeId SequenceId) {
+bool hasExternalEntryIntoWrappedSegment(const StructuredCFG &Cfg,
+                                        const std::set<BlockId> &WrappedBlocks,
+                                        BlockId GuardBlock, BlockId SkipTarget) {
+  const CFGBlock *GuardCfg =
+      GuardBlock == InvalidBlockId ? nullptr : Cfg.getBlock(GuardBlock);
+  for (BlockId Block : WrappedBlocks) {
+    for (BlockId Pred : Cfg.predecessorsOf(Block)) {
+      if (WrappedBlocks.count(Pred) != 0) {
+        continue;
+      }
+      if (Pred == GuardBlock && GuardCfg != nullptr) {
+        // The guard itself may only enter the wrapped segment through its
+        // continuation edge (the arm that does not take the guarded skip).
+        bool Allowed = false;
+        if (GuardCfg->Terminator == TerminatorKind::Branch &&
+            GuardCfg->Successors.size() == 2) {
+          if ((GuardCfg->Successors[0] == Block &&
+               GuardCfg->Successors[1] == SkipTarget) ||
+              (GuardCfg->Successors[1] == Block &&
+               GuardCfg->Successors[0] == SkipTarget)) {
+            Allowed = true;
+          }
+        } else if (GuardCfg->Successors.size() == 1 &&
+                   GuardCfg->Successors[0] == Block) {
+          Allowed = true;
+        }
+        if (Allowed) {
+          continue;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+// Fold a forward guard that skips a non-empty wrapped segment:
+// "if (c) goto L; S...; L:" becomes "if (!c) { S...; } L:".  The target label
+// stays in place for subsequent or outer references.  Folding iterates from
+// right to left so consecutive guards to the same label nest cleanly from the
+// inside out.
+void flattenSequenceChildrenForFold(const StructuredTree &Tree, NodeId Id,
+                                    std::vector<NodeId> &Out,
+                                    std::set<NodeId> &Active) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr || Node->Kind != StructuredNodeKind::Sequence) {
+    Out.push_back(Id);
+    return;
+  }
+  if (!Active.insert(Id).second) {
+    Out.push_back(Id);
+    return;
+  }
+  for (NodeId Child : Node->Children) {
+    flattenSequenceChildrenForFold(Tree, Child, Out, Active);
+  }
+  Active.erase(Id);
+}
+
+bool foldGuardedForwardSkipIntoSequence(const StructuredCFG &Cfg,
+                                        StructuredTree &Tree, NodeId RootId,
+                                        NodeId SequenceId) {
   const StructuredNode *OldSequence = Tree.getNode(SequenceId);
   if (OldSequence == nullptr ||
       OldSequence->Kind != StructuredNodeKind::Sequence ||
@@ -3541,103 +3929,107 @@ bool foldGuardedLoopSkipIntoSequence(StructuredTree &Tree, NodeId SequenceId) {
     return false;
   }
   const std::vector<NodeId> OldChildren = OldSequence->Children;
-
-  for (unsigned PrefixIndex = 0; PrefixIndex + 2 < OldChildren.size();
-       ++PrefixIndex) {
-    const StructuredNode *Prefix = Tree.getNode(OldChildren[PrefixIndex]);
-    if (Prefix == nullptr || Prefix->Kind != StructuredNodeKind::Sequence ||
-        Prefix->Children.size() < 2) {
-      continue;
-    }
-
-    const StructuredNode *IfNode = Tree.getNode(Prefix->Children.back());
-    if (IfNode == nullptr || IfNode->Kind != StructuredNodeKind::If ||
-        !IfNode->Children.empty() || IfNode->Then == InvalidNodeId ||
-        IfNode->Else != InvalidNodeId) {
-      continue;
-    }
-
-    BlockId SkipTarget = InvalidBlockId;
-    if (!gotoTargetDeep(Tree, IfNode->Then, SkipTarget)) {
-      continue;
-    }
-
-    unsigned LoopIndex = PrefixIndex + 1;
-    if (!startsWithStructuredLoop(Tree, OldChildren[LoopIndex])) {
-      continue;
-    }
-
-    unsigned FollowIndex = LoopIndex + 1;
-    if (followingEntryBlock(Tree, OldChildren[FollowIndex]) != SkipTarget) {
-      continue;
-    }
-
-    StructuredNode FoldedIf = *IfNode;
-    StructuredNode FoldedPrefix = *Prefix;
-    FoldedIf.ConditionNegated = !FoldedIf.ConditionNegated;
-    FoldedIf.Then =
-        buildSequenceFromRange(Tree, OldChildren, LoopIndex, FollowIndex);
-    NodeId FoldedIfId = Tree.addNode(std::move(FoldedIf));
-
-    FoldedPrefix.Children.back() = FoldedIfId;
-    NodeId FoldedPrefixId = Tree.addNode(std::move(FoldedPrefix));
-
-    std::vector<NodeId> NewChildren;
-    NewChildren.insert(NewChildren.end(), OldChildren.begin(),
-                       OldChildren.begin() + PrefixIndex);
-    NewChildren.push_back(FoldedPrefixId);
-    NewChildren.insert(NewChildren.end(), OldChildren.begin() + FollowIndex,
-                       OldChildren.end());
-
-    StructuredNode &Sequence = Tree.nodes()[SequenceId];
-    Sequence.Children = std::move(NewChildren);
-    return true;
+  // Structuring nests plain Sequences as branch wrappers.  Flatten them for
+  // matching only, and restore the original shape when nothing folds.
+  std::vector<NodeId> Children;
+  std::set<NodeId> Active;
+  flattenSequenceChildrenForFold(Tree, SequenceId, Children, Active);
+  if (Children.size() < 3) {
+    return false;
   }
+  Tree.nodes()[SequenceId].Children = Children;
+  auto RestoreChildren = [&]() {
+    Tree.nodes()[SequenceId].Children = OldChildren;
+  };
 
-  // The same guard shape also appears with the If as a direct sibling: loop
-  // bodies assembled from fallback nodes keep the guard's label and body next
-  // to its If instead of wrapping them in a nested sequence.  Wrap the
-  // preceding siblings and the If into one sequence, then nest the loop.
-  for (unsigned IfIndex = 1; IfIndex + 2 < OldChildren.size(); ++IfIndex) {
-    const StructuredNode *IfNode = Tree.getNode(OldChildren[IfIndex]);
-    if (IfNode == nullptr || IfNode->Kind != StructuredNodeKind::If ||
-        !IfNode->Children.empty() || IfNode->Then == InvalidNodeId ||
-        IfNode->Else != InvalidNodeId) {
+  for (unsigned GuardIndex = Children.size(); GuardIndex-- > 0;) {
+    const StructuredNode *GuardChild =
+        Tree.getNode(Children[GuardIndex]);
+    // flattenSequenceChildrenForFold already expanded nested Sequences, so a
+    // guard candidate must be a plain If node.  Copy it before any addNode
+    // call below can reallocate the tree's node storage.
+    if (GuardChild == nullptr ||
+        GuardChild->Kind != StructuredNodeKind::If) {
+      continue;
+    }
+    const StructuredNode GuardSnapshot = *GuardChild;
+    if (!GuardSnapshot.Children.empty() ||
+        GuardSnapshot.Then == InvalidNodeId ||
+        GuardSnapshot.Else != InvalidNodeId) {
       continue;
     }
 
     BlockId SkipTarget = InvalidBlockId;
-    if (!gotoTargetDeep(Tree, IfNode->Then, SkipTarget)) {
+    if (!gotoTargetDeep(Tree, GuardSnapshot.Then, SkipTarget)) {
       continue;
     }
 
-    if (!startsWithStructuredLoop(Tree, OldChildren[IfIndex + 1]) ||
-        followingEntryBlock(Tree, OldChildren[IfIndex + 2]) != SkipTarget) {
+    unsigned TargetIndex = Children.size();
+    for (unsigned I = GuardIndex + 1; I < Children.size(); ++I) {
+      if (followingEntryBlock(Tree, Children[I]) == SkipTarget) {
+        TargetIndex = I;
+        break;
+      }
+    }
+    if (TargetIndex == Children.size() ||
+        TargetIndex <= GuardIndex + 1) {
       continue;
     }
 
-    StructuredNode FoldedIf = *IfNode;
+    // (a) Collect every block rendered inside the segment that would move
+    // into the new If arm.
+    std::set<BlockId> WrappedBlocks;
+    std::set<NodeId> WrappedVisited;
+    for (unsigned I = GuardIndex + 1; I < TargetIndex; ++I) {
+      collectSubtreeBlocks(Tree, Children[I], WrappedBlocks,
+                           WrappedVisited);
+    }
+
+    // (b) Reject when an already rendered transfer outside the wrapped range
+    // targets one of its blocks.  Moving those blocks under the guard would
+    // change which path reaches them.
+    std::set<BlockId> ExternalTargets;
+    collectReachableTargetsExcludingChildren(
+        Cfg, Tree, RootId, SequenceId, GuardIndex + 1, TargetIndex,
+        ExternalTargets);
+    bool ExternalRenderedReference = false;
+    for (BlockId Block : WrappedBlocks) {
+      if (ExternalTargets.count(Block) != 0) {
+        ExternalRenderedReference = true;
+        break;
+      }
+    }
+    if (ExternalRenderedReference) {
+      continue;
+    }
+
+    // (c) Reject when the CFG has any predecessor entering the wrapped segment
+    // from outside the guard continuation.  This also protects against a
+    // parent region later emitting a goto to a block whose label was moved
+    // under the guard.
+    if (hasExternalEntryIntoWrappedSegment(Cfg, WrappedBlocks,
+                                           GuardSnapshot.Block,
+                                           SkipTarget)) {
+      continue;
+    }
+
+    // (d) Keep Children[TargetIndex] (the label for SkipTarget) in place.
+    StructuredNode FoldedIf = GuardSnapshot;
     FoldedIf.ConditionNegated = !FoldedIf.ConditionNegated;
-    FoldedIf.Then = buildSequenceFromRange(Tree, OldChildren, IfIndex + 1,
-                                           IfIndex + 2);
-    NodeId FoldedIfId = Tree.addNode(std::move(FoldedIf));
-
-    StructuredNode FoldedPrefix;
-    FoldedPrefix.Kind = StructuredNodeKind::Sequence;
-    FoldedPrefix.Children.insert(FoldedPrefix.Children.end(),
-                                 OldChildren.begin(),
-                                 OldChildren.begin() + IfIndex);
-    FoldedPrefix.Children.push_back(FoldedIfId);
-    NodeId FoldedPrefixId = Tree.addNode(std::move(FoldedPrefix));
+    FoldedIf.Then = buildSequenceFromRange(Tree, Children,
+                                           GuardIndex + 1, TargetIndex);
+    NodeId ReplacementId = Tree.addNode(std::move(FoldedIf));
 
     std::vector<NodeId> NewChildren;
-    NewChildren.push_back(FoldedPrefixId);
-    NewChildren.insert(NewChildren.end(), OldChildren.begin() + IfIndex + 2,
-                       OldChildren.end());
-
+    NewChildren.insert(NewChildren.end(), Children.begin(),
+                       Children.begin() + GuardIndex);
+    NewChildren.push_back(ReplacementId);
+    NewChildren.insert(NewChildren.end(), Children.begin() + TargetIndex,
+                       Children.end());
     Tree.nodes()[SequenceId].Children = std::move(NewChildren);
     return true;
   }
+  RestoreChildren();
   return false;
 }
 
@@ -3669,6 +4061,365 @@ bool reachesJoinBlock(const StructuredCFG &Cfg, const StructuredTree &Tree,
   if (Node->Kind == StructuredNodeKind::Sequence && !Node->Children.empty()) {
     return reachesJoinBlock(Cfg, Tree, Node->Children.back(), Join);
   }
+  return false;
+}
+
+bool isStraightLineTerminalChild(const StructuredCFG &Cfg,
+                                 const StructuredTree &Tree, NodeId Id) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  switch (Node->Kind) {
+  case StructuredNodeKind::Label:
+  case StructuredNodeKind::Return:
+  case StructuredNodeKind::Unreachable:
+    return true;
+  case StructuredNodeKind::BasicBlock: {
+    const CFGBlock *Block = Cfg.getBlock(Node->Block);
+    if (Block == nullptr) {
+      Block = Cfg.getBodyBlock(Node->Block);
+    }
+    if (Block == nullptr) {
+      return false;
+    }
+    return Block->Terminator == TerminatorKind::Fallthrough ||
+           Block->Terminator == TerminatorKind::Return ||
+           Block->Terminator == TerminatorKind::Unreachable;
+  }
+  case StructuredNodeKind::Sequence:
+    for (NodeId Child : Node->Children) {
+      if (!isStraightLineTerminalChild(Cfg, Tree, Child)) {
+        return false;
+      }
+    }
+    return true;
+  default:
+    return false;
+  }
+}
+
+struct GotoSiteMatch {
+  NodeId Id = InvalidNodeId;
+  BlockId BranchBlock = InvalidBlockId;
+  BlockId LoopBreakTarget = InvalidBlockId;
+  unsigned Count = 0;
+};
+
+void findGotoSiteInSubtree(const StructuredTree &Tree, NodeId Id,
+                           BlockId Target, BlockId EnclosingBlock, bool InLoop,
+                           BlockId LoopBreakTarget, GotoSiteMatch &Match) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  if ((Node->Kind == StructuredNodeKind::Goto ||
+       Node->Kind == StructuredNodeKind::Break) &&
+      Node->Target == Target) {
+    if (InLoop && Target != LoopBreakTarget) {
+      ++Match.Count;
+      if (Match.Count == 1) {
+        Match.Id = Id;
+        Match.BranchBlock = EnclosingBlock;
+        Match.LoopBreakTarget = LoopBreakTarget;
+      }
+    }
+    return;
+  }
+  BlockId NextEnclosing =
+      Node->Kind == StructuredNodeKind::If && Node->Block != InvalidBlockId
+          ? Node->Block
+          : EnclosingBlock;
+  bool IsLoop = Node->Kind == StructuredNodeKind::While ||
+                Node->Kind == StructuredNodeKind::DoWhile ||
+                Node->Kind == StructuredNodeKind::InfiniteLoop;
+  bool NextInLoop = InLoop || IsLoop;
+  BlockId NextLoopBreakTarget =
+      IsLoop && Node->BreakTarget != InvalidBlockId ? Node->BreakTarget
+                                                    : LoopBreakTarget;
+  for (NodeId Child : Node->Children) {
+    findGotoSiteInSubtree(Tree, Child, Target, NextEnclosing, NextInLoop,
+                          NextLoopBreakTarget, Match);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    findGotoSiteInSubtree(Tree, Case.Body, Target, NextEnclosing, NextInLoop,
+                          NextLoopBreakTarget, Match);
+  }
+  for (NodeId Child : {Node->Then, Node->Else, Node->Body, Node->Default}) {
+    if (Child != InvalidNodeId) {
+      findGotoSiteInSubtree(Tree, Child, Target, NextEnclosing, NextInLoop,
+                            NextLoopBreakTarget, Match);
+    }
+  }
+}
+
+NodeId replaceGotoWithReplacementCopy(StructuredTree &Tree, NodeId Id,
+                                      BlockId Target, NodeId Replacement,
+                                      bool &Changed) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return Id;
+  }
+  if ((Node->Kind == StructuredNodeKind::Goto ||
+       Node->Kind == StructuredNodeKind::Break) &&
+      Node->Target == Target) {
+    Changed = true;
+    return Replacement;
+  }
+  StructuredNode Copy = *Node;
+  bool LocalChanged = false;
+  for (NodeId &Child : Copy.Children) {
+    bool ChildChanged = false;
+    NodeId NewChild = replaceGotoWithReplacementCopy(
+        Tree, Child, Target, Replacement, ChildChanged);
+    if (ChildChanged) {
+      Child = NewChild;
+      LocalChanged = true;
+    }
+  }
+  for (StructuredSwitchCase &Case : Copy.StructuredCases) {
+    bool ChildChanged = false;
+    NodeId NewBody = replaceGotoWithReplacementCopy(
+        Tree, Case.Body, Target, Replacement, ChildChanged);
+    if (ChildChanged) {
+      Case.Body = NewBody;
+      LocalChanged = true;
+    }
+  }
+  for (NodeId *Slot : {&Copy.Then, &Copy.Else, &Copy.Body, &Copy.Default}) {
+    if (*Slot == InvalidNodeId) {
+      continue;
+    }
+    bool ChildChanged = false;
+    NodeId NewChild = replaceGotoWithReplacementCopy(
+        Tree, *Slot, Target, Replacement, ChildChanged);
+    if (ChildChanged) {
+      *Slot = NewChild;
+      LocalChanged = true;
+    }
+  }
+  if (!LocalChanged) {
+    return Id;
+  }
+  Changed = true;
+  return Tree.addNode(std::move(Copy));
+}
+
+// When a loop branch exits to a terminal block owned by an outer region, the
+// reducer emits a goto to that block.  Once the outer sequence renders the
+// terminal block right after the loop, move the single-reference terminal
+// subtree into the goto site and delete the now-unreachable trailing copy.
+// This is only done for a straight-line terminal exit whose sole rendered
+// reference is the goto being replaced and whose CFG entry is that branch.
+bool foldTerminalExitGotosIntoSubtree(const StructuredCFG &Cfg,
+                                      StructuredTree &Tree, NodeId RootId,
+                                      NodeId SequenceId) {
+  const StructuredNode *OldSequence = Tree.getNode(SequenceId);
+  if (OldSequence == nullptr ||
+      OldSequence->Kind != StructuredNodeKind::Sequence ||
+      OldSequence->Children.size() < 2) {
+    return false;
+  }
+  const std::vector<NodeId> OldChildren = OldSequence->Children;
+  std::vector<NodeId> Children;
+  std::set<NodeId> Active;
+  flattenSequenceChildrenForFold(Tree, SequenceId, Children, Active);
+  if (Children.size() < 2) {
+    return false;
+  }
+  Tree.nodes()[SequenceId].Children = Children;
+  auto RestoreChildren = [&]() {
+    Tree.nodes()[SequenceId].Children = OldChildren;
+  };
+
+  std::set<BlockId> EnclosingBreakTargets;
+  std::set<NodeId> BreakTargetVisited;
+  collectStructuredBreakTargets(Tree, RootId, EnclosingBreakTargets,
+                                BreakTargetVisited);
+
+  for (unsigned LabelIndex = 1; LabelIndex < Children.size(); ++LabelIndex) {
+    BlockId TargetBlock = InvalidBlockId;
+    if (!labelBlock(Tree, Children[LabelIndex], TargetBlock)) {
+      continue;
+    }
+    // A block that is an implicit loop/switch break target may be reached by a
+    // rendered `break` rather than an explicit goto; moving or deleting it would
+    // change that path.
+    if (EnclosingBreakTargets.count(TargetBlock) != 0) {
+      continue;
+    }
+    if (countRenderedTargetRefsInTree(Cfg, Tree, RootId, TargetBlock) != 1) {
+      continue;
+    }
+
+    unsigned EndIndex = Children.size();
+    bool FoundTerminal = false;
+    bool NeedsTerminalNode = false;
+    StructuredNodeKind ImplicitTerminalKind = StructuredNodeKind::Return;
+    auto TerminalKindOfChild = [&](NodeId Id) -> StructuredNodeKind {
+      const StructuredNode *Child = Tree.getNode(Id);
+      if (Child == nullptr) {
+        return StructuredNodeKind::Sequence;
+      }
+      while (Child->Kind == StructuredNodeKind::Sequence &&
+             !Child->Children.empty()) {
+        Child = Tree.getNode(Child->Children.back());
+        if (Child == nullptr) {
+          return StructuredNodeKind::Sequence;
+        }
+      }
+      if (Child->Kind == StructuredNodeKind::Return ||
+          Child->Kind == StructuredNodeKind::Unreachable) {
+        return Child->Kind;
+      }
+      if (Child->Kind == StructuredNodeKind::BasicBlock) {
+        const CFGBlock *Block = Cfg.getBlock(Child->Block);
+        if (Block == nullptr) {
+          Block = Cfg.getBodyBlock(Child->Block);
+        }
+        if (Block != nullptr &&
+            Block->Terminator == TerminatorKind::Return) {
+          return StructuredNodeKind::Return;
+        }
+        if (Block != nullptr &&
+            Block->Terminator == TerminatorKind::Unreachable) {
+          return StructuredNodeKind::Unreachable;
+        }
+      }
+      return StructuredNodeKind::Sequence;
+    };
+    StructuredNodeKind PreviousTerminalKind =
+        TerminalKindOfChild(Children[LabelIndex - 1]);
+    if (!endsWithUnconditionalRenderedTransfer(Tree,
+                                               Children[LabelIndex - 1]) &&
+        PreviousTerminalKind != StructuredNodeKind::Return &&
+        PreviousTerminalKind != StructuredNodeKind::Unreachable) {
+      continue;
+    }
+    for (unsigned I = LabelIndex + 1; I < Children.size(); ++I) {
+      if (!isStraightLineTerminalChild(Cfg, Tree, Children[I])) {
+        break;
+      }
+      if (endsWithUnconditionalRenderedTransfer(Tree, Children[I])) {
+        EndIndex = I + 1;
+        FoundTerminal = true;
+        break;
+      }
+      StructuredNodeKind TerminalKind = TerminalKindOfChild(Children[I]);
+      if (TerminalKind == StructuredNodeKind::Return ||
+          TerminalKind == StructuredNodeKind::Unreachable) {
+        EndIndex = I + 1;
+        FoundTerminal = true;
+        NeedsTerminalNode = true;
+        ImplicitTerminalKind = TerminalKind;
+        break;
+      }
+    }
+    if (!FoundTerminal) {
+      continue;
+    }
+
+    GotoSiteMatch Match;
+    for (unsigned I = 0; I < LabelIndex; ++I) {
+      findGotoSiteInSubtree(Tree, Children[I], TargetBlock,
+                            InvalidBlockId, /*InLoop=*/false,
+                            InvalidBlockId, Match);
+    }
+    if (Match.Count != 1 || Match.Id == InvalidNodeId) {
+      continue;
+    }
+    const StructuredNode *MatchNode = Tree.getNode(Match.Id);
+    const CFGBlock *TargetCfg = Cfg.getBlock(TargetBlock);
+    if (MatchNode != nullptr && TargetCfg != nullptr &&
+        TargetCfg->Terminator == TerminatorKind::Return) {
+      if (MatchNode->Kind == StructuredNodeKind::Goto) {
+        continue;
+      }
+      if (MatchNode->Kind == StructuredNodeKind::Break &&
+          Match.LoopBreakTarget != InvalidBlockId &&
+          hasIdenticalReturnBlockSemantics(Cfg, TargetBlock,
+                                           Match.LoopBreakTarget)) {
+        continue;
+      }
+    }
+
+    std::set<BlockId> MovedBlocks;
+    std::set<NodeId> MovedVisited;
+    for (unsigned I = LabelIndex; I < EndIndex; ++I) {
+      collectSubtreeBlocks(Tree, Children[I], MovedBlocks, MovedVisited);
+    }
+
+    std::set<BlockId> ExternalTargets;
+    collectReachableTargetsExcludingChildren(Cfg, Tree, RootId, SequenceId,
+                                             LabelIndex, EndIndex,
+                                             ExternalTargets);
+    bool ReferencedExternally = false;
+    for (BlockId Block : MovedBlocks) {
+      if (Block == TargetBlock) {
+        continue;
+      }
+      if (ExternalTargets.count(Block) != 0) {
+        ReferencedExternally = true;
+        break;
+      }
+    }
+    if (ReferencedExternally) {
+      continue;
+    }
+
+    bool ExternalEntry = false;
+    for (BlockId Block : MovedBlocks) {
+      for (BlockId Pred : Cfg.predecessorsOf(Block)) {
+        if (MovedBlocks.count(Pred) != 0) {
+          continue;
+        }
+        if (Block == TargetBlock && Pred == Match.BranchBlock) {
+          continue;
+        }
+        ExternalEntry = true;
+        break;
+      }
+      if (ExternalEntry) {
+        break;
+      }
+    }
+    if (ExternalEntry) {
+      continue;
+    }
+
+    StructuredNode MovedSequence;
+    MovedSequence.Kind = StructuredNodeKind::Sequence;
+    for (unsigned I = LabelIndex; I < EndIndex; ++I) {
+      MovedSequence.Children.push_back(Children[I]);
+    }
+    if (NeedsTerminalNode) {
+      StructuredNode Terminal;
+      Terminal.Kind = ImplicitTerminalKind;
+      MovedSequence.Children.push_back(Tree.addNode(std::move(Terminal)));
+    }
+    NodeId MovedSequenceId = Tree.addNode(std::move(MovedSequence));
+
+    std::vector<NodeId> UpdatedChildren = Children;
+    bool Replaced = false;
+    for (unsigned I = 0; I < LabelIndex; ++I) {
+      bool ChildChanged = false;
+      NodeId NewChild = replaceGotoWithReplacementCopy(
+          Tree, UpdatedChildren[I], TargetBlock, MovedSequenceId,
+          ChildChanged);
+      if (ChildChanged) {
+        UpdatedChildren[I] = NewChild;
+        Replaced = true;
+      }
+    }
+    if (!Replaced) {
+      continue;
+    }
+    UpdatedChildren.erase(UpdatedChildren.begin() + LabelIndex,
+                          UpdatedChildren.begin() + EndIndex);
+    Tree.nodes()[SequenceId].Children = std::move(UpdatedChildren);
+    return true;
+  }
+  RestoreChildren();
   return false;
 }
 
@@ -3845,7 +4596,8 @@ void cleanupStructuredGotosImpl(const StructuredCFG &Cfg, StructuredTree &Tree,
   dropUnreachableAfterRenderedTransfer(NodeCopy, Tree, GlobalTargetedLabels);
   Tree.nodes()[Id] = std::move(NodeCopy);
   while (foldGuardedTerminalIntoSequence(Cfg, Tree, RootId, Id) ||
-         foldGuardedLoopSkipIntoSequence(Tree, Id) ||
+         foldGuardedForwardSkipIntoSequence(Cfg, Tree, RootId, Id) ||
+         foldTerminalExitGotosIntoSubtree(Cfg, Tree, RootId, Id) ||
          foldGotoDiamond(Cfg, Tree, RootId, Id)) {
     StructuredNode Updated = Tree.nodes()[Id];
     dropGotoIntoFollowingNode(Updated, Tree);
@@ -3885,6 +4637,11 @@ void cleanupStructuredGotos(const StructuredCFG &Cfg, StructuredTree &Tree,
     }
   }
   cleanupStructuredGotosImpl(Cfg, Tree, Id, Id, GlobalTargetedLabels);
+  NodeId NormalizedRoot =
+      normalizeLoopBreakTargets(Cfg, Tree, Id, InvalidBlockId);
+  if (NormalizedRoot != Id && NormalizedRoot != InvalidNodeId) {
+    Tree.nodes()[Id] = Tree.nodes()[NormalizedRoot];
+  }
 }
 
 // Merge "do-while latch / nested infinite loop / switch" into one infinite

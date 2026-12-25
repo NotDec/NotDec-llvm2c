@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end coverage for --cfg-inspect / --cfg-check / --cfg-apply.
 
-The sample IR is intentionally small but its automatic structuring still
-emits a `goto` (a cross-loop entry), so applying a verified Skeleton DSL
-visibly removes the goto before the normal --structuring-config render.
+The sample IR is intentionally small; its automatic structuring now emits
+a goto-free structured loop (`while (x == 0)`). Applying a verified
+Skeleton DSL is still exercised before the normal --structuring-config
+render.
 """
 
 import argparse
@@ -508,7 +509,8 @@ def main() -> int:
             "### Structured C",
             "x == 0",
             "y == 0",
-            "goto structured_block_",
+            "while (x == 0)",
+            "return 1;",
         ]:
             if needle not in inspect_out:
                 failures.append(f"inspect output missing {needle!r}")
@@ -1191,10 +1193,14 @@ def main() -> int:
 
             # Occupied target: @e2e -> occupied is rejected; the e2e override
             # may match @e2e itself but must not leak to @occupied.
+            occupied_probe_config = json.loads(json.dumps(e2e_function_config))
+            occupied_probe_config["overrides"][0]["skeleton"] = (
+                MATERIALIZE_SKELETON
+            )
             run, output, log = run_alias_failure_case(
                 "alias-occupied",
                 [{"anchor": "@e2e", "name": "occupied"}],
-                {"e2e": e2e_function_config},
+                {"e2e": occupied_probe_config},
             )
             if run.returncode != 0:
                 failures.append(
@@ -1208,12 +1214,12 @@ def main() -> int:
                 text = output.read_text()
                 e2e_body = function_body(text, "e2e")
                 occupied_body = function_body(text, "occupied")
-                if not e2e_body or "goto " in e2e_body:
+                if not e2e_body or "__notdec_ind_0_state" not in e2e_body:
                     failures.append(
                         "occupied-target case did not apply override to "
                         f"e2e:\n{e2e_body}"
                     )
-                if "goto " not in occupied_body:
+                if "__notdec_ind_0_state" in occupied_body:
                     failures.append(
                         "occupied-target rename leaked e2e alias to "
                         f"occupied:\n{occupied_body}"
