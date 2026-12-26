@@ -312,13 +312,35 @@ getFallbackBitSize(const std::vector<const ast::TypeVariableType *> &Vars) {
 
 std::optional<uint64_t> estimateTypeWidthBitsImpl(
     const HType *Ty, std::set<const HType *> &Visited,
-    uint64_t PointerSizeBits) {
+    uint64_t PointerSizeBits, const ast::HTypeContext *HTCtx = nullptr) {
   if (Ty == nullptr) {
     return std::nullopt;
   }
   if (!Visited.insert(Ty).second) {
     return std::nullopt;
   }
+
+  auto EstimateAggregateWidth =
+      [](const ast::TypedDecl *Decl) -> std::optional<uint64_t> {
+    if (Decl == nullptr) {
+      return std::nullopt;
+    }
+    const auto Range = ast::getRange(Decl);
+    if (Range.Start < 0 || Range.Size <= 0) {
+      return std::nullopt;
+    }
+    const uint64_t Start = static_cast<uint64_t>(Range.Start);
+    const uint64_t Size = static_cast<uint64_t>(Range.Size);
+    const uint64_t Max = std::numeric_limits<uint64_t>::max();
+    if (Start > Max - Size) {
+      return std::nullopt;
+    }
+    const uint64_t End = Start + Size;
+    if (End > Max / 8) {
+      return std::nullopt;
+    }
+    return End * 8;
+  };
 
   // binarysub 的 PointerType 构造把 (PointerSize, IsConst) 传给了
   // SimpleType(K, Canon, IsConst, BitSize)：存下来的 BitSize 实际是 0/1
@@ -330,8 +352,11 @@ std::optional<uint64_t> estimateTypeWidthBitsImpl(
   if (auto *ST = llvm::dyn_cast<ast::SimpleType>(Ty)) {
     return ST->getBitSize();
   }
-  if (auto *DPT = llvm::dyn_cast<ast::DualPointerType>(Ty)) {
-    return DPT->getPointerSize();
+  if (llvm::isa<ast::DualPointerType>(Ty)) {
+    // DualPointerType::getPointerSize() 存的是 pointee 访问宽度 psize
+    // (例如 char 指针为 8 bit)，不是指针自身的位宽；与 PointerType 一致
+    // 按目标指针宽度估宽，否则 u64 会因为这个偏小的位宽把指针项压下去。
+    return PointerSizeBits;
   }
   if (auto *TV = llvm::dyn_cast<ast::TypeVariableType>(Ty)) {
     if (auto SizeBits = TV->getSizeBits()) {
@@ -347,11 +372,11 @@ std::optional<uint64_t> estimateTypeWidthBitsImpl(
   }
   if (auto *TT = llvm::dyn_cast<ast::TypedefType>(Ty)) {
     return estimateTypeWidthBitsImpl(TT->getDecl()->getType(), Visited,
-                                     PointerSizeBits);
+                                     PointerSizeBits, HTCtx);
   }
   if (auto *AT = llvm::dyn_cast<ast::ArrayType>(Ty)) {
     auto ElemBits = estimateTypeWidthBitsImpl(AT->getElementType(), Visited,
-                                              PointerSizeBits);
+                                              PointerSizeBits, HTCtx);
     if (!ElemBits || !AT->getNumElements().has_value()) {
       return std::nullopt;
     }
@@ -361,7 +386,7 @@ std::optional<uint64_t> estimateTypeWidthBitsImpl(
     std::optional<uint64_t> MaxBits;
     for (auto *Term : Set->getTypes()) {
       auto Bits =
-          estimateTypeWidthBitsImpl(Term, Visited, PointerSizeBits);
+          estimateTypeWidthBitsImpl(Term, Visited, PointerSizeBits, HTCtx);
       if (!Bits) {
         continue;
       }
@@ -373,7 +398,7 @@ std::optional<uint64_t> estimateTypeWidthBitsImpl(
     std::optional<uint64_t> MaxBits;
     for (auto *Term : Set->getTypes()) {
       auto Bits =
-          estimateTypeWidthBitsImpl(Term, Visited, PointerSizeBits);
+          estimateTypeWidthBitsImpl(Term, Visited, PointerSizeBits, HTCtx);
       if (!Bits) {
         continue;
       }
@@ -381,13 +406,24 @@ std::optional<uint64_t> estimateTypeWidthBitsImpl(
     }
     return MaxBits;
   }
+  if (auto *RT = llvm::dyn_cast<ast::RecordType>(Ty)) {
+    auto *Decl = RT->getDecl();
+    // 只有完整已知布局的名义 record 才有可靠的整型宽度。普通/匿名
+    // struct 的 range 估宽会压过同宽或更窄的指针项，改变 set 降级语义。
+    if (HTCtx == nullptr || Decl == nullptr ||
+        !HTCtx->isNominalDecl(Decl) || Decl->getFields().empty()) {
+      return std::nullopt;
+    }
+    return EstimateAggregateWidth(Decl);
+  }
   return std::nullopt;
 }
 
 std::optional<uint64_t> estimateTypeWidthBits(const HType *Ty,
-                                              uint64_t PointerSizeBits) {
+                                              uint64_t PointerSizeBits,
+                                              const ast::HTypeContext *HTCtx = nullptr) {
   std::set<const HType *> Visited;
-  return estimateTypeWidthBitsImpl(Ty, Visited, PointerSizeBits);
+  return estimateTypeWidthBitsImpl(Ty, Visited, PointerSizeBits, HTCtx);
 }
 
 // 是否指向（或本身就是）record/union 类型的展开结果。typedef 与 const 的
@@ -887,13 +923,15 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
 
       HType *Chosen = UniqueConcreteTypes.front();
       const uint64_t PointerWidthBits = Ctx.getTypeSize(Ctx.VoidPtrTy);
+      const ast::HTypeContext *HTCtx =
+          Result && Result->HTCtx ? Result->HTCtx.get() : nullptr;
       auto ChosenWidthBits =
-          estimateTypeWidthBits(Chosen, PointerWidthBits);
+          estimateTypeWidthBits(Chosen, PointerWidthBits, HTCtx);
       int ChosenRank = getSetLoweringRank(Chosen);
       int ChosenCompleteRank = NominalAwareRecordRank(Chosen);
       for (auto *Candidate : llvm::drop_begin(UniqueConcreteTypes)) {
         auto CandidateWidthBits =
-            estimateTypeWidthBits(Candidate, PointerWidthBits);
+            estimateTypeWidthBits(Candidate, PointerWidthBits, HTCtx);
         int CandidateRank = getSetLoweringRank(Candidate);
         int CandidateCompleteRank = NominalAwareRecordRank(Candidate);
         bool CandidateIsBetter = false;
@@ -1158,6 +1196,15 @@ bool ClangTypeResult::isSyntheticField(const clang::FieldDecl *Field) const {
     return true;
   }
   return SyntheticFields.count(Field) != 0;
+}
+
+bool ClangTypeResult::isPaddingField(const clang::FieldDecl *Field) const {
+  if (Field == nullptr) {
+    return false;
+  }
+  auto It = FieldDeclMap.find(const_cast<clang::FieldDecl *>(Field));
+  return It != FieldDeclMap.end() && It->second != nullptr &&
+         It->second->isPadding;
 }
 
 std::vector<ClangTypeResult::UnionAccessibleField>
@@ -2298,7 +2345,8 @@ ClangTypeResult::getTypeSizeInChars(const clang::Type *Ty) {
 
 // TODO: How to handle Union with multiple possible solutions?
 clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
-                                              clang::Expr *Index) {
+                                              clang::Expr *Index,
+                                              bool Quiet) {
   assert((Base->getType()->isPointerType() ||
           Base->getType()->canDecayToPointerType()) &&
          "tryHandlePtrAdd: Base is not a pointer type");
@@ -2314,9 +2362,21 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
 
   // 1. pointer arithmetic is only allowed in the beginning, and only once.
   std::optional<int64_t> OffsetNum = getIntValue(Index);
+  if (Quiet && (!OffsetNum || *OffsetNum < 0)) {
+    return nullptr;
+  }
   if (ValTy->isPointerType()) {
     auto ElemTy = Ctx.getCanonicalType(ValTy->getPointeeType().getTypePtr());
     auto ElemSize = llvm::expectedToOptional(getTypeSizeInChars(ElemTy));
+    // IsByteGEP 的下钻只表达 record 内部成员偏移；offset >= 整个 record
+    // 的大小属于数组步进/越界，不做无意义的指针步进后静默失败，交给
+    // buildByteOffsetGEP 保持原字节语义。
+    if (Quiet && llvm::isa<clang::RecordType>(ElemTy)) {
+      if (!ElemSize || *ElemSize <= 0 || !OffsetNum || *OffsetNum < 0 ||
+          *OffsetNum >= *ElemSize) {
+        return nullptr;
+      }
+    }
     // TODO if it is multiple of OffsetNum, try divide Index by ElemSize
     if (ElemSize && *ElemSize != 0 && OffsetNum && *OffsetNum > *ElemSize) {
       // try to divide the index by ElemSize.
@@ -2356,9 +2416,11 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
     if (llvm::isa<clang::RecordType>(PointeeTy)) {
       if (!OffsetNum) {
         // TODO try to resolve this case using zero offset conversion?
-        llvm::errs()
-            << "Warning: struct/union pointer arithmetic with non-constant "
-               "index; falling back to byte-wise pointer arithmetic.\n";
+        if (!Quiet) {
+          llvm::errs()
+              << "Warning: struct/union pointer arithmetic with non-constant "
+                 "index; falling back to byte-wise pointer arithmetic.\n";
+        }
         return nullptr;
       }
       auto *Decl = llvm::cast<clang::RecordDecl>(PointeeTy->getAsTagDecl());
@@ -2369,12 +2431,18 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
           return nullptr;
         }
         auto ASTDecl = DeclIt->second->getAs<ast::RecordDecl>();
+        if (Quiet &&
+            (ASTDecl == nullptr || ast::getRange(ASTDecl).Start < 0)) {
+          return nullptr;
+        }
         const ast::FieldDecl *Target = ASTDecl->getFieldAt(*OffsetNum);
         if (Target == nullptr) {
-          Decl->dump();
-          llvm::errs()
-              << "Warning: failed to get field at offset " << *OffsetNum
-              << "; falling back to byte-wise pointer arithmetic.\n";
+          if (!Quiet) {
+            Decl->dump();
+            llvm::errs()
+                << "Warning: failed to get field at offset " << *OffsetNum
+                << "; falling back to byte-wise pointer arithmetic.\n";
+          }
           return nullptr;
         }
         assert(Target->ASTDecl != nullptr && "Field not declared?");
@@ -2393,7 +2461,9 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
         }
       } else if (Decl->getTagKind() == clang::TagTypeKind::Union) {
         // assert(false && "todo");
-        llvm::errs() << "Warning: TODO how to handle ptradd for union?\n";
+        if (!Quiet) {
+          llvm::errs() << "Warning: TODO how to handle ptradd for union?\n";
+        }
         auto Accessible = getUnionAccessibleFields(Decl);
         clang::FieldDecl *ZeroField = nullptr;
         for (const auto &Entry : Accessible) {
@@ -2406,12 +2476,19 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
           return nullptr;
         }
         auto *ME = createMemberExpr(Ctx, DerefBase, ZeroField);
+        if (Quiet) {
+          // Quiet 下钻不能调用 handlePtrAdd：它失败时会产出 (char*) 兜底，
+          // 非空结果会绕过外层的结构化成员判断。
+          return tryHandlePtrAdd(addrOf(Ctx, ME), Index, /*Quiet=*/true);
+        }
         return handlePtrAdd(addrOf(Ctx, ME), Index);
       } else {
-        Decl->dump();
-        llvm::errs()
-            << "Error: Unsupported Record DeclKind for pointer arithmetic: "
-            << Decl->getKindName() << "\n";
+        if (!Quiet) {
+          Decl->dump();
+          llvm::errs()
+              << "Error: Unsupported Record DeclKind for pointer arithmetic: "
+              << Decl->getKindName() << "\n";
+        }
         return nullptr;
       }
     } else if (auto ArrayTy = PointeeTy->getAsArrayTypeUnsafe()) {
@@ -2420,8 +2497,10 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
       // divide the offset by the size of the type.
       auto ElemSize = getTypeSizeInChars(ElemTy);
       if (auto Err = ElemSize.takeError()) {
-        llvm::errs() << "Failed to get ArrayElem Size: "
-                     << toString(std::move(Err)) << "\n";
+        if (!Quiet) {
+          llvm::errs() << "Failed to get ArrayElem Size: "
+                       << toString(std::move(Err)) << "\n";
+        }
         // std::abort();
         return nullptr;
       }
@@ -2434,12 +2513,15 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
         CurrentIndex = tryDivideBySize(Ctx, Index, *ElemSize);
         if (!CurrentIndex) {
           // failed to create array subscript
-          ValTy->dump();
-          llvm::errs()
-              << "Warning: failed to create array subscript, cannot divide by "
-              << *ElemSize
-              << "; falling back to byte-wise pointer arithmetic:\n";
-          Index->dump();
+          if (!Quiet) {
+            ValTy->dump();
+            llvm::errs()
+                << "Warning: failed to create array subscript, cannot divide "
+                   "by "
+                << *ElemSize
+                << "; falling back to byte-wise pointer arithmetic:\n";
+            Index->dump();
+          }
           return nullptr;
         }
       } else {
@@ -2465,10 +2547,12 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
       //       clang::SourceLocation());
       // }
     } else {
-      ValTy->dump();
-      llvm::errs()
-          << "Warning: unsupported type for pointer arithmetic; falling back "
-             "to byte-wise pointer arithmetic.\n";
+      if (!Quiet) {
+        ValTy->dump();
+        llvm::errs()
+            << "Warning: unsupported type for pointer arithmetic; falling "
+               "back to byte-wise pointer arithmetic.\n";
+      }
       return nullptr;
     }
   }

@@ -8,6 +8,37 @@
 
 namespace notdec::llvm2c {
 
+namespace {
+
+// tryHandlePtrAdd 返回的是成员地址表达式（可能带 cast/paren）。找到最终
+// 成员访问对应的 FieldDecl，用于过滤 padding/synthetic 字段。
+clang::FieldDecl *getGEPMemberTargetField(clang::Expr *E) {
+  clang::Expr *Cur = E;
+  while (Cur != nullptr) {
+    if (auto *Cast = llvm::dyn_cast<clang::CastExpr>(Cur)) {
+      Cur = Cast->getSubExpr();
+      continue;
+    }
+    if (auto *Paren = llvm::dyn_cast<clang::ParenExpr>(Cur)) {
+      Cur = Paren->getSubExpr();
+      continue;
+    }
+    if (auto *UO = llvm::dyn_cast<clang::UnaryOperator>(Cur)) {
+      if (UO->getOpcode() == clang::UO_AddrOf) {
+        Cur = UO->getSubExpr();
+        continue;
+      }
+    }
+    break;
+  }
+  if (auto *ME = llvm::dyn_cast_or_null<clang::MemberExpr>(Cur)) {
+    return llvm::dyn_cast<clang::FieldDecl>(ME->getMemberDecl());
+  }
+  return nullptr;
+}
+
+} // namespace
+
 // 把任意恢复类型的表达式转成目标整型（缺省为指针宽度的 long），用于指针
 // 算术索引与比较操作数。指针/数组走 PointerToIntegral，浮点走
 // FloatingToIntegral，避免生成 `ptr + ptr` 或 `double >= ptr` 这类非法 C。
@@ -398,6 +429,7 @@ std::vector<clang::Expr *> TypeBuilder::tryGepZero(clang::Expr *Val) {
 clang::Expr *handleGEP(clang::ASTContext &Ctx, ExprBuilder &EB, TypeBuilder &TB,
                        llvm::GEPOperator &I, llvm::StringRef FunctionName) {
   clang::Expr *Val = EB.visitValue(I.getPointerOperand(), &I, 0);
+  clang::Expr *OrigVal = Val;
   clang::QualType SourceTy = TB.visitType(*I.getSourceElementType());
   clang::QualType SourcePtrTy = Ctx.getPointerType(SourceTy);
   bool NeedCast = Val->getType()->isVoidPointerType();
@@ -436,6 +468,36 @@ clang::Expr *handleGEP(clang::ASTContext &Ctx, ExprBuilder &EB, TypeBuilder &TB,
                          I.getNumIndices() == 1 &&
                          llvm::cast<llvm::IntegerType>(I.getSourceElementType())
                                  ->getBitWidth() == 8;
+
+  // 常量 i8 字节 GEP 在按值内嵌 struct 的栈帧上很常见（字段的地址），
+  // 若基址仍是 record 指针，先尝试按恢复布局还原成成员访问；失败（含
+  // padding/synthetic 目标）再回退到字节偏移形式。
+  if (IsByteGEP && TB.CT != nullptr && Indices.size() == 1 &&
+      Indices[0] != nullptr && OrigVal != nullptr &&
+      OrigVal->getType()->isPointerType() &&
+      !OrigVal->getType()->isVoidPointerType()) {
+    auto *CI = llvm::dyn_cast<llvm::ConstantInt>(*I.idx_begin());
+    if (CI != nullptr && CI->getSExtValue() > 0) {
+      clang::QualType CanonPointee = Ctx.getCanonicalType(
+          OrigVal->getType()->getPointeeType());
+      if (auto *RT = llvm::dyn_cast<clang::RecordType>(
+              CanonPointee.getTypePtr())) {
+        clang::RecordDecl *Decl = RT->getDecl();
+        if (Decl != nullptr && Decl->getDefinition() != nullptr) {
+          clang::Expr *Candidate =
+              TB.CT->tryHandlePtrAdd(OrigVal, Indices[0], /*Quiet=*/true);
+          if (Candidate != nullptr && Candidate->getType()->isPointerType()) {
+            clang::FieldDecl *Target = getGEPMemberTargetField(Candidate);
+            if (Target != nullptr && TB.CT->isMappedField(Target) &&
+                !TB.CT->isSyntheticField(Target) &&
+                !TB.CT->isPaddingField(Target)) {
+              return Candidate;
+            }
+          }
+        }
+      }
+    }
+  }
 
   std::string Why;
   clang::Expr *Structural = IsByteGEP

@@ -137,8 +137,10 @@ public:
     return getTypeSizeInChars(Ty.getTypePtr());
   }
   clang::Expr *handlePtrAdd(clang::Expr *Val, clang::Expr *Index);
-  // If the add cannot be handled properly, return nullptr.
-  clang::Expr *tryHandlePtrAdd(clang::Expr *Val, clang::Expr *Index);
+  // If the add cannot be handled properly, return nullptr. Quiet suppresses
+  // fallback warnings/dumps used by opportunistic structured GEP lowering.
+  clang::Expr *tryHandlePtrAdd(clang::Expr *Val, clang::Expr *Index,
+                               bool Quiet = false);
   std::vector<clang::Expr *> tryAddZero(clang::Expr *Val);
   clang::Expr *getGlobal(int64_t Offset);
   clang::Expr *gepCast(clang::Expr *Val, clang::QualType To);
@@ -173,6 +175,8 @@ public:
   bool isMappedField(const clang::FieldDecl *Field) const;
   // 是否为 convertStruct/convertUnion 为维持 C 布局插入的合成字段。
   bool isSyntheticField(const clang::FieldDecl *Field) const;
+  // 是否为恢复字段中标记为 padding 的成员（仍映射在 FieldDeclMap 中）。
+  bool isPaddingField(const clang::FieldDecl *Field) const;
 };
 
 std::optional<int64_t> getIntValue(clang::Expr *Index);
