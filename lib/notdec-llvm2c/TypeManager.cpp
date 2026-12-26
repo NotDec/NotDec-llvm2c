@@ -906,6 +906,9 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
       }
     } else if (auto *PT = llvm::dyn_cast<ast::PointerType>(T)) {
       if (PT->getPointeeType() == nullptr) {
+        if (PT->isPointeeConst()) {
+          return Ctx.getPointerType(Ctx.VoidTy.withConst());
+        }
         return Ctx.VoidPtrTy;
       }
       return Ctx.getPointerType(convertType(PT->getPointeeType()));
@@ -1917,6 +1920,16 @@ bool isTypeCompatibleImpl(clang::ASTContext &Ctx, clang::QualType FromQ,
     clang::QualType FromPte = From->getPointeeType();
     clang::QualType ToPte = To->getPointeeType();
     if (Depth == 0) {
+      if (ToPte.getUnqualifiedType()->isVoidType() &&
+          !FromPte->isFunctionType()) {
+        // ISO C11 forbids implicit function pointer to (const) void * conversion.
+        // Any T * / const T * / void * may flow into (const) void * without a
+        // cast, but dropping the source pointee's const/volatile qualifiers is
+        // not allowed (e.g. const void * -> void * stays incompatible).
+        return !((FromPte.isConstQualified() && !ToPte.isConstQualified()) ||
+                 (FromPte.isVolatileQualified() &&
+                  !ToPte.isVolatileQualified()));
+      }
       // T * -> const T * / volatile T * is safe, but dropping const or
       // volatile is not.
       if ((FromPte.isConstQualified() && !ToPte.isConstQualified()) ||
