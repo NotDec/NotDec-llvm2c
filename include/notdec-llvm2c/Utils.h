@@ -32,6 +32,11 @@ void printModule(llvm::Module &M, const char *path);
 std::unique_ptr<clang::ASTUnit> buildAST(llvm::StringRef FileName,
                                          llvm::StringRef TargetTriple = "");
 clang::QualType getBoolTy(clang::ASTContext &Ctx);
+// Remove only top-level object const (never pointer pointee const), looking
+// through arrays and typedef/using sugar that hides const. Aliases without
+// hidden const keep their original TypedefType to preserve readable names.
+clang::QualType stripTopLevelObjectConst(clang::ASTContext &Ctx,
+                                         clang::QualType Ty);
 
 // ===============
 // Precedence
@@ -81,6 +86,7 @@ constexpr PrecedenceLevel getOperatorPrecedence(clang::BinaryOperatorKind OK) {
   case clang::BO_OrAssign:
     return Assignment;
   case clang::BO_LAnd:
+    return LogicalAnd;
   case clang::BO_LOr:
     return LogicalOr;
   case clang::BO_Or:

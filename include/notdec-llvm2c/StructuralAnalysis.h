@@ -782,6 +782,9 @@ public:
     if (FCtx.getOpts().sailrDephicationMode ==
         SAILRDephicationMode::AngrSharedDephication) {
       auto Ty = FCtx.getTypeBuilder().getType(&I);
+      // Strip before creating the VarDecl and its cached DeclRefExpr so both
+      // the declaration and every ExprMap entry remain type-consistent.
+      Ty = stripTopLevelObjectConst(Ctx, Ty);
       auto II = FCtx.getIdentifierInfo(
           FCtx.getIdentifierNamer().getTempName(I, Ty));
       clang::VarDecl *VD = clang::VarDecl::Create(

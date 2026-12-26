@@ -61,6 +61,67 @@ clang::QualType getBoolTy(clang::ASTContext &Ctx) {
   return Ctx.BoolTy;
 }
 
+clang::QualType stripTopLevelObjectConst(clang::ASTContext &Ctx,
+                                         clang::QualType Ty) {
+  if (Ty.isNull()) {
+    return Ty;
+  }
+  // Only remove the local fast const qualifier on the object itself.
+  Ty.removeLocalConst();
+
+  // Typedef/using aliases can hide const in their canonical type. Handle them
+  // before the pointer fast path so `typedef int *const P; P p;` is stripped,
+  // while aliases without hidden const (e.g. `FILE *` or `typedef int MyInt`)
+  // are returned unchanged to preserve readable sugar. Clang 22 has no
+  // separate ElaboratedType node; its keyword/qualifier lives on TypedefType
+  // (and TagType, which cannot hide object const).
+  if (llvm::isa<clang::TypedefType>(Ty) ||
+      llvm::isa<clang::UsingType>(Ty)) {
+    clang::QualType Canon = Ty.getCanonicalType();
+    clang::QualType Stripped = stripTopLevelObjectConst(Ctx, Canon);
+    if (Stripped != Canon) {
+      return Stripped;
+    }
+    return Ty;
+  }
+
+  // Pointers: never touch pointee const. `const char *` stays unchanged,
+  // while `struct S *const` has already lost its own local const above.
+  if (Ty->isPointerType()) {
+    return Ty;
+  }
+
+  // Arrays in C carry const on their element type rather than on the array
+  // QualType. Strip recursively and rebuild the same array shape when needed.
+  if (const clang::ArrayType *AT = Ctx.getAsArrayType(Ty)) {
+    clang::QualType ElemTy = AT->getElementType();
+    clang::QualType NewElemTy = stripTopLevelObjectConst(Ctx, ElemTy);
+    if (NewElemTy == ElemTy) {
+      return Ty;
+    }
+    if (const auto *CAT = llvm::dyn_cast<clang::ConstantArrayType>(AT)) {
+      return Ctx.getConstantArrayType(NewElemTy, CAT->getSize(),
+                                      CAT->getSizeExpr(),
+                                      CAT->getSizeModifier(),
+                                      CAT->getIndexTypeCVRQualifiers());
+    }
+    if (const auto *VAT = llvm::dyn_cast<clang::VariableArrayType>(AT)) {
+      return Ctx.getVariableArrayType(NewElemTy, VAT->getSizeExpr(),
+                                      VAT->getSizeModifier(),
+                                      VAT->getIndexTypeCVRQualifiers());
+    }
+    if (const auto *DAT =
+            llvm::dyn_cast<clang::DependentSizedArrayType>(AT)) {
+      return Ctx.getDependentSizedArrayType(
+          NewElemTy, DAT->getSizeExpr(), DAT->getSizeModifier(),
+          DAT->getIndexTypeCVRQualifiers());
+    }
+    return Ctx.getIncompleteArrayType(NewElemTy, AT->getSizeModifier(),
+                                      AT->getIndexTypeCVRQualifiers());
+  }
+  return Ty;
+}
+
 unsigned getLLVMTypeSize(llvm::Type *Ty, unsigned PointerSizeInBits) {
   if (Ty->isPointerTy()) {
     assert(PointerSizeInBits != 0);
@@ -159,6 +220,14 @@ bool isUnary(PrecedenceLevel PL) {
   return PL == PrefixUnary || PL == SuffixUnary;
 }
 
+static bool isBitwisePrecedence(PrecedenceLevel PL) {
+  return PL == InclusiveOr || PL == ExclusiveOr || PL == And;
+}
+
+static bool isComparisonPrecedence(PrecedenceLevel PL) {
+  return PL == Equality || PL == Relational || PL == Spaceship;
+}
+
 bool needParen(PrecedenceLevel PParent, PrecedenceLevel PChild, bool isLeft) {
   if (PParent == Unknown || PChild == Unknown) {
     // LLVM_DEBUG(llvm::dbgs() << "Unknown PrecedenceLevel found!\n");
@@ -171,7 +240,31 @@ bool needParen(PrecedenceLevel PParent, PrecedenceLevel PChild, bool isLeft) {
   // if parent is same precedence, then need paren if associative equals
   // current location
   if (!isUnary(PParent) && PParent == PChild) {
+    // Clang 22 rejects chained relational/spaceship comparisons such as
+    // `a < b < c` with `error: chained comparison ... [-Wparentheses]`; both
+    // sides of an identical relational/spaceship node need explicit parens.
+    if (PParent == Relational || PParent == Spaceship) {
+      return true;
+    }
     return isLeft ? isRightAssociative(PParent) : isLeftAssociative(PParent);
+  }
+  // Clang -Wparentheses: bitwise ops wrapping a comparison/equality are
+  // parsed as comparison-first, but the precedence difference is warning-prone
+  // and needs explicit parentheses.
+  if (isBitwisePrecedence(PParent) && isComparisonPrecedence(PChild)) {
+    return true;
+  }
+  // Clang -Wbitwise-op-parentheses: mixing different bitwise operators.
+  if (isBitwisePrecedence(PParent) && isBitwisePrecedence(PChild)) {
+    return true;
+  }
+  // Clang -Wlogical-op-parentheses: '&&' within '||'.
+  if (PParent == LogicalOr && PChild == LogicalAnd) {
+    return true;
+  }
+  // Clang -Wshift-op-parentheses: additive expressions inside a shift.
+  if (PParent == Shift && PChild == Additive) {
+    return true;
   }
   return false;
 }

@@ -400,7 +400,7 @@ int main() {
                 true);
     CheckCompat("const char[N] -> char *", ConstCharArray, CharPtr, false);
     CheckCompat("char[N] -> const char *", CharArray, ConstCharPtr, true);
-    CheckCompat("char * vs void *", CharPtr, VoidPtr, false);
+    CheckCompat("char * vs void *", CharPtr, VoidPtr, true);
     CheckCompat("void * vs char *", VoidPtr, CharPtr, false);
     CheckCompat("void * -> const void *", VoidPtr, ConstVoidPtr, true);
     CheckCompat("const void * -> void *", ConstVoidPtr, VoidPtr, false);

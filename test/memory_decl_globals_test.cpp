@@ -646,11 +646,15 @@ void testLayoutPaddingAndUnionWrappers() {
         contains(Out, "char leading_padding_1[8200]"), Out);
   check("packed struct prints packed attribute before tag name",
         contains(Out, "struct __attribute__((packed)) struct_packed {"), Out);
+  const std::string NegativeDeclHeader = " struct_negative {";
+  const std::size_t NegativePos = Out.find(NegativeDeclHeader);
+  const std::size_t NegativeEnd =
+      NegativePos == std::string::npos ? std::string::npos
+                                       : Out.find("};", NegativePos);
   check("struct_negative has no leading padding",
-        Out.find("struct struct_negative {") != std::string::npos &&
-            Out.substr(Out.find("struct struct_negative {"),
-                       Out.find("};", Out.find("struct struct_negative {")) -
-                           Out.find("struct struct_negative {"))
+        NegativePos != std::string::npos &&
+            NegativeEnd != std::string::npos &&
+            Out.substr(NegativePos, NegativeEnd - NegativePos)
                     .find("leading_padding") == std::string::npos,
         Out);
 

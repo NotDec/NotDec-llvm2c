@@ -213,6 +213,10 @@ void CFGBuilder::visitAllocaInst(llvm::AllocaInst &I) {
           FCtx.getFunction().getName(), llvmObjToString(&I),
           "alloca with unknown pointee type lowered to a byte buffer");
     }
+    // The stack slot is declared without an initializer and written later
+    // through stores. Strip only its top-level const so the slot is writable
+    // while pointee const (for example `const char *`) is preserved.
+    VDTy = stripTopLevelObjectConst(Ctx, VDTy);
 
     auto II = FCtx.getIdentifierInfo(
         FCtx.getIdentifierNamer().getTempName(I, VDTy));
@@ -407,7 +411,7 @@ void CFGBuilder::visitStoreInst(llvm::StoreInst &I) {
   // Dereferencing a pointer-to-const yields a const lvalue for assignment
   // checks; strip the top-level const so the explicit cast to T * is emitted
   // instead of producing an invalid write through const.
-  Ty.removeLocalConst();
+  Ty = stripTopLevelObjectConst(Ctx, Ty);
   if (Val1 == nullptr) {
     Val1 = new (Ctx) clang::ImplicitValueInitExpr(Ty.getNonReferenceType());
   }
@@ -494,7 +498,7 @@ void CFGBuilder::visitLoadInst(llvm::LoadInst &I) {
   // A loaded value is an rvalue: top-level cv qualifiers on the pointee must
   // not turn the cached temporary/local variable into a const object.
   clang::QualType ValueTy = Ty;
-  ValueTy.removeLocalConst();
+  ValueTy = stripTopLevelObjectConst(Ctx, ValueTy);
 
   // 调用专用函数，暂存到Map同时，存储相关Info
   LoadExprCreater LEC(Ind, getFCtx(), *getBlk(), I, Ptr1, ValueTy);
@@ -858,18 +862,19 @@ clang::Expr *materializeAggregateCallField(clang::ASTContext &Ctx,
   }
 
   if (llvm::isa<clang::CallExpr>(Base)) {
+    clang::QualType TempTy = stripTopLevelObjectConst(Ctx, StructQTy);
     auto II = FCtx.getIdentifierInfo(
-        FCtx.getIdentifierNamer().getTempName(Call, StructQTy));
+        FCtx.getIdentifierNamer().getTempName(Call, TempTy));
     auto *VD = clang::VarDecl::Create(
         Ctx, FCtx.getFunctionDecl(), clang::SourceLocation(),
-        clang::SourceLocation(), II, StructQTy, nullptr, clang::SC_None);
+        clang::SourceLocation(), II, TempTy, nullptr, clang::SC_None);
     auto *Decl = new (Ctx)
         clang::DeclStmt(clang::DeclGroupRef(VD), clang::SourceLocation(),
                         clang::SourceLocation());
     FCtx.getCFG().getEntry().prependStmt(Decl);
 
     auto *Assign = createBinaryOperator(
-        Ctx, makeDeclRefExpr(VD), Base, clang::BO_Assign, StructQTy,
+        Ctx, makeDeclRefExpr(VD), Base, clang::BO_Assign, TempTy,
         clang::VK_PRValue);
     FCtx.addStmt(Blk, *Assign, Call);
 

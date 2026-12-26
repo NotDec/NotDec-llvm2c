@@ -52,14 +52,14 @@ clang::Expr *SAFuncContext::cacheExpr(llvm::Instruction &Inst,
   if (Ty->canDecayToPointerType()) {
     Ty = Ctx.getASTContext().getDecayedType(Ty);
   }
+  // This local is an uninitialized temporary that is assigned immediately
+  // below. Strip only top-level const so the assignment remains writable;
+  // pointee const (for example `const char *`) must be preserved.
+  Ty = stripTopLevelObjectConst(getASTContext(), Ty);
 
   // Create a local variable for it, in order to be faithful to the IR.
   auto Name = getIdentifierNamer().getTempName(Inst, Ty);
   clang::IdentifierInfo *II2 = getIdentifierInfo(Name);
-
-  if (Ty->isArrayType()) {
-    llvm::errs() << "here\n";
-  }
 
   clang::VarDecl *Decl = clang::VarDecl::Create(
       getASTContext(), FD, clang::SourceLocation(), clang::SourceLocation(),

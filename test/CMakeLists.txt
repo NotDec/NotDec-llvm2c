@@ -149,6 +149,17 @@ add_test(NAME memory-decl-globals
   COMMAND memory-decl-globals-test
 )
 
+add_executable(cgen-wp18-regression-test
+  cgen_wp18_regression_test.cpp
+)
+target_link_libraries(cgen-wp18-regression-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME cgen-wp18-regression
+  COMMAND cgen-wp18-regression-test
+)
+
 add_test(NAME cgen-syntax-regressions
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/cgen_syntax_regressions.py
           --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
