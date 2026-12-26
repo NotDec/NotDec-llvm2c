@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include <llvm/IR/Function.h>
+
 #include "ASTManager.h"
 #include "Interface.h"
 #include "notdec-backends/Core/HType.h"
@@ -24,6 +26,23 @@ namespace notdec::llvm2c {
 // remove all array types within.
 clang::QualType removeArrayType(clang::ASTContext &Ctx, clang::QualType Ty);
 clang::QualType toLValueType(clang::ASTContext &Ctx, clang::QualType Ty);
+
+class ClangTypeResult;
+
+struct ExternalDeclPrototypePlan {
+  bool ApplyReturnType = false;
+  clang::QualType ReturnType;
+  bool ApplyFixedParams = false;
+  std::vector<clang::QualType> FixedParamTypes;
+};
+
+// Shared static safety guard for ExternalDeclPrototypeOverride application.
+// TypeBuilder::visitFunctionType and SAContext::createDecls must both use this
+// exact plan so the FunctionProtoType parameter list and the declared
+// ParmVarDecl list stay identical.
+ExternalDeclPrototypePlan
+planExternalDeclPrototype(llvm::Function &F, ClangTypeResult &CT,
+                          clang::ASTContext &Ctx, CodegenDiagnostics *Diag);
 
 // 1) Covert HType to Clang type. 2) maintain additional infos for Clang Decls.
 class ClangTypeResult {
@@ -97,6 +116,17 @@ public:
   std::shared_ptr<ASTManager> getASTManager() { return AM; }
   bool hasType(ExtValuePtr Val);
   clang::QualType getType(ExtValuePtr Val);
+  const ExternalDeclPrototypeOverride *
+  getExternalDeclPrototypeOverride(const llvm::Function *F) const {
+    if (!Result || F == nullptr) {
+      return nullptr;
+    }
+    auto It = Result->ExternalDeclPrototypes.find(F);
+    return It == Result->ExternalDeclPrototypes.end() ? nullptr : &It->second;
+  }
+  clang::QualType convertExternalPrototypeType(HType *T) {
+    return T == nullptr ? clang::QualType() : convertType(T);
+  }
   void writeValueCTypes(llvm::StringRef Path);
 
   clang::RecordDecl *convertUnion(ast::UnionDecl *UD);

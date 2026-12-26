@@ -257,7 +257,8 @@ public:
   }
   clang::QualType
   getFunctionType(llvm::Function &Func,
-                  const clang::FunctionProtoType::ExtProtoInfo &EPI);
+                  const clang::FunctionProtoType::ExtProtoInfo &EPI,
+                  const ExternalDeclPrototypePlan *PrecomputedPlan = nullptr);
   // ABI 边界规则：IR 是 ptr 而恢复类型不是指针时，用 void*。返回值和参数都必须
   // 走这里，否则同一声明在不同打印路径下会得到不同的参数类型。
   clang::QualType reconcileAbiType(llvm::Type *IRTy,
@@ -284,7 +285,8 @@ protected:
   clang::QualType
   visitFunctionType(llvm::FunctionType &Ty,
                     const clang::FunctionProtoType::ExtProtoInfo &EPI,
-                    llvm::Function *ActualFunc = nullptr);
+                    llvm::Function *ActualFunc = nullptr,
+                    const ExternalDeclPrototypePlan *PrecomputedPlan = nullptr);
 
 public:
   // TODO move to a dedicated file?

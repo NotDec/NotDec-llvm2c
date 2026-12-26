@@ -103,8 +103,9 @@ clang::Expr *TypeBuilder::checkCast(clang::Expr *Val, clang::QualType To) {
 }
 
 clang::QualType TypeBuilder::getFunctionType(
-    llvm::Function &F, const clang::FunctionProtoType::ExtProtoInfo &EPI) {
-  return visitFunctionType(*F.getFunctionType(), EPI, &F);
+    llvm::Function &F, const clang::FunctionProtoType::ExtProtoInfo &EPI,
+    const ExternalDeclPrototypePlan *PrecomputedPlan) {
+  return visitFunctionType(*F.getFunctionType(), EPI, &F, PrecomputedPlan);
 }
 
 clang::QualType TypeBuilder::reconcileAbiType(llvm::Type *IRTy,
@@ -136,18 +137,35 @@ clang::QualType TypeBuilder::getParamType(const llvm::Argument &Arg) {
 
 clang::QualType TypeBuilder::visitFunctionType(
     llvm::FunctionType &Ty, const clang::FunctionProtoType::ExtProtoInfo &EPI,
-    llvm::Function *ActualFunc) {
-  llvm::SmallVector<clang::QualType, 8> Args(Ty.getNumParams());
-  for (unsigned i = 0; i < Ty.getNumParams(); i++) {
-    if (ActualFunc != nullptr) {
-      Args[i] = getParamType(*ActualFunc->getArg(i));
-    } else {
-      Args[i] = visitType(*Ty.getParamType(i));
+    llvm::Function *ActualFunc,
+    const ExternalDeclPrototypePlan *PrecomputedPlan) {
+  ExternalDeclPrototypePlan LocalPlan;
+  if (PrecomputedPlan == nullptr && ActualFunc != nullptr && CT != nullptr) {
+    LocalPlan = planExternalDeclPrototype(*ActualFunc, *CT, Ctx, Diag);
+  }
+  const ExternalDeclPrototypePlan &ProtoPlan =
+      PrecomputedPlan != nullptr ? *PrecomputedPlan : LocalPlan;
+  llvm::SmallVector<clang::QualType, 8> Args;
+  if (ProtoPlan.ApplyFixedParams) {
+    Args.append(ProtoPlan.FixedParamTypes.begin(),
+                ProtoPlan.FixedParamTypes.end());
+  } else {
+    Args.resize(Ty.getNumParams());
+    for (unsigned i = 0; i < Ty.getNumParams(); i++) {
+      if (ActualFunc != nullptr) {
+        Args[i] = getParamType(*ActualFunc->getArg(i));
+      } else {
+        Args[i] = visitType(*Ty.getParamType(i));
+      }
     }
   }
   clang::QualType RetTy;
   bool InHighType = false;
-  if (ActualFunc != nullptr && !ActualFunc->getReturnType()->isVoidTy() &&
+  if (ProtoPlan.ApplyReturnType) {
+    InHighType = true;
+    RetTy = ProtoPlan.ReturnType;
+  } else if (ActualFunc != nullptr &&
+      !ActualFunc->getReturnType()->isVoidTy() &&
       !ActualFunc->getReturnType()->isAggregateType()) {
     // A single-slot ReturnValue{.Func, Index=0} describes only field 0 of an
     // aggregate return. Applying it here would collapse the function signature

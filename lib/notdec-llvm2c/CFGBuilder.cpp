@@ -817,7 +817,8 @@ void CFGBuilder::visitCallInst(llvm::CallInst &I) {
   // Aggregate-returning calls must keep the recovered struct return type;
   // casting the whole call result to a scalar HType breaks field accesses at
   // extractvalue/call sites.
-  if (!I.getType()->isAggregateType()) {
+  if (!I.getType()->isVoidTy() && !Ret.isNull() && !Ret->isVoidType() &&
+      !I.getType()->isAggregateType()) {
     auto Ty2 = getTypeBuilder().getHighType(&I);
     if (!Ty2.isNull()) {
       Call = getTypeBuilder().checkCast(Call, Ty2);

@@ -481,9 +481,15 @@ void SAContext::createDecls() {
         getIdentifierInfo(getIdentifierNamer().getFuncName(F));
     clang::FunctionProtoType::ExtProtoInfo EPI;
     EPI.Variadic = F.isVarArg();
+    ExternalDeclPrototypePlan ProtoPlan;
+    if (CT != nullptr) {
+      ProtoPlan =
+          planExternalDeclPrototype(F, *CT, getASTContext(), &Diags);
+    }
     clang::FunctionDecl *FD = clang::FunctionDecl::Create(
         getASTContext(), TUD, clang::SourceLocation(), clang::SourceLocation(),
-        II, TB.getFunctionType(F, EPI), nullptr, getStorageClass(F));
+        II, TB.getFunctionType(F, EPI, &ProtoPlan), nullptr,
+        getStorageClass(F));
 
     // create function parameters
     llvm::SmallVector<clang::ParmVarDecl *, 8> Params;
@@ -496,6 +502,17 @@ void SAContext::createDecls() {
           getASTContext(), FD, clang::SourceLocation(), clang::SourceLocation(),
           ArgII, TB.getParamType(Arg), nullptr, clang::SC_None, nullptr);
       Params.push_back(PVD);
+    }
+    if (ProtoPlan.ApplyFixedParams) {
+      for (unsigned I = 0; I < ProtoPlan.FixedParamTypes.size(); ++I) {
+        std::string ArgName = "arg" + std::to_string(I);
+        clang::IdentifierInfo *ArgII = getIdentifierInfo(ArgName);
+        clang::ParmVarDecl *PVD = clang::ParmVarDecl::Create(
+            getASTContext(), FD, clang::SourceLocation(),
+            clang::SourceLocation(), ArgII, ProtoPlan.FixedParamTypes[I],
+            nullptr, clang::SC_None, nullptr);
+        Params.push_back(PVD);
+      }
     }
     FD->setParams(Params);
     TUD->addDecl(FD);

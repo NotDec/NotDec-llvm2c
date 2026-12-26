@@ -15,9 +15,24 @@
 #include "notdec-backends/Core/ExtValuePtr.h"
 #include "notdec-backends/Core/HType.h"
 
+namespace llvm {
+class Function;
+}
+
 namespace notdec::llvm2c {
 
 using notdec::ast::HType;
+
+// Recovered prototype facts for an external declaration that cannot be
+// expressed directly in the LLVM signature (for example a void LLVM return
+// upgraded to a summary return type, or a zero-fixed-arg ``...`` declaration
+// upgraded with summary fixed parameters).  The C backend consumes these only
+// after its static call-site safety guard accepts them.
+struct ExternalDeclPrototypeOverride {
+  HType *ReturnType = nullptr;
+  bool ReturnIsVoid = false;
+  std::vector<HType *> FixedParamTypes;
+};
 
 // Shared recovered high-level type result passed from type recovery to
 // backends. It still lives in the legacy llvm2c namespace for compatibility;
@@ -38,6 +53,8 @@ struct HTypeResult {
   HType *StorageType = nullptr;
   ast::RecordDecl *StorageDecl = nullptr;
   bool PrintEmptyStorageSection = false;
+  std::map<const llvm::Function *, ExternalDeclPrototypeOverride>
+      ExternalDeclPrototypes;
 
   HTypeResult() = default;
   HTypeResult(HTypeResult &&Other) = default;

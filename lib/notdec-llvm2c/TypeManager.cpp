@@ -30,6 +30,7 @@
 #include <llvm/Support/Error.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/IR/Instructions.h>
 #include <optional>
 #include <variant>
 #include <vector>
@@ -533,6 +534,153 @@ int getSetLoweringRank(const HType *Ty) {
 }
 
 } // namespace
+
+ExternalDeclPrototypePlan
+planExternalDeclPrototype(llvm::Function &F, ClangTypeResult &CT,
+                          clang::ASTContext &Ctx, CodegenDiagnostics *Diag) {
+  ExternalDeclPrototypePlan Plan;
+  if (!F.isDeclaration() || F.isIntrinsic()) {
+    return Plan;
+  }
+  const auto *Override = CT.getExternalDeclPrototypeOverride(&F);
+  if (Override == nullptr) {
+    return Plan;
+  }
+
+  auto Note = [&](llvm::StringRef Reason, llvm::StringRef Example) {
+    if (Diag != nullptr) {
+      Diag->note(F.getName(), Example, Reason);
+    }
+  };
+
+  // Prototype upgrades are only safe when every use of the declaration is a
+  // direct call operand.  Address escaping (global initializer, callback arg,
+  // function-pointer cast, etc.) skips the whole upgrade.
+  llvm::SmallVector<const llvm::CallBase *, 8> Calls;
+  for (const llvm::Use &U : F.uses()) {
+    const auto *User = U.getUser();
+    const auto *CB = llvm::dyn_cast<llvm::CallBase>(User);
+    if (CB == nullptr || CB->getCalledFunction() != &F ||
+        &U != &CB->getCalledOperandUse()) {
+      Note("skip external prototype upgrade: function address escapes or is "
+           "not a direct call",
+           llvmObjToString(User));
+      return Plan;
+    }
+    Calls.push_back(CB);
+  }
+
+  auto LowerType = [&](HType *T) -> clang::QualType {
+    if (T == nullptr || !canLowerToClangType(T)) {
+      return clang::QualType();
+    }
+    return CT.convertExternalPrototypeType(T);
+  };
+  auto ValidValueType = [&](clang::QualType QT) -> clang::QualType {
+    if (QT.isNull()) {
+      return clang::QualType();
+    }
+    if (QT->isArrayType() || QT->isFunctionType()) {
+      QT = Ctx.getDecayedType(QT);
+    }
+    if (QT.isNull() || QT->isVoidType() || QT->isIncompleteType()) {
+      return clang::QualType();
+    }
+    return QT;
+  };
+
+  if (F.getReturnType()->isVoidTy() && Override->ReturnType != nullptr) {
+    clang::QualType RetTy = ValidValueType(LowerType(Override->ReturnType));
+    if (!RetTy.isNull()) {
+      Plan.ApplyReturnType = true;
+      Plan.ReturnType = RetTy;
+    } else {
+      Note("skip external prototype return upgrade: summary return type cannot "
+           "be lowered to a valid C value type",
+           "");
+    }
+  } else if (!F.getReturnType()->isVoidTy() && Override->ReturnIsVoid) {
+    const llvm::CallBase *Consumer = nullptr;
+    for (const llvm::CallBase *CB : Calls) {
+      if (!CB->use_empty()) {
+        Consumer = CB;
+        break;
+      }
+    }
+    if (Consumer == nullptr) {
+      Plan.ApplyReturnType = true;
+      Plan.ReturnType = Ctx.VoidTy;
+    } else {
+      Note("skip external prototype void-return downgrade: call site consumes "
+           "the return value",
+           llvmObjToString(Consumer));
+    }
+  }
+
+  if (F.isVarArg() && F.arg_size() == 0 &&
+      !Override->FixedParamTypes.empty()) {
+    const unsigned FixedCount =
+        static_cast<unsigned>(Override->FixedParamTypes.size());
+    const llvm::CallBase *BadCall = nullptr;
+    for (const llvm::CallBase *CB : Calls) {
+      if (CB->arg_size() < FixedCount) {
+        BadCall = CB;
+        break;
+      }
+    }
+    bool ValidParams = BadCall == nullptr;
+    if (ValidParams) {
+      for (HType *ParamHy : Override->FixedParamTypes) {
+        clang::QualType ParamQt = ValidValueType(LowerType(ParamHy));
+        if (ParamQt.isNull()) {
+          ValidParams = false;
+          break;
+        }
+        Plan.FixedParamTypes.push_back(ParamQt);
+      }
+    }
+    if (ValidParams) {
+      for (const llvm::CallBase *CB : Calls) {
+        for (unsigned I = 0; I < FixedCount; ++I) {
+          llvm::Type *ActualTy = CB->getArgOperand(I)->getType();
+          clang::QualType ParamQt = Plan.FixedParamTypes[I];
+          bool Unsafe = ActualTy->isAggregateType() ||
+                        ActualTy->isVectorTy() || ActualTy->isVoidTy();
+          if (!Unsafe) {
+            if (ActualTy->isFloatingPointTy() && ParamQt->isPointerType()) {
+              Unsafe = true;
+            } else if (ActualTy->isPointerTy() &&
+                       ParamQt->isFloatingType()) {
+              Unsafe = true;
+            } else if (!ActualTy->isIntegerTy() &&
+                       !ActualTy->isPointerTy() &&
+                       !ActualTy->isFloatingPointTy()) {
+              Unsafe = true;
+            }
+          }
+          if (Unsafe) {
+            BadCall = CB;
+            ValidParams = false;
+            break;
+          }
+        }
+        if (!ValidParams) {
+          break;
+        }
+      }
+    }
+    if (ValidParams) {
+      Plan.ApplyFixedParams = true;
+    } else {
+      Plan.FixedParamTypes.clear();
+      Note("skip external prototype fixed-parameter upgrade: call arity or "
+           "lowered parameter type or C-cast compatibility is unsafe",
+           BadCall != nullptr ? llvmObjToString(BadCall) : "");
+    }
+  }
+
+  return Plan;
+}
 
 ast::TypedDecl *
 ClangTypeResult::getDirectAggregateFieldValueDecl(HType *StorageTy) {
