@@ -811,20 +811,78 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
         return convertType(UniqueConcreteTypes.front());
       }
 
-      auto CompleteRecordRank = [](HType *Ty) -> int {
+      auto IsNominalTypedefForRecord = [&](ast::RecordDecl *RD) -> bool {
+        if (RD == nullptr || !Result || !Result->HTCtx) {
+          return false;
+        }
+        for (const auto &Ent :
+             Result->HTCtx->NominalDeclsByCanonicalName) {
+          auto *TD = llvm::dyn_cast_or_null<ast::TypedefDecl>(Ent.second);
+          if (TD == nullptr) {
+            continue;
+          }
+          auto *RT = llvm::dyn_cast_or_null<ast::RecordType>(TD->getType());
+          if (RT != nullptr && RT->getDecl() == RD) {
+            return true;
+          }
+        }
+        return false;
+      };
+      std::set<const HType *> NominalRankVisited;
+      std::function<int(HType *)> NominalRankImpl = [&](HType *Ty) -> int {
         if (Ty == nullptr) {
           return 0;
         }
-        auto *PT = llvm::dyn_cast<ast::PointerType>(Ty->getCanonicalType());
-        if (PT == nullptr || PT->getPointeeType() == nullptr) {
+        if (!NominalRankVisited.insert(Ty).second) {
           return 0;
         }
-        auto *RT = llvm::dyn_cast<ast::RecordType>(
-            PT->getPointeeType()->getCanonicalType());
-        if (RT == nullptr || RT->getDecl() == nullptr) {
-          return 0;
+        if (auto *TT = llvm::dyn_cast<ast::TypedefType>(Ty)) {
+          if (Result && Result->HTCtx &&
+              Result->HTCtx->isNominalDecl(TT->getDecl())) {
+            return 2;
+          }
         }
-        return RT->getDecl()->getFields().empty() ? 1 : 2;
+        if (auto *RT = llvm::dyn_cast<ast::RecordType>(Ty)) {
+          auto *Decl = RT->getDecl();
+          if (Decl != nullptr) {
+            const bool Nominal =
+                Result && Result->HTCtx &&
+                (Result->HTCtx->isNominalDecl(Decl) ||
+                 IsNominalTypedefForRecord(Decl));
+            if (Nominal) {
+              return Decl->getFields().empty() ? 2 : 3;
+            }
+            return Decl->getFields().empty() ? 0 : 1;
+          }
+        }
+        int Best = 0;
+        if (auto *PT = llvm::dyn_cast<ast::PointerType>(Ty)) {
+          Best =
+              std::max(Best, NominalRankImpl(PT->getPointeeType()));
+        }
+        if (auto *DPT = llvm::dyn_cast<ast::DualPointerType>(Ty)) {
+          Best = std::max(Best, NominalRankImpl(DPT->getLoadType()));
+          Best = std::max(Best, NominalRankImpl(DPT->getStoreType()));
+        }
+        if (auto *Set = llvm::dyn_cast<ast::SetUnionType>(Ty)) {
+          for (auto *Term : Set->getTypes()) {
+            Best = std::max(Best, NominalRankImpl(Term));
+          }
+        }
+        if (auto *Set = llvm::dyn_cast<ast::SetInterType>(Ty)) {
+          for (auto *Term : Set->getTypes()) {
+            Best = std::max(Best, NominalRankImpl(Term));
+          }
+        }
+        HType *Canon = Ty->getCanonicalType();
+        if (Canon != Ty) {
+          Best = std::max(Best, NominalRankImpl(Canon));
+        }
+        return Best;
+      };
+      auto NominalAwareRecordRank = [&](HType *Ty) -> int {
+        NominalRankVisited.clear();
+        return NominalRankImpl(Ty);
       };
 
       HType *Chosen = UniqueConcreteTypes.front();
@@ -832,12 +890,12 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
       auto ChosenWidthBits =
           estimateTypeWidthBits(Chosen, PointerWidthBits);
       int ChosenRank = getSetLoweringRank(Chosen);
-      int ChosenCompleteRank = CompleteRecordRank(Chosen);
+      int ChosenCompleteRank = NominalAwareRecordRank(Chosen);
       for (auto *Candidate : llvm::drop_begin(UniqueConcreteTypes)) {
         auto CandidateWidthBits =
             estimateTypeWidthBits(Candidate, PointerWidthBits);
         int CandidateRank = getSetLoweringRank(Candidate);
-        int CandidateCompleteRank = CompleteRecordRank(Candidate);
+        int CandidateCompleteRank = NominalAwareRecordRank(Candidate);
         bool CandidateIsBetter = false;
         if (CandidateWidthBits && !ChosenWidthBits) {
           // 已知位宽优先于未知位宽（保留原有主规则）。
@@ -1338,6 +1396,8 @@ clang::RecordDecl *ClangTypeResult::convertStruct(ast::RecordDecl *RD,
   }
 
   bool NeedPacked = false;
+  int64_t MaxAlign = 1;
+  int64_t TotalEnd = 0;
   for (auto &Field : RD->getFields()) {
     auto *ValueTy = Field.Type;
     auto QT = toLValueType(Ctx, convertType(ValueTy));
@@ -1348,14 +1408,24 @@ clang::RecordDecl *ClangTypeResult::convertStruct(ast::RecordDecl *RD,
     } else {
       QT = fitFieldType(QT, Field.R.Size, Field.Name, RD->getName());
     }
-    if (MinStart > 0) {
-      // incomplete/cyclic 类型不查询对齐，避免 Clang getASTRecordLayout 断言。
-      const int64_t Align = (QT.isNull() || QT->isIncompleteType())
-                                ? 0
-                                : Ctx.getTypeAlignInChars(QT).getQuantity();
-      if (Align > 1 && (Field.R.Start % Align) != 0) {
-        NeedPacked = true;
+    // incomplete/cyclic 类型不查询对齐，避免 Clang getASTRecordLayout 断言。
+    int64_t Align = 1;
+    if (!QT.isNull() && !QT->isIncompleteType() &&
+        !QT->isDependentType()) {
+      const int64_t ActualAlign =
+          Ctx.getTypeAlignInChars(QT).getQuantity();
+      if (ActualAlign > 1) {
+        Align = ActualAlign;
       }
+    }
+    MaxAlign = std::max(MaxAlign, Align);
+    if (Align > 1 && (Field.R.Start % Align) != 0) {
+      NeedPacked = true;
+    }
+    if (Field.R.Size > 0 &&
+        Field.R.Start <=
+            std::numeric_limits<int64_t>::max() - Field.R.Size) {
+      TotalEnd = std::max(TotalEnd, Field.R.Start + Field.R.Size);
     }
     auto *II = &Ctx.Idents.get(Field.Name);
     auto *FD = clang::FieldDecl::Create(
@@ -1367,6 +1437,9 @@ clang::RecordDecl *ClangTypeResult::convertStruct(ast::RecordDecl *RD,
     if (BreakCycle) {
       ForcedFieldTypeStrings[FD] = formatAggregateDeclType(CycleTarget);
     }
+  }
+  if (MaxAlign > 1 && (TotalEnd % MaxAlign) != 0) {
+    NeedPacked = true;
   }
   if (NeedPacked) {
     Ret->addAttr(clang::PackedAttr::Create(Ctx));
