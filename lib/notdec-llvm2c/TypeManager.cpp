@@ -533,6 +533,125 @@ int getSetLoweringRank(const HType *Ty) {
   return getSetLoweringRankImpl(Ty, Visited);
 }
 
+bool IsUnsafeScalarConversion(llvm::Type *ActualTy, clang::QualType ParamQt,
+                              const clang::ASTContext &Ctx) {
+  if (ActualTy == nullptr || ParamQt.isNull()) {
+    return true;
+  }
+  if (ActualTy->isAggregateType() || ActualTy->isVectorTy() ||
+      ActualTy->isVoidTy()) {
+    return true;
+  }
+  if (!ActualTy->isIntegerTy() && !ActualTy->isPointerTy() &&
+      !ActualTy->isFloatingPointTy()) {
+    return true;
+  }
+  if (ParamQt->isAggregateType() || ParamQt->isVectorType() ||
+      ParamQt->isVoidType()) {
+    return true;
+  }
+  const bool ActualFloat = ActualTy->isFloatingPointTy();
+  const bool ParamFloat = ParamQt->isFloatingType();
+  if (ActualFloat != ParamFloat) {
+    // Never change the ABI register class between integer/pointer and
+    // floating point.
+    return true;
+  }
+  if (ActualFloat) {
+    return ActualTy->getPrimitiveSizeInBits().getFixedValue() !=
+           Ctx.getTypeSize(ParamQt);
+  }
+  if (ActualTy->isPointerTy() && !ParamQt->isPointerType()) {
+    // ABI boundary rule: an IR pointer must not be printed as an integer.
+    return true;
+  }
+  if (ActualTy->isIntegerTy() && ParamQt->isPointerType()) {
+    // Integer-to-pointer override is only ABI-safe at the pointer width.
+    return ActualTy->getIntegerBitWidth() != Ctx.getTypeSize(ParamQt);
+  }
+  return false;
+}
+
+// C11 pointee qualifier gate.  Recursively walks both canonical pointer
+// chains and rejects any conversion that would drop source const/volatile or
+// (at deeper levels) add a qualifier that C forbids.  Arrays decay first, and
+// target void* is only allowed when the first-level qualifiers are preserved
+// (there is no deeper level behind void).
+bool IsUnsafePointerQualifierConversion(clang::QualType ActualC,
+                                        clang::QualType ParamQt,
+                                        const clang::ASTContext &Ctx) {
+  if (ActualC.isNull() || ParamQt.isNull()) {
+    return true;
+  }
+  auto Normalize = [&](clang::QualType QT) -> clang::QualType {
+    QT = QT.getCanonicalType();
+    // Clang's ASTContext::getDecayedType can only be called on array and
+    // function types.
+    if (QT->isArrayType() || QT->isFunctionType()) {
+      QT = Ctx.getDecayedType(QT).getCanonicalType();
+    }
+    return QT;
+  };
+  clang::QualType SrcQt = Normalize(ActualC);
+  clang::QualType DstQt = Normalize(ParamQt);
+  if (!SrcQt->isPointerType() || !DstQt->isPointerType()) {
+    return false;
+  }
+  for (unsigned Depth = 0; Depth < 64; ++Depth) {
+    if (!SrcQt->isPointerType() || !DstQt->isPointerType()) {
+      return false;
+    }
+    clang::QualType SrcPte = SrcQt->getPointeeType();
+    clang::QualType DstPte = DstQt->getPointeeType();
+    const bool SrcConst = SrcPte.isConstQualified();
+    const bool SrcVol = SrcPte.isVolatileQualified();
+    const bool DstConst = DstPte.isConstQualified();
+    const bool DstVol = DstPte.isVolatileQualified();
+    if (Depth == 0) {
+      // C11 allows adding cv qualifiers to the first pointed-to type but
+      // forbids dropping any source qualifier.
+      if ((SrcConst && !DstConst) || (SrcVol && !DstVol)) {
+        return true;
+      }
+    } else {
+      // At deeper levels C requires exact qualifier agreement; this rejects
+      // both const-dropping (const char** -> char**) and unsafe const-adding
+      // (char** -> const char**).
+      if (SrcConst != DstConst || SrcVol != DstVol) {
+        return true;
+      }
+    }
+    clang::QualType SrcPteU =
+        SrcPte.getCanonicalType().getUnqualifiedType();
+    clang::QualType DstPteU =
+        DstPte.getCanonicalType().getUnqualifiedType();
+    if (DstPteU->isVoidType()) {
+      // void has no deeper pointee levels; first-level qualifiers were
+      // already checked above, so const T* -> const void* is accepted while
+      // const T* -> void* was rejected.
+      return false;
+    }
+    if (!SrcPteU->isPointerType() || !DstPteU->isPointerType()) {
+      if (SrcPteU->isPointerType()) {
+        // Target pointer chain ends earlier than the source chain (and is
+        // not void): any deeper source cv qualifier would be discarded.
+        clang::QualType Cur = SrcPteU;
+        while (Cur->isPointerType()) {
+          clang::QualType Pte = Cur->getPointeeType();
+          if (Pte.isConstQualified() || Pte.isVolatileQualified()) {
+            return true;
+          }
+          Cur = Normalize(Pte).getUnqualifiedType();
+        }
+      }
+      return false;
+    }
+    SrcQt = SrcPteU;
+    DstQt = DstPteU;
+  }
+  return true;
+}
+
 } // namespace
 
 ExternalDeclPrototypePlan
@@ -588,15 +707,45 @@ planExternalDeclPrototype(llvm::Function &F, ClangTypeResult &CT,
     }
     return QT;
   };
-
-  if (F.getReturnType()->isVoidTy() && Override->ReturnType != nullptr) {
+  if (Override->ReturnType != nullptr) {
     clang::QualType RetTy = ValidValueType(LowerType(Override->ReturnType));
-    if (!RetTy.isNull()) {
-      Plan.ApplyReturnType = true;
-      Plan.ReturnType = RetTy;
-    } else {
+    if (RetTy.isNull()) {
       Note("skip external prototype return upgrade: summary return type cannot "
            "be lowered to a valid C value type",
+           "");
+    } else if (F.getReturnType()->isVoidTy()) {
+      // Existing path: a void LLVM declaration upgraded to a concrete C
+      // return type.
+      Plan.ApplyReturnType = true;
+      Plan.ReturnType = RetTy;
+    } else if (!F.getReturnType()->isAggregateType() &&
+               !F.getReturnType()->isVectorTy()) {
+      // Authoritative decl_prototype return override for a non-void LLVM
+      // declaration (for example a lifted i64 declaration that really
+      // returns void*).  It goes through the same ABI/category/width and
+      // pointer-qualifier gates as parameter overrides.
+      bool Unsafe = IsUnsafeScalarConversion(F.getReturnType(), RetTy, Ctx);
+      if (!Unsafe && RetTy->isPointerType()) {
+        ExtValuePtr RetKey(ReturnValue{.Func = &F});
+        if (CT.hasType(RetKey)) {
+          clang::QualType ActualC = CT.getType(RetKey);
+          if (!ActualC.isNull() &&
+              IsUnsafePointerQualifierConversion(ActualC, RetTy, Ctx)) {
+            Unsafe = true;
+          }
+        }
+      }
+      if (Unsafe) {
+        Note("skip external prototype return override: ABI category, width, "
+             "or pointer qualifier conversion is unsafe",
+             "");
+      } else {
+        Plan.ApplyReturnType = true;
+        Plan.ReturnType = RetTy;
+      }
+    } else {
+      Note("skip external prototype return override: aggregate/vector return "
+           "cannot be replaced by a scalar prototype",
            "");
     }
   } else if (!F.getReturnType()->isVoidTy() && Override->ReturnIsVoid) {
@@ -616,6 +765,34 @@ planExternalDeclPrototype(llvm::Function &F, ClangTypeResult &CT,
            llvmObjToString(Consumer));
     }
   }
+
+  auto IsUnsafeCallArgument = [&](const llvm::CallBase *CB, unsigned I,
+                                  llvm::Value *ArgVal,
+                                  clang::QualType ParamQt) -> bool {
+    llvm::Type *ActualTy = ArgVal->getType();
+    if (IsUnsafeScalarConversion(ActualTy, ParamQt, Ctx)) {
+      return true;
+    }
+    if (ParamQt->isPointerType()) {
+      ExtValuePtr ExtVal =
+          getExtValuePtr(ArgVal, const_cast<llvm::CallBase *>(CB),
+                         static_cast<long>(I));
+      if (CT.hasType(ExtVal)) {
+        clang::QualType ActualC = CT.getType(ExtVal);
+        if (!ActualC.isNull() &&
+            IsUnsafePointerQualifierConversion(ActualC, ParamQt, Ctx)) {
+          return true;
+        }
+      } else if (ActualTy->isPointerTy() &&
+                 !ParamQt->getPointeeType().isConstQualified()) {
+        // No recovered C type: conservatively skip unknown pointer operands
+        // when the target pointee is mutable.  A const-qualified target keeps
+        // the pre-existing fallback for unknown operands.
+        return true;
+      }
+    }
+    return false;
+  };
 
   if (F.isVarArg() && F.arg_size() == 0 &&
       !Override->FixedParamTypes.empty()) {
@@ -642,22 +819,9 @@ planExternalDeclPrototype(llvm::Function &F, ClangTypeResult &CT,
     if (ValidParams) {
       for (const llvm::CallBase *CB : Calls) {
         for (unsigned I = 0; I < FixedCount; ++I) {
-          llvm::Type *ActualTy = CB->getArgOperand(I)->getType();
+          llvm::Value *ArgVal = CB->getArgOperand(I);
           clang::QualType ParamQt = Plan.FixedParamTypes[I];
-          bool Unsafe = ActualTy->isAggregateType() ||
-                        ActualTy->isVectorTy() || ActualTy->isVoidTy();
-          if (!Unsafe) {
-            if (ActualTy->isFloatingPointTy() && ParamQt->isPointerType()) {
-              Unsafe = true;
-            } else if (ActualTy->isPointerTy() &&
-                       ParamQt->isFloatingType()) {
-              Unsafe = true;
-            } else if (!ActualTy->isIntegerTy() &&
-                       !ActualTy->isPointerTy() &&
-                       !ActualTy->isFloatingPointTy()) {
-              Unsafe = true;
-            }
-          }
+          const bool Unsafe = IsUnsafeCallArgument(CB, I, ArgVal, ParamQt);
           if (Unsafe) {
             BadCall = CB;
             ValidParams = false;
@@ -676,6 +840,54 @@ planExternalDeclPrototype(llvm::Function &F, ClangTypeResult &CT,
       Note("skip external prototype fixed-parameter upgrade: call arity or "
            "lowered parameter type or C-cast compatibility is unsafe",
            BadCall != nullptr ? llvmObjToString(BadCall) : "");
+    }
+  }
+
+  if (F.arg_size() > 0 && !Override->ParamTypeOverrides.empty()) {
+    std::vector<clang::QualType> AppliedOverrides(F.arg_size());
+    bool AnyApplied = false;
+    const size_t SlotCount =
+        std::min<size_t>(F.arg_size(), Override->ParamTypeOverrides.size());
+    for (size_t I = 0; I < SlotCount; ++I) {
+      HType *ParamHy = Override->ParamTypeOverrides[I];
+      if (ParamHy == nullptr) {
+        continue;
+      }
+      clang::QualType ParamQt = ValidValueType(LowerType(ParamHy));
+      if (ParamQt.isNull()) {
+        Note("skip external prototype fixed parameter override: summary "
+             "parameter type cannot be lowered to a valid C value type",
+             llvmObjToString(F.getArg(static_cast<unsigned>(I))));
+        continue;
+      }
+      const llvm::CallBase *BadCall = nullptr;
+      bool Unsafe = false;
+      for (const llvm::CallBase *CB : Calls) {
+        if (I >= CB->arg_size()) {
+          BadCall = CB;
+          Unsafe = true;
+          break;
+        }
+        llvm::Value *ArgVal = CB->getArgOperand(static_cast<unsigned>(I));
+        llvm::Type *ActualTy = ArgVal->getType();
+        if (IsUnsafeCallArgument(CB, I, ArgVal, ParamQt)) {
+          BadCall = CB;
+          Unsafe = true;
+          break;
+        }
+      }
+      if (Unsafe) {
+        Note("skip external prototype fixed parameter override: call arity, "
+             "C-cast compatibility, or pointee const safety is unsafe",
+             BadCall != nullptr ? llvmObjToString(BadCall)
+                                : llvmObjToString(F.getArg(static_cast<unsigned>(I))));
+        continue;
+      }
+      AppliedOverrides[I] = ParamQt;
+      AnyApplied = true;
+    }
+    if (AnyApplied) {
+      Plan.ParamTypeOverrides = std::move(AppliedOverrides);
     }
   }
 

@@ -500,7 +500,8 @@ void SAContext::createDecls() {
       // 参数类型会和函数类型不一致（`extern int printf(long, ...)`）。
       clang::ParmVarDecl *PVD = clang::ParmVarDecl::Create(
           getASTContext(), FD, clang::SourceLocation(), clang::SourceLocation(),
-          ArgII, TB.getParamType(Arg), nullptr, clang::SC_None, nullptr);
+          ArgII, TB.getParamType(Arg, &ProtoPlan), nullptr, clang::SC_None,
+          nullptr);
       Params.push_back(PVD);
     }
     if (ProtoPlan.ApplyFixedParams) {

@@ -39,6 +39,17 @@ add_test(NAME type-manager-set-lowering
   COMMAND type-manager-set-lowering-test
 )
 
+add_executable(external-decl-prototype-test
+  external_decl_prototype_test.cpp
+)
+target_link_libraries(external-decl-prototype-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME external-decl-prototype
+  COMMAND external-decl-prototype-test
+)
+
 add_executable(binary-pointer-arith-test
   binary_pointer_arith_test.cpp
 )

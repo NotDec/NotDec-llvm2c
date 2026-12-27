@@ -129,7 +129,27 @@ clang::QualType TypeBuilder::reconcileAbiType(llvm::Type *IRTy,
   return Ctx.getPointerType(Ctx.VoidTy);
 }
 
-clang::QualType TypeBuilder::getParamType(const llvm::Argument &Arg) {
+clang::QualType TypeBuilder::getParamType(
+    const llvm::Argument &Arg,
+    const ExternalDeclPrototypePlan *PrecomputedPlan) {
+  if (CT != nullptr && Arg.getParent() != nullptr &&
+      Arg.getParent()->isDeclaration()) {
+    if (PrecomputedPlan != nullptr) {
+      const unsigned Index = Arg.getArgNo();
+      if (Index < PrecomputedPlan->ParamTypeOverrides.size() &&
+          !PrecomputedPlan->ParamTypeOverrides[Index].isNull()) {
+        return PrecomputedPlan->ParamTypeOverrides[Index];
+      }
+    } else {
+      ExternalDeclPrototypePlan Plan = planExternalDeclPrototype(
+          *const_cast<llvm::Function *>(Arg.getParent()), *CT, Ctx, Diag);
+      const unsigned Index = Arg.getArgNo();
+      if (Index < Plan.ParamTypeOverrides.size() &&
+          !Plan.ParamTypeOverrides[Index].isNull()) {
+        return Plan.ParamTypeOverrides[Index];
+      }
+    }
+  }
   return reconcileAbiType(Arg.getType(),
                           getTypeL(const_cast<llvm::Argument *>(&Arg)),
                           Arg.getParent()->getName());
@@ -152,8 +172,11 @@ clang::QualType TypeBuilder::visitFunctionType(
   } else {
     Args.resize(Ty.getNumParams());
     for (unsigned i = 0; i < Ty.getNumParams(); i++) {
-      if (ActualFunc != nullptr) {
-        Args[i] = getParamType(*ActualFunc->getArg(i));
+      if (i < ProtoPlan.ParamTypeOverrides.size() &&
+          !ProtoPlan.ParamTypeOverrides[i].isNull()) {
+        Args[i] = ProtoPlan.ParamTypeOverrides[i];
+      } else if (ActualFunc != nullptr) {
+        Args[i] = getParamType(*ActualFunc->getArg(i), &ProtoPlan);
       } else {
         Args[i] = visitType(*Ty.getParamType(i));
       }

@@ -34,6 +34,9 @@ struct ExternalDeclPrototypePlan {
   clang::QualType ReturnType;
   bool ApplyFixedParams = false;
   std::vector<clang::QualType> FixedParamTypes;
+  // Per-fixed-parameter overrides indexed by LLVM formal index.  Empty means
+  // no per-parameter override; null entries keep the default getParamType.
+  std::vector<clang::QualType> ParamTypeOverrides;
 };
 
 // Shared static safety guard for ExternalDeclPrototypeOverride application.

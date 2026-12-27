@@ -26,12 +26,17 @@ using notdec::ast::HType;
 // Recovered prototype facts for an external declaration that cannot be
 // expressed directly in the LLVM signature (for example a void LLVM return
 // upgraded to a summary return type, or a zero-fixed-arg ``...`` declaration
-// upgraded with summary fixed parameters).  The C backend consumes these only
-// after its static call-site safety guard accepts them.
+// upgraded with summary fixed parameters).  ReturnType is also authoritative
+// for a non-void declaration when supplied by decl_prototype.ret.  The C
+// backend consumes these only after its static call-site safety guard accepts
+// them.
 struct ExternalDeclPrototypeOverride {
   HType *ReturnType = nullptr;
   bool ReturnIsVoid = false;
   std::vector<HType *> FixedParamTypes;
+  // Per-fixed-parameter type overrides indexed by LLVM formal index; nullptr
+  // entries mean "keep the default getParamType result".
+  std::vector<HType *> ParamTypeOverrides;
 };
 
 // Shared recovered high-level type result passed from type recovery to

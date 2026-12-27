@@ -264,7 +264,9 @@ public:
   clang::QualType reconcileAbiType(llvm::Type *IRTy,
                                    clang::QualType Recovered,
                                    llvm::StringRef FuncName);
-  clang::QualType getParamType(const llvm::Argument &Arg);
+  clang::QualType
+  getParamType(const llvm::Argument &Arg,
+               const ExternalDeclPrototypePlan *PrecomputedPlan = nullptr);
   clang::QualType visitStructType(llvm::StructType &Ty);
   clang::QualType visitType(llvm::Type &Ty);
 
