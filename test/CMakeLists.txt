@@ -171,6 +171,17 @@ add_test(NAME cgen-wp18-regression
   COMMAND cgen-wp18-regression-test
 )
 
+add_executable(pointer-diff-codegen-test
+  pointer_diff_codegen_test.cpp
+)
+target_link_libraries(pointer-diff-codegen-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME pointer-diff-codegen
+  COMMAND pointer-diff-codegen-test
+)
+
 add_test(NAME cgen-syntax-regressions
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/cgen_syntax_regressions.py
           --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>

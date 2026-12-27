@@ -12,6 +12,92 @@ namespace notdec::llvm2c {
 clang::Expr *coerceExprToInteger(clang::ASTContext &Ctx, clang::Expr *E,
                                  clang::QualType IntTy);
 
+namespace {
+
+bool isPointerLikeQualType(clang::QualType QT) {
+  return !QT.isNull() && (QT->isAnyPointerType() || QT->isArrayType() ||
+                          QT->isFunctionType());
+}
+
+clang::QualType getPointerWidthUnsignedIntTy(clang::ASTContext &Ctx,
+                                             TypeBuilder &TB) {
+  clang::QualType Ty =
+      Ctx.getIntTypeForBitwidth(TB.getPointerSizeInBits(), 0);
+  if (Ty.isNull()) {
+    Ty = Ctx.getIntTypeForBitwidth(64, 0);
+  }
+  if (Ty.isNull()) {
+    Ty = Ctx.UnsignedLongTy;
+  }
+  return Ty;
+}
+
+clang::QualType getUnsignedIntTypeForBitwidth(clang::ASTContext &Ctx,
+                                              TypeBuilder &TB,
+                                              unsigned Bits,
+                                              llvm::Type *FallbackIRTy) {
+  clang::QualType Ty = Ctx.getIntTypeForBitwidth(Bits, /*Signed=*/0);
+  if (Ty.isNull() && FallbackIRTy != nullptr) {
+    Ty = TB.visitType(*FallbackIRTy);
+  }
+  return Ty;
+}
+
+clang::Expr *truncatePointerDiffExpr(clang::ASTContext &Ctx,
+                                     clang::Expr *Diff,
+                                     clang::QualType TruncTy) {
+  clang::Expr *TruncExpr = createCStyleCastExpr(
+      Ctx, TruncTy, clang::VK_PRValue, clang::CK_IntegralCast, Diff);
+  // TypeBuilder::checkCast unconditionally strips the outermost CastExpr.
+  // Wrap the truncation in a ParenExpr so the subsequent conversion to
+  // ExpectedTy keeps the IR-width truncation.
+  return new (Ctx) clang::ParenExpr(clang::SourceLocation(),
+                                    clang::SourceLocation(), TruncExpr);
+}
+
+// A frozen-IR pointer difference can carry its operands through `trunc`
+// instructions.  Re-reading P/Q to rebuild the subtraction is only safe when
+// that cannot evaluate a side-effecting expression twice.  Loads are not
+// assumed to be materialized by the CFG builder, so reject them together with
+// calls and memory/side-effecting instructions.  PHIs are materialized by the
+// CFG builder, and pure instructions are checked transitively (bounded depth)
+// so a hidden load/call operand is also rejected.
+bool isSafeToRevisitPointerDiffSource(const llvm::Value *V,
+                                      unsigned Depth = 0) {
+  if (V == nullptr) {
+    return false;
+  }
+  if (llvm::isa<llvm::Argument>(V) || llvm::isa<llvm::GlobalValue>(V) ||
+      llvm::isa<llvm::Constant>(V) || llvm::isa<llvm::PHINode>(V)) {
+    return true;
+  }
+  const auto *Inst = llvm::dyn_cast<llvm::Instruction>(V);
+  if (Inst == nullptr) {
+    return false;
+  }
+  if (llvm::isa<llvm::LoadInst>(Inst) || llvm::isa<llvm::CallBase>(Inst) ||
+      llvm::isa<llvm::StoreInst>(Inst) ||
+      llvm::isa<llvm::AtomicRMWInst>(Inst) ||
+      llvm::isa<llvm::AtomicCmpXchgInst>(Inst) ||
+      llvm::isa<llvm::FenceInst>(Inst)) {
+    return false;
+  }
+  if (Inst->mayHaveSideEffects() || Inst->mayReadOrWriteMemory()) {
+    return false;
+  }
+  if (Depth >= 8) {
+    return false;
+  }
+  for (const llvm::Use &Op : Inst->operands()) {
+    if (!isSafeToRevisitPointerDiffSource(Op.get(), Depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+} // namespace
+
 // 表达式层面的自由函数：cast 选择、比较/二元运算、有符号性转换。
 //
 // 从 StructuralAnalysis.cpp 和 CFGBuilder.cpp 里抽出来的：它们既被
@@ -492,6 +578,76 @@ clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
   auto op = convertOp(OpCode);
   assert(op.has_value() && "CFGBuilder.visitBinaryOperator: unexpected op type");
   Conversion cv = getSignedness(OpCode);
+  if (ExpectedTy.isNull()) {
+    ExpectedTy = TB.getType(&Result);
+  }
+  const bool ExpectedIsInteger =
+      !ExpectedTy.isNull() && ExpectedTy->isIntegerType();
+  const llvm::Type *ResultIRTy = Result.getType();
+  const bool ResultIsInteger =
+      ResultIRTy != nullptr && ResultIRTy->isIntegerTy();
+  const unsigned IRBits =
+      ResultIsInteger ? ResultIRTy->getIntegerBitWidth() : 0;
+
+  // Mode 1b: frozen IR fallback for
+  //   sub iN (trunc iM %p to iN), (trunc iM %q to iN)
+  // where %p/%q are pointer-width integers recovered as pointers.  Rebuild the
+  // difference in pointer-width unsigned arithmetic so the emitted C does not
+  // cast a pointer directly to a narrow integer type (`(int)p - (int)q`).
+  // Detect this before visiting L/R so the narrow `trunc` expressions are not
+  // materialized just to be discarded.
+  if (OpCode == llvm::Instruction::Sub && ExpectedIsInteger &&
+      ResultIsInteger && IRBits > 1) {
+    auto *SubInst = llvm::dyn_cast<llvm::Instruction>(&Result);
+    auto *LTrunc = llvm::dyn_cast_or_null<llvm::TruncInst>(L);
+    auto *RTrunc = llvm::dyn_cast_or_null<llvm::TruncInst>(R);
+    if (SubInst != nullptr && LTrunc != nullptr && RTrunc != nullptr &&
+        LTrunc != RTrunc && LTrunc->hasOneUse() && RTrunc->hasOneUse() &&
+        LTrunc->getParent() == SubInst->getParent() &&
+        RTrunc->getParent() == SubInst->getParent() &&
+        LTrunc->getType()->isIntegerTy(IRBits) &&
+        RTrunc->getType()->isIntegerTy(IRBits)) {
+      const unsigned PtrBits = TB.getPointerSizeInBits();
+      llvm::Value *P = LTrunc->getOperand(0);
+      llvm::Value *Q = RTrunc->getOperand(0);
+      const bool PtrWidthInts =
+          P != nullptr && Q != nullptr &&
+          P->getType()->isIntegerTy(PtrBits) &&
+          Q->getType()->isIntegerTy(PtrBits);
+      if (PtrWidthInts &&
+          isSafeToRevisitPointerDiffSource(P) &&
+          isSafeToRevisitPointerDiffSource(Q)) {
+        // Type queries and expression construction must use the real use-site
+        // keys (P used by LTrunc, Q used by RTrunc), never (Result, 0/1).
+        clang::QualType PTy = TB.getType(getExtValuePtr(P, LTrunc, 0));
+        clang::QualType QTy = TB.getType(getExtValuePtr(Q, RTrunc, 0));
+        if (isPointerLikeQualType(PTy) && isPointerLikeQualType(QTy)) {
+          clang::Expr *PExpr = EB.visitValue(P, LTrunc, 0);
+          clang::Expr *QExpr = EB.visitValue(Q, RTrunc, 0);
+          if (PExpr != nullptr && QExpr != nullptr) {
+            clang::QualType PtrIntTy =
+                getPointerWidthUnsignedIntTy(Ctx, TB);
+            PExpr = TB.checkCast(PExpr, PtrIntTy);
+            QExpr = TB.checkCast(QExpr, PtrIntTy);
+            clang::Expr *diff =
+                createBinaryOperator(Ctx, PExpr, QExpr, clang::BO_Sub,
+                                     PtrIntTy, clang::VK_PRValue);
+            if (IRBits < PtrBits) {
+              clang::QualType TruncTy = getUnsignedIntTypeForBitwidth(
+                  Ctx, TB, IRBits, Result.getType());
+              if (!TruncTy.isNull()) {
+                clang::Expr *TruncDiff =
+                    truncatePointerDiffExpr(Ctx, diff, TruncTy);
+                return TB.checkCast(TruncDiff, ExpectedTy);
+              }
+            }
+            return TB.checkCast(diff, ExpectedTy);
+          }
+        }
+      }
+    }
+  }
+
   // insert conversion if needed
   clang::Expr *lhs = EB.visitValue(L, &Result, 0);
   clang::Expr *rhs = EB.visitValue(R, &Result, 1);
@@ -518,10 +674,9 @@ clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
     op = clang::BO_LOr;
   }
 
-  if (ExpectedTy.isNull()) {
-    ExpectedTy = TB.getType(&Result);
-  }
   auto ArithTy = ExpectedTy;
+  bool TruncatePtrDiff = false;
+  clang::QualType PtrDiffTruncTy;
   bool IsFloatOp = OpCode == llvm::Instruction::FAdd ||
                    OpCode == llvm::Instruction::FSub ||
                    OpCode == llvm::Instruction::FMul ||
@@ -533,6 +688,21 @@ clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
       // 否则操作数会被强转成指针再做浮点运算，生成非法 C。
       auto ResTy = TB.visitType(*Result.getType());
       ArithTy = ResTy->isFloatingType() ? ResTy : Ctx.DoubleTy;
+    }
+  } else if (OpCode == llvm::Instruction::Sub && ExpectedIsInteger &&
+             ResultIsInteger && IRBits > 1 &&
+             isPointerLikeQualType(lhs->getType()) &&
+             isPointerLikeQualType(rhs->getType())) {
+    // Mode 1a: `sub i64 %p, %q` where both operands are recovered pointers and
+    // the result is expected to be an integer.  Subtract in pointer-width
+    // unsigned arithmetic and cast the result to ExpectedTy; casting the
+    // pointers directly to a narrow type would trigger
+    // -Wpointer-to-int-cast and truncate before the subtraction.
+    ArithTy = getPointerWidthUnsignedIntTy(Ctx, TB);
+    if (IRBits < TB.getPointerSizeInBits()) {
+      TruncatePtrDiff = true;
+      PtrDiffTruncTy =
+          getUnsignedIntTypeForBitwidth(Ctx, TB, IRBits, Result.getType());
     }
   } else if (!ArithTy->isIntegralOrEnumerationType() &&
              !ArithTy->isBooleanType()) {
@@ -581,7 +751,13 @@ clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
   // for normal arithmetic addition, use lhs's type.
   clang::Expr *binop = createBinaryOperator(Ctx, lhs, rhs, *op,
                                             lhs->getType(), clang::VK_PRValue);
-  binop = TB.checkCast(binop, ExpectedTy);
+  if (TruncatePtrDiff && !PtrDiffTruncTy.isNull()) {
+    clang::Expr *TruncDiff =
+        truncatePointerDiffExpr(Ctx, binop, PtrDiffTruncTy);
+    binop = TB.checkCast(TruncDiff, ExpectedTy);
+  } else {
+    binop = TB.checkCast(binop, ExpectedTy);
+  }
   return binop;
 }
 
