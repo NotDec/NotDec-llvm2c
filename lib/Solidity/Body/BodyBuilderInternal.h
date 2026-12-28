@@ -344,7 +344,8 @@ Block readBody(const llvm::Function &F,
                             const ParameterTypeMap *ParameterTypes,
                             const std::vector<std::string> *ReturnTypes,
                             const EventParamTypeMap *EventParamTypes,
-                            const HelperRenderMap *Helpers);
+                            const HelperRenderMap *Helpers,
+                            bool IsPayable = false);
 bool blockIsFullyRecovered(const Block &Body);
 BodyBuilder::Payload rewriteCopiedDephicationVVars(
     const Payload &Payload,

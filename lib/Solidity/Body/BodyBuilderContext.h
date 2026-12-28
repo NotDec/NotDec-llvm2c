@@ -76,6 +76,7 @@ struct BodyBuilderContext {
   const ParameterTypeMap *ParameterTypes = nullptr;
   const std::vector<std::string> *ReturnTypes = nullptr;
   const EventParamTypeMap *EventParamTypes = nullptr;
+  bool IsPayable = false;
   const MaterializedValueMap *MaterializedValues = nullptr;
   const llvm::Value *SkipMaterializedValue = nullptr;
   const PhiValueNameMap *PhiValueNames = nullptr;
@@ -176,12 +177,14 @@ public:
                       ExprRoleMap *ExprRoles = nullptr,
                       PayloadRootRoleMap *PayloadRootRoles = nullptr,
                       std::set<std::string> *ReservedTempNames = nullptr,
-                      unsigned *NextTempIndex = nullptr)
+                      unsigned *NextTempIndex = nullptr,
+                      bool IsPayable = false)
       : PreviousStorageSlots(currentContext().StorageSlots),
         PreviousArgumentNames(currentContext().ArgumentNames),
         PreviousParameterTypes(currentContext().ParameterTypes),
         PreviousReturnTypes(currentContext().ReturnTypes),
         PreviousEventParamTypes(currentContext().EventParamTypes),
+        PreviousIsPayable(currentContext().IsPayable),
         PreviousMaterializedValues(currentContext().MaterializedValues),
         PreviousPhiValueNames(currentContext().PhiValueNames),
         PreviousStructReturns(currentContext().StructReturns),
@@ -199,6 +202,7 @@ public:
     Context.ParameterTypes = ParameterTypes;
     Context.ReturnTypes = ReturnTypes;
     Context.EventParamTypes = EventParamTypes;
+    Context.IsPayable = IsPayable;
     Context.MaterializedValues = MaterializedValues;
     Context.PhiValueNames = PhiValueNames;
     Context.StructReturns = StructReturns;
@@ -219,6 +223,7 @@ public:
     Context.ParameterTypes = PreviousParameterTypes;
     Context.ReturnTypes = PreviousReturnTypes;
     Context.EventParamTypes = PreviousEventParamTypes;
+    Context.IsPayable = PreviousIsPayable;
     Context.MaterializedValues = PreviousMaterializedValues;
     Context.PhiValueNames = PreviousPhiValueNames;
     Context.StructReturns = PreviousStructReturns;
@@ -241,6 +246,7 @@ private:
   const ParameterTypeMap *PreviousParameterTypes;
   const std::vector<std::string> *PreviousReturnTypes;
   const EventParamTypeMap *PreviousEventParamTypes;
+  bool PreviousIsPayable;
   const MaterializedValueMap *PreviousMaterializedValues;
   const PhiValueNameMap *PreviousPhiValueNames;
   const StructReturnValueMap *PreviousStructReturns;

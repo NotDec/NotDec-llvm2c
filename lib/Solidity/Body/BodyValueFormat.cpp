@@ -212,6 +212,10 @@ std::optional<ExprPtr> evmEnvBuiltinExpr(llvm::StringRef Name) {
         "length"});
   }
   if (Name == "evm_callvalue") {
+    if (currentContext().IsPayable) {
+      return makeExpr(MemberAccessExpr{makeExpr(IdentifierExpr{"msg"}),
+                                       "value"});
+    }
     // msg.value is only legal in a payable function (solc 0.8), and the
     // generated entries are non-payable, so read the call value through the
     // assembly escape instead of dropping the whole expression that uses it.

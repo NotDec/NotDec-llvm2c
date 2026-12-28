@@ -722,7 +722,8 @@ Block readBody(const llvm::Function &F,
                             const ParameterTypeMap *ParameterTypes,
                             const std::vector<std::string> *ReturnTypes,
                             const EventParamTypeMap *EventParamTypes,
-                            const HelperRenderMap *Helpers) {
+                            const HelperRenderMap *Helpers,
+                            bool IsPayable) {
   // Decide up front which helper call results have to be cached in a local
   // variable, and reserve a stable name for each.  The C backend puts every
   // cache declaration at the beginning of the function and assigns at the
@@ -744,7 +745,7 @@ Block readBody(const llvm::Function &F,
       StorageSlots, ArgumentNames, ParameterTypes, ReturnTypes,
       EventParamTypes, &MaterializedValues, &PhiValueNames, &StructReturns,
       &DemotedValues, Helpers, &CheckedArith, &CheckedSubFromAddNeg,
-      &ExprRoles, &PayloadRootRoles);
+      &ExprRoles, &PayloadRootRoles, nullptr, nullptr, IsPayable);
   {
     unsigned TempCount = 0;
     for (const llvm::BasicBlock &BB : F) {

@@ -49,7 +49,8 @@ public:
                         const ParameterTypeMap *ParameterTypes = nullptr,
                         const std::vector<std::string> *ReturnTypes = nullptr,
                         const EventParamTypeMap *EventParamTypes = nullptr,
-                        const HelperRenderMap *Helpers = nullptr);
+                        const HelperRenderMap *Helpers = nullptr,
+                        bool IsPayable = false);
   // A helper body is only emitted when every statement in it was recovered:
   // no unresolved value, no condition TODO, and no control-flow gap comment
   // (goto / switch / body TODO).  Otherwise the call site keeps its explicit

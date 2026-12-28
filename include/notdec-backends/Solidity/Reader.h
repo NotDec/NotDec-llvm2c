@@ -38,14 +38,17 @@ private:
                                const StorageSlotMap *StorageSlots,
                                const EventParamTypeMap *EventParamTypes,
                                const ::notdec::llvm2c::HTypeResult *HT,
-                               const HelperRenderMap *Helpers = nullptr);
+                               const HelperRenderMap *Helpers = nullptr,
+                               bool HasSiblingNonpayable = false);
   enum class OutlinedEntryMode { PublicSelector, Fallback, InternalHelper };
   static Function readOutlinedFunction(
       const llvm::Function &F, OutlinedEntryMode Mode, llvm::StringRef Name,
       const std::vector<const llvm::Value *> &ExtraArgValues,
       const StorageSlotMap *StorageSlots,
       const EventParamTypeMap *EventParamTypes,
-      const HelperRenderMap *Helpers = nullptr);
+      const HelperRenderMap *Helpers = nullptr,
+      bool HasSiblingNonpayable = false,
+      bool DispatcherNonpayableFallback = false);
   static Function readHelperFunction(const llvm::Function &F,
                                      const StorageSlotMap *StorageSlots,
                                      const EventParamTypeMap *EventParamTypes,
@@ -57,7 +60,8 @@ private:
                         const ParameterTypeMap *ParameterTypes,
                         const std::vector<std::string> *ReturnTypes,
                         const EventParamTypeMap *EventParamTypes,
-                        const HelperRenderMap *Helpers = nullptr);
+                        const HelperRenderMap *Helpers = nullptr,
+                        bool IsPayable = false);
   static std::vector<Parameter> readReturns(const llvm::Function &F);
   static void applyFunctionNameAndParams(llvm::StringRef IRName,
                                          Function &Result);

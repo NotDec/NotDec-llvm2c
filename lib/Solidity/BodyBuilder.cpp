@@ -8,8 +8,9 @@ Block BodyBuilder::readBody(const llvm::Function &F,
                             const ParameterTypeMap *ParameterTypes,
                             const std::vector<std::string> *ReturnTypes,
                             const EventParamTypeMap *EventParamTypes,
-                            const HelperRenderMap *Helpers) {
-  return detail::readBody(F, StorageSlots, ArgumentNames, ParameterTypes, ReturnTypes, EventParamTypes, Helpers);
+                            const HelperRenderMap *Helpers, bool IsPayable) {
+  return detail::readBody(F, StorageSlots, ArgumentNames, ParameterTypes,
+                          ReturnTypes, EventParamTypes, Helpers, IsPayable);
 }
 
 bool BodyBuilder::blockIsFullyRecovered(const Block &Body) {
