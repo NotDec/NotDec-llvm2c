@@ -202,16 +202,27 @@ void CFGBuilder::visitAllocaInst(llvm::AllocaInst &I) {
     auto VDTy = toLValueType(
         Ctx, PTy->getPointeeType().isNull() ? PTy : PTy->getPointeeType());
 
-    if (VDTy->isVoidType()) {
-      // 恢复类型只到 void* 时，退回 IR 的分配类型；两者都不可表达就退到 char，
-      // 至少能打印出合法声明，而不是 `void temp_0;`。
+    // C 局部变量必须是可实例化的完整对象类型：void、前向不完整类型（例如
+    // `typedef struct _notdec_opaque_DIR DIR;` 的 DIR）以及函数类型都不能直接
+    // 作为栈槽声明类型（否则会打印出 `void temp_0;` / `DIR buf0;` 等非法 C）。
+    auto IsNonInstantiablePointee = [](clang::QualType Ty) {
+      return Ty->isVoidType() || Ty->isIncompleteType() ||
+             Ty->isFunctionType();
+    };
+    if (IsNonInstantiablePointee(VDTy)) {
+      // 恢复类型不可实例化时，退回 IR 的分配类型；两者都不可表达就退到 char，
+      // 至少能打印出合法声明（如 `char buf0[136];`）。
+      const bool RecoveredVoid = VDTy->isVoidType();
       VDTy = FCtx.getTypeBuilder().visitType(*I.getAllocatedType());
-      if (VDTy->isVoidType()) {
+      if (IsNonInstantiablePointee(VDTy)) {
         VDTy = Ctx.CharTy;
       }
       FCtx.getSAContext().getDiagnostics().note(
           FCtx.getFunction().getName(), llvmObjToString(&I),
-          "alloca with unknown pointee type lowered to a byte buffer");
+          RecoveredVoid
+              ? "alloca with unknown pointee type lowered to a byte buffer"
+              : "alloca with incomplete/non-instantiable pointee type lowered "
+                "to allocated stack buffer type");
     }
     // The stack slot is declared without an initializer and written later
     // through stores. Strip only its top-level const so the slot is writable

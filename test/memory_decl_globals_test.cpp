@@ -1236,6 +1236,114 @@ void testGlobalVariableDeclRecoveredTypeBoundaryGuards() {
         clangSyntaxOk(Path));
 }
 
+// 回归：局部栈 alloca 的恢复 pointee 是前向不完整 typedef（DIR ->
+// struct _notdec_opaque_DIR）时，不能直接声明 `DIR buf0;`（clang: variable
+// has incomplete type 'DIR'）。应退回 IR 分配类型 char[136]，同时保留到外部
+// 函数 closedir(DIR *) 调用点的 `(DIR *)&buf0` 强转。
+void testAllocaIncompleteTypedefPointeeFallsBackToAllocatedArray() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-alloca-incomplete-pointee-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *I8 = llvm::Type::getInt8Ty(Ctx);
+  auto *I32 = llvm::Type::getInt32Ty(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *BufTy = llvm::ArrayType::get(I8, 136);
+  auto *ClosedirTy =
+      llvm::FunctionType::get(I32, {PtrTy}, /*isVarArg=*/false);
+  auto *Closedir = llvm::Function::Create(
+      ClosedirTy, llvm::GlobalValue::ExternalLinkage, "closedir", M);
+
+  auto *UseTy = llvm::FunctionType::get(I32, {}, /*isVarArg=*/false);
+  auto *Use = llvm::Function::Create(
+      UseTy, llvm::GlobalValue::ExternalLinkage, "use_dir", M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Use);
+  llvm::IRBuilder<> Builder(Entry);
+  // 入口块 alloca [136 x i8]（非动态数组分配），有真实调用使用，避免死栈槽清理。
+  auto *Buf = Builder.CreateAlloca(BufTy);
+  auto *Rc = Builder.CreateCall(Closedir, {Buf});
+  Builder.CreateRet(Rc);
+
+  std::unique_ptr<llvm2c::HTypeResult> Result = makeMemoryResult();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *DirRec = RecordDecl::Create(*HTCtx, "_notdec_opaque_DIR");
+  auto *DirTD = notdec::ast::TypedefDecl::Create(
+      *HTCtx, "DIR", HTCtx->getRecordType(false, DirRec));
+  auto *DirTy = HTCtx->getTypedefType(false, DirTD);
+  auto *DirPtr = HTCtx->getPointerType(false, 64, DirTy);
+  auto SetBoth = [&](llvm::Value *V, notdec::ast::HType *Ty) {
+    Result->ValueTypesLower[V] = Ty;
+    Result->ValueTypesUpper[V] = Ty;
+  };
+  SetBoth(Buf, DirPtr);
+  SetBoth(Closedir->getArg(0), DirPtr);
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  ScopedTempFile Temp("/tmp/notdec-alloca-incomplete-pointee-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::CodegenRequest Req{M, MAM, std::move(Result), std::move(Opts)};
+  llvm2c::CodegenDiagnostics Diags =
+      llvm2c::decompileModule(std::move(Req), Out);
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("alloca-incomplete: decompiled output is non-empty", !C.empty(), C);
+  const std::string FunctionMarker = "// ====== Function Definitions ======";
+  std::size_t FunctionPos = C.find(FunctionMarker);
+  check("alloca-incomplete: output has function definitions section",
+        FunctionPos != std::string::npos, C);
+  std::string FunctionBody =
+      FunctionPos == std::string::npos ? std::string() : C.substr(FunctionPos);
+  check("alloca-incomplete: stack slot lowered to byte array, not incomplete "
+        "typedef declaration",
+        contains(FunctionBody, "char buf0[136];") &&
+            !contains(C, "DIR buf0;") && !contains(C, "DIR buf"),
+        C);
+  check("alloca-incomplete: call site casts stack slot to DIR *",
+        contains(FunctionBody, "(DIR *)&buf0"), C);
+  check("alloca-incomplete: opaque DIR forward decl and typedef kept",
+        contains(C, "struct _notdec_opaque_DIR;") &&
+            contains(C, "typedef struct _notdec_opaque_DIR DIR;"),
+        C);
+  bool HasNote = false;
+  for (const auto &E : Diags.entries()) {
+    if (E.Level == llvm2c::CodegenDiagnostics::Severity::Note &&
+        contains(E.Message, "incomplete/non-instantiable pointee") &&
+        contains(E.Message, "stack buffer")) {
+      HasNote = true;
+    }
+  }
+  check("alloca-incomplete: diagnostics note records incomplete pointee "
+        "fallback",
+        HasNote);
+  check("alloca-incomplete: generated C passes LLVM 22 clang -fsyntax-only",
+        clangSyntaxOk(Path));
+}
+
 struct AnonInlineFixture {
   std::error_code EC;
   llvm::raw_fd_ostream Dummy{"/dev/null", EC};
@@ -1700,6 +1808,7 @@ int main() {
     testIncompleteCyclicAlignmentGuards();
     testSyntheticFieldConsumers();
     testGlobalVariableDeclRecoveredTypeBoundaryGuards();
+    testAllocaIncompleteTypedefPointeeFallsBackToAllocatedArray();
     testNamedStackFrameInlinesWithNestedAnon();
     testNamedOrdinaryRecordsStayTopLevel();
     testMarkedStackFrameDefaultNamesInline();
