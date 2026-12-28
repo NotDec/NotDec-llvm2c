@@ -412,10 +412,14 @@ Block readBody(const llvm::Function &F,
         HoistedNames.push_back(std::move(Name));
       }
     }
+    std::set<std::string> ReservedNames(HoistedNames.begin(),
+                                        HoistedNames.end());
 
     // Materialize shared pure i256 expression DAG nodes conservatively so a
     // subexpression used many times is rendered once instead of being fully
-    // re-expanded at every use.
+    // re-expanded at every use.  The post-fixed-point pass re-runs this with
+    // a stricter threshold for nodes whose earlier preview was blocked by a
+    // still-unnamed struct-return extractvalue.
     llvm::DominatorTree DT(const_cast<llvm::Function &>(F));
     auto IsMaterializationCandidate =
         [&](const llvm::Instruction &I) -> bool {
@@ -470,10 +474,12 @@ Block readBody(const llvm::Function &F,
     auto DoubleWeight = [](std::uint64_t Weight) {
       return Weight > WeightCap / 2 ? WeightCap : Weight * 2;
     };
-    std::unordered_map<const llvm::Value *, std::uint64_t> Weights;
-    llvm::SmallPtrSet<const llvm::Value *, 32> Blocked;
-    llvm::SmallPtrSet<const llvm::Value *, 32> InProgress;
-    auto EnsureWeight = [&](const llvm::Value *Root) {
+    auto MaterializePureDAG = [&](std::uint64_t MultiUseMinWeight,
+                                  std::uint64_t AnyUseMinWeight) {
+      std::unordered_map<const llvm::Value *, std::uint64_t> Weights;
+      llvm::SmallPtrSet<const llvm::Value *, 32> Blocked;
+      llvm::SmallPtrSet<const llvm::Value *, 32> InProgress;
+      auto EnsureWeight = [&](const llvm::Value *Root) {
       if (Weights.find(Root) != Weights.end()) {
         return;
       }
@@ -549,8 +555,10 @@ Block readBody(const llvm::Function &F,
           if (OperandBlocked) {
             Blocked.insert(Done);
           } else if (!Done->use_empty() &&
-                     ((Done->getNumUses() >= 2 && Weight >= 16) ||
-                      Weight >= 64) &&
+                     ((MultiUseMinWeight != 0 &&
+                       Done->getNumUses() >= 2 &&
+                       Weight >= MultiUseMinWeight) ||
+                      (AnyUseMinWeight != 0 && Weight >= AnyUseMinWeight)) &&
                      DominatesAllUsers(*Done)) {
             // Do not materialize an expression containing unresolved values
             // or a bare dynamic value: it would assign bytes memory to
@@ -563,7 +571,8 @@ Block readBody(const llvm::Function &F,
               do {
                 Name = "temp_" + std::to_string(TempCount++);
               } while (nameIsTaken(Name, ParameterTypes, ArgumentNames,
-                                   StorageSlots));
+                                   StorageSlots) ||
+                       !ReservedNames.insert(Name).second);
               MaterializedValues.emplace(Done, Name);
               HoistedNames.push_back(std::move(Name));
               Weight = 1;
@@ -582,22 +591,22 @@ Block readBody(const llvm::Function &F,
           Parent.Weight = SaturatingAdd(Parent.Weight, Contribution);
         }
       }
-    };
-    for (const llvm::BasicBlock &BB : F) {
-      for (const llvm::Instruction &I : BB) {
-        if (IsMaterializationCandidate(I)) {
-          EnsureWeight(&I);
+      };
+      for (const llvm::BasicBlock &BB : F) {
+        for (const llvm::Instruction &I : BB) {
+          if (IsMaterializationCandidate(I)) {
+            EnsureWeight(&I);
+          }
         }
       }
-    }
+    };
+    MaterializePureDAG(16, 64);
 
     // Each phi merge gets a dephication variable (see PhiValueNameMap).  The
     // assignment targets and the merge's read both go through this name, so it
     // has to be declared like a materialized temporary.  Phis whose SSA name is
     // not a usable identifier, or that collide with an argument, a parameter or
     // a recovered storage variable, keep the previous by-name rendering.
-    std::set<std::string> ReservedNames(HoistedNames.begin(),
-                                        HoistedNames.end());
     for (const llvm::BasicBlock &BB : F) {
       for (const llvm::Instruction &I : BB) {
         const auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I);
@@ -841,6 +850,19 @@ Block readBody(const llvm::Function &F,
           AddMaterialized(*Call);
         }
       }
+
+      // C5: the pre-fixed-point pure-DAG pass could not materialize a shared
+      // expression whose preview referenced a struct-return extractvalue or a
+      // demoted slot (neither was named yet).  Re-run at a high threshold now
+      // that StructReturns/DemotedValues are final, so repeated subexpressions
+      // are cached once instead of being expanded at every use.
+      // Previews may allocate symbolic alloc-base IDs; keep those speculative
+      // assignments from renumbering the actual render below.
+      auto SavedAllocBases = currentContext().AllocBases;
+      const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+      MaterializePureDAG(/*MultiUseMinWeight=*/64, /*AnyUseMinWeight=*/0);
+      currentContext().AllocBases = std::move(SavedAllocBases);
+      currentContext().NextAllocBase = SavedNextAllocBase;
     }
   }
   std::unordered_map<const llvm::Value *, ExprPtr> ValueExprCache;
