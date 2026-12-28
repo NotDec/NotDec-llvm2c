@@ -135,6 +135,11 @@ bool hasInterveningSideEffectBeforeSoleUse(const llvm::Instruction &Inst) {
     if (Call == nullptr) {
       continue;
     }
+    if (const llvm::Function *Callee = Call->getCalledFunction();
+        Callee != nullptr &&
+        Callee->getName().starts_with("notdec_solidity_rewrite_")) {
+      continue;
+    }
     if (isSideEffectingEvmIntrinsic(*Call) ||
         isStateReadIntrinsic(*Call) ||
         isStorageMutatingInstruction(*Cur) ||

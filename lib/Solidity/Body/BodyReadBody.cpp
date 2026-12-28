@@ -633,13 +633,31 @@ bool storeSharesLowLevelConsumer(const llvm::Value *Ptr,
 // branch-only temporaries/phis keeps the added local affordable without
 // changing semantics.
 struct BranchScopeNarrowing {
-  std::map<std::string, std::vector<std::vector<const Block *>>> Occurrences;
+  struct PathEntry {
+    const Block *Owner;
+    std::size_t Index;
+    int LoopDepth = 0;
+    bool operator==(const PathEntry &Other) const {
+      return Owner == Other.Owner;
+    }
+  };
+  struct LocalDecl {
+    const Block *Owner;
+    std::size_t Index;
+    VariableDeclaration Var;
+    ExprPtr Init;
+    std::vector<PathEntry> Path;
+    bool Single;
+  };
+  std::map<std::string, std::vector<std::vector<PathEntry>>> Occurrences;
+  std::map<std::string, std::vector<LocalDecl>> Decls;
+  std::set<std::string> UnsupportedDecls;
   std::set<const Block *> MovableBlocks;
   std::map<const Block *, int> MovableBlockEnclosingLoopDepth;
 };
 
 void collectExprOccurrences(const ExprPtr &Expr,
-                            std::vector<const Block *> &Path,
+                            std::vector<BranchScopeNarrowing::PathEntry> &Path,
                             BranchScopeNarrowing &State) {
   if (Expr == nullptr) {
     return;
@@ -697,25 +715,43 @@ void collectExprOccurrences(const ExprPtr &Expr,
 }
 
 void collectStmtOccurrences(const Statement &Stmt,
-                            std::vector<const Block *> &Path, int LoopDepth,
+                            std::vector<BranchScopeNarrowing::PathEntry> &Path,
+                            int LoopDepth,
                             BranchScopeNarrowing &State);
 
 void collectBlockOccurrences(const BlockPtr &Body,
-                             std::vector<const Block *> &Path, int LoopDepth,
+                             std::vector<BranchScopeNarrowing::PathEntry> &Path,
+                             int LoopDepth,
                              BranchScopeNarrowing &State) {
   if (Body == nullptr) {
     return;
   }
-  Path.push_back(Body.get());
-  for (const Statement &Stmt : Body->Statements) {
+  for (std::size_t I = 0; I < Body->Statements.size(); ++I) {
+    Path.push_back({Body.get(), I, LoopDepth});
+    const Statement &Stmt = Body->Statements[I];
     collectStmtOccurrences(Stmt, Path, LoopDepth, State);
+    Path.pop_back();
   }
-  Path.pop_back();
 }
 
 void collectStmtOccurrences(const Statement &Stmt,
-                            std::vector<const Block *> &Path, int LoopDepth,
+                            std::vector<BranchScopeNarrowing::PathEntry> &Path,
+                            int LoopDepth,
                             BranchScopeNarrowing &State) {
+  auto CollectDetachedLoopClause = [&](const Statement &Clause,
+                                       int ClauseLoopDepth) {
+    if (const auto *Decl =
+            std::get_if<VariableDeclarationStatement>(&Clause.Node)) {
+      for (const auto &Var : Decl->Variables) {
+        if (Var.has_value() && !Var->Name.empty()) {
+          State.UnsupportedDecls.insert(Var->Name);
+        }
+      }
+      collectExprOccurrences(Decl->InitialValue, Path, State);
+      return;
+    }
+    collectStmtOccurrences(Clause, Path, ClauseLoopDepth, State);
+  };
   std::visit(
       [&](const auto &Node) {
         using T = std::decay_t<decltype(Node)>;
@@ -723,6 +759,22 @@ void collectStmtOccurrences(const Statement &Stmt,
                       std::is_same_v<T, ExpressionStatement>) {
           collectExprOccurrences(Node.Value, Path, State);
         } else if constexpr (std::is_same_v<T, VariableDeclarationStatement>) {
+          if (!Path.empty()) {
+            const bool Single =
+                Node.Variables.size() == 1 && Node.Variables[0].has_value() &&
+                !Node.Variables[0]->Name.empty();
+            for (const auto &Var : Node.Variables) {
+              if (!Var.has_value() || Var->Name.empty()) {
+                continue;
+              }
+              State.Decls[Var->Name].push_back(
+                  {Path.back().Owner, Path.back().Index, *Var,
+                   Node.InitialValue, Path, Single});
+              if (!Single) {
+                State.UnsupportedDecls.insert(Var->Name);
+              }
+            }
+          }
           collectExprOccurrences(Node.InitialValue, Path, State);
         } else if constexpr (std::is_same_v<T, RevertStatement>) {
           collectExprOccurrences(Node.Error, Path, State);
@@ -753,7 +805,7 @@ void collectStmtOccurrences(const Statement &Stmt,
           }
         } else if constexpr (std::is_same_v<T, ForStatement>) {
           if (Node.Init != nullptr) {
-            collectStmtOccurrences(*Node.Init, Path, LoopDepth, State);
+            CollectDetachedLoopClause(*Node.Init, LoopDepth);
           }
           collectExprOccurrences(Node.Condition, Path, State);
           collectExprOccurrences(Node.Loop, Path, State);
@@ -763,7 +815,7 @@ void collectStmtOccurrences(const Statement &Stmt,
               collectBlockOccurrences(BlockStmt->Body, Path, LoopDepth + 1,
                                       State);
             } else {
-              collectStmtOccurrences(*Node.Body, Path, LoopDepth + 1, State);
+              CollectDetachedLoopClause(*Node.Body, LoopDepth + 1);
             }
           }
         } else if constexpr (std::is_same_v<T, WhileStatement>) {
@@ -776,7 +828,7 @@ void collectStmtOccurrences(const Statement &Stmt,
               collectBlockOccurrences(BlockStmt->Body, Path, LoopDepth + 1,
                                       State);
             } else {
-              collectStmtOccurrences(*Node.Body, Path, LoopDepth + 1, State);
+              CollectDetachedLoopClause(*Node.Body, LoopDepth + 1);
             }
           }
           collectExprOccurrences(Node.Condition, Path, State);
@@ -796,7 +848,7 @@ void collectStmtOccurrences(const Statement &Stmt,
 
 bool stmtContainsName(const Statement &Stmt, const std::string &Name) {
   BranchScopeNarrowing Temp;
-  std::vector<const Block *> Path;
+  std::vector<BranchScopeNarrowing::PathEntry> Path;
   collectStmtOccurrences(Stmt, Path, 0, Temp);
   return Temp.Occurrences.find(Name) != Temp.Occurrences.end();
 }
@@ -804,9 +856,12 @@ bool stmtContainsName(const Statement &Stmt, const std::string &Name) {
 void narrowBranchLocalScopes(Block &Body,
                              const std::vector<std::string> &HoistedNames) {
   BranchScopeNarrowing State;
-  std::vector<const Block *> Path{&Body};
-  for (const Statement &Stmt : Body.Statements) {
+  std::vector<BranchScopeNarrowing::PathEntry> Path;
+  for (std::size_t I = 0; I < Body.Statements.size(); ++I) {
+    Path.push_back({&Body, I, 0});
+    const Statement &Stmt = Body.Statements[I];
     collectStmtOccurrences(Stmt, Path, 0, State);
+    Path.pop_back();
   }
 
   std::map<std::string, const Block *> MoveTargets;
@@ -830,7 +885,7 @@ void narrowBranchLocalScopes(Block &Body,
     }
     const Block *Target = nullptr;
     for (std::size_t I = Lcp; I > 1; --I) {
-      const Block *Candidate = Paths.front()[I - 1];
+      const Block *Candidate = Paths.front()[I - 1].Owner;
       if (State.MovableBlocks.count(Candidate) == 0) {
         continue;
       }
@@ -903,6 +958,653 @@ void narrowBranchLocalScopes(Block &Body,
     }
     Target->Statements = std::move(NewTarget);
   }
+}
+
+template <typename Fn>
+void forEachChildBlock(Statement &Stmt, Fn &Visit) {
+  std::visit(
+      [&](auto &Node) {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, IfStatement>) {
+          if (Node.Then != nullptr) Visit(*Node.Then);
+          if (Node.Else != nullptr) Visit(*Node.Else);
+        } else if constexpr (std::is_same_v<T, WhileStatement>) {
+          if (Node.Body != nullptr) Visit(*Node.Body);
+        } else if constexpr (std::is_same_v<T, DoWhileStatement> ||
+                             std::is_same_v<T, ForStatement>) {
+          if (Node.Body != nullptr) {
+            if (auto *B = std::get_if<BlockStatement>(&Node.Body->Node);
+                B != nullptr && B->Body != nullptr) {
+              Visit(*B->Body);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, TryStatement>) {
+          if (Node.Body != nullptr) Visit(*Node.Body);
+          for (TryCatchClause &Clause : Node.Catches) {
+            if (Clause.Body != nullptr) Visit(*Clause.Body);
+          }
+        } else if constexpr (std::is_same_v<T, UncheckedBlockStatement> ||
+                             std::is_same_v<T, BlockStatement>) {
+          if (Node.Body != nullptr) Visit(*Node.Body);
+        }
+      },
+      Stmt.Node);
+}
+
+void scanRootBlock(Block &Body, BranchScopeNarrowing &State) {
+  std::vector<BranchScopeNarrowing::PathEntry> Path;
+  for (std::size_t I = 0; I < Body.Statements.size(); ++I) {
+    Path.push_back({&Body, I, 0});
+    collectStmtOccurrences(Body.Statements[I], Path, 0, State);
+    Path.pop_back();
+  }
+}
+
+void eraseStatements(Block &Body, const std::set<Statement *> &Removals) {
+  Body.Statements.erase(
+      std::remove_if(Body.Statements.begin(), Body.Statements.end(),
+                     [&](Statement &S) { return Removals.count(&S) != 0; }),
+      Body.Statements.end());
+  for (Statement &Stmt : Body.Statements) {
+    auto Visit = [&](Block &Child) { eraseStatements(Child, Removals); };
+    forEachChildBlock(Stmt, Visit);
+  }
+}
+
+void hoistEscapingBlockDecls(Block &Body) {
+  BranchScopeNarrowing State;
+  scanRootBlock(Body, State);
+  std::set<Statement *> Removals;
+  std::map<Block *, std::vector<VariableDeclaration>> Inserts;
+  auto InScope = [](const std::vector<BranchScopeNarrowing::PathEntry> &Ref,
+                    const BranchScopeNarrowing::LocalDecl &D) {
+    for (const auto &E : Ref) {
+      if (E.Owner == D.Owner) {
+        return E.Index > D.Index;
+      }
+    }
+    return false;
+  };
+  for (auto &[Name, Decls] : State.Decls) {
+    if (Decls.empty() || State.UnsupportedDecls.count(Name) != 0) {
+      continue;
+    }
+    bool UniformDeclType = true;
+    for (const auto &D : Decls) {
+      if (D.Var.Type.Syntax != nullptr || D.Var.DataLocation == "storage" ||
+          D.Var.Type.Name != Decls.front().Var.Type.Name ||
+          D.Var.DataLocation != Decls.front().Var.DataLocation) {
+        UniformDeclType = false;
+        break;
+      }
+    }
+    if (!UniformDeclType) {
+      continue;
+    }
+    bool CrossesLoopBackEdge = false;
+    bool Hoist = Decls.size() > 1;
+    if (!Hoist) {
+      auto It = State.Occurrences.find(Name);
+      if (It == State.Occurrences.end()) {
+        continue;
+      }
+      for (const auto &Ref : It->second) {
+        if (!InScope(Ref, Decls.front())) {
+          Hoist = true;
+          break;
+        }
+      }
+    }
+    if (!Hoist) {
+      continue;
+    }
+    std::vector<BranchScopeNarrowing::PathEntry> Common;
+    for (const auto &E : Decls.front().Path) {
+      Common.push_back(E);
+    }
+    auto Shrink = [&](const std::vector<BranchScopeNarrowing::PathEntry> &P) {
+      std::size_t N = 0;
+      while (N < Common.size() && N < P.size() &&
+             Common[N].Owner == P[N].Owner) {
+        ++N;
+      }
+      Common.resize(N);
+    };
+    for (std::size_t I = 1; I < Decls.size(); ++I) {
+      Shrink(Decls[I].Path);
+    }
+    if (auto It = State.Occurrences.find(Name);
+        It != State.Occurrences.end()) {
+      for (const auto &Ref : It->second) {
+        if (!InScope(Ref, Decls.front()) && !Ref.empty() &&
+            Ref.back().LoopDepth > 0) {
+          CrossesLoopBackEdge = true;
+        }
+        Shrink(Ref);
+      }
+    }
+    if (CrossesLoopBackEdge ||
+        (!Common.empty() && Common.back().LoopDepth > 0)) {
+      while (!Common.empty() && Common.back().LoopDepth > 0) {
+        Common.pop_back();
+      }
+    }
+    Block *Target =
+        Common.empty() ? &Body : const_cast<Block *>(Common.back().Owner);
+    auto &Vars = Inserts[Target];
+    for (const auto &D : Decls) {
+      Statement &S =
+          const_cast<Block *>(D.Owner)->Statements[D.Index];
+      if (D.Init != nullptr) {
+        S = makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+            makeExpr(IdentifierExpr{Name}), "=", D.Init})});
+      } else {
+        Removals.insert(&S);
+      }
+      bool Already = false;
+      for (const auto &V : Vars) {
+        Already |= V.Name == Name;
+      }
+      if (!Already) {
+        VariableDeclaration V = D.Var;
+        V.Name = Name;
+        Vars.push_back(std::move(V));
+      }
+    }
+  }
+  if (Removals.empty() && Inserts.empty()) {
+    return;
+  }
+  if (!Removals.empty()) {
+    eraseStatements(Body, Removals);
+  }
+  for (auto &[Target, Vars] : Inserts) {
+    std::size_t Pos = 0;
+    while (Pos < Target->Statements.size() &&
+           std::holds_alternative<CommentStatement>(
+               Target->Statements[Pos].Node)) {
+      ++Pos;
+    }
+    for (auto &V : Vars) {
+      Target->Statements.insert(
+          Target->Statements.begin() + Pos++,
+          makeStmt(VariableDeclarationStatement{{std::move(V)}, nullptr}));
+    }
+  }
+}
+
+void removeDeadLocalDecls(Block &Body) {
+  BranchScopeNarrowing State;
+  scanRootBlock(Body, State);
+  std::set<Statement *> Removals;
+  for (auto &[Name, Decls] : State.Decls) {
+    if (State.Occurrences.count(Name) != 0) {
+      continue;
+    }
+    for (const auto &D : Decls) {
+      if (D.Single && D.Init == nullptr) {
+        Removals.insert(&const_cast<Block *>(D.Owner)->Statements[D.Index]);
+      }
+    }
+  }
+  if (!Removals.empty()) {
+    eraseStatements(Body, Removals);
+  }
+}
+
+bool statementUnconditionallyTerminates(const Statement &Stmt);
+
+bool blockUnconditionallyTerminates(const BlockPtr &B) {
+  if (B == nullptr) {
+    return false;
+  }
+  for (auto It = B->Statements.rbegin(); It != B->Statements.rend(); ++It) {
+    if (!std::holds_alternative<CommentStatement>(It->Node)) {
+      return statementUnconditionallyTerminates(*It);
+    }
+  }
+  return false;
+}
+
+bool statementUnconditionallyTerminates(const Statement &Stmt) {
+  return std::visit(
+      [&](const auto &Node) -> bool {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, ReturnStatement> ||
+                      std::is_same_v<T, RevertStatement>) {
+          return true;
+        } else if constexpr (std::is_same_v<T, RequireStatement>) {
+          if (Node.Condition == nullptr) {
+            return false;
+          }
+          const auto *Literal =
+              std::get_if<LiteralExpr>(&Node.Condition->Node);
+          return Literal != nullptr && Literal->Text == "false";
+        } else if constexpr (std::is_same_v<T, ExpressionStatement>) {
+          if (Node.Value == nullptr) {
+            return false;
+          }
+          const auto *Call = std::get_if<CallExpr>(&Node.Value->Node);
+          if (Call == nullptr || Call->Callee == nullptr) {
+            return false;
+          }
+          const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
+          return Callee != nullptr && Callee->Name == "__evm_return";
+        } else if constexpr (std::is_same_v<T, BlockStatement> ||
+                             std::is_same_v<T, UncheckedBlockStatement>) {
+          return blockUnconditionallyTerminates(Node.Body);
+        } else if constexpr (std::is_same_v<T, IfStatement>) {
+          return Node.Then != nullptr && Node.Else != nullptr &&
+                 blockUnconditionallyTerminates(Node.Then) &&
+                 blockUnconditionallyTerminates(Node.Else);
+        } else {
+          return false;
+        }
+      },
+      Stmt.Node);
+}
+
+void flattenTerminalIfElse(Block &Body) {
+  std::set<std::string> Declared;
+  auto RecordDirectDecls = [&](const Block &B) {
+    for (const Statement &S : B.Statements) {
+      if (const auto *Decl =
+              std::get_if<VariableDeclarationStatement>(&S.Node)) {
+        for (const auto &Var : Decl->Variables) {
+          if (Var.has_value() && !Var->Name.empty()) {
+            Declared.insert(Var->Name);
+          }
+        }
+      }
+    }
+  };
+  RecordDirectDecls(Body);
+  std::vector<Statement> Out;
+  Out.reserve(Body.Statements.size());
+  for (Statement &Stmt : Body.Statements) {
+    auto Visit = [&](Block &Child) { flattenTerminalIfElse(Child); };
+    forEachChildBlock(Stmt, Visit);
+    if (auto *If = std::get_if<IfStatement>(&Stmt.Node);
+        If != nullptr && If->Then != nullptr && If->Else != nullptr &&
+        !If->Else->Statements.empty() &&
+        blockUnconditionallyTerminates(If->Then)) {
+      bool Collides = false;
+      for (const Statement &ES : If->Else->Statements) {
+        if (const auto *Decl =
+                std::get_if<VariableDeclarationStatement>(&ES.Node)) {
+          for (const auto &Var : Decl->Variables) {
+            if (Var.has_value() && !Var->Name.empty() &&
+                Declared.count(Var->Name) != 0) {
+              Collides = true;
+            }
+          }
+        }
+      }
+      if (!Collides) {
+        BlockPtr ElseBody = If->Else;
+        If->Else = nullptr;
+        Out.push_back(std::move(Stmt));
+        for (Statement &ES : ElseBody->Statements) {
+          if (const auto *Decl =
+                  std::get_if<VariableDeclarationStatement>(&ES.Node)) {
+            for (const auto &Var : Decl->Variables) {
+              if (Var.has_value() && !Var->Name.empty()) {
+                Declared.insert(Var->Name);
+              }
+            }
+          }
+          Out.push_back(std::move(ES));
+        }
+        continue;
+      }
+    }
+    Out.push_back(std::move(Stmt));
+  }
+  Body.Statements = std::move(Out);
+}
+
+void tightenBlock(Block &Body) {
+  for (Statement &Stmt : Body.Statements) {
+    auto Visit = [&](Block &Child) { tightenBlock(Child); };
+    forEachChildBlock(Stmt, Visit);
+  }
+  while (true) {
+    BranchScopeNarrowing State;
+    scanRootBlock(Body, State);
+    std::map<std::string, std::size_t> LastUse;
+    for (auto &[Name, Paths] : State.Occurrences) {
+      for (const auto &P : Paths) {
+        if (!P.empty()) {
+          LastUse[Name] = std::max(LastUse[Name], P.front().Index);
+        }
+      }
+    }
+    bool Wrapped = false;
+    for (auto &[Name, Decls] : State.Decls) {
+      const BranchScopeNarrowing::LocalDecl *Direct = nullptr;
+      for (const auto &D : Decls) {
+        if (D.Owner == &Body) {
+          Direct = &D;
+          break;
+        }
+      }
+      if (Direct == nullptr) {
+        continue;
+      }
+      const std::size_t First = Direct->Index;
+      const auto UseIt = LastUse.find(Name);
+      const std::size_t Last =
+          std::max(First, UseIt != LastUse.end() ? UseIt->second : First);
+      if (Last + 1 >= Body.Statements.size()) {
+        continue;
+      }
+      bool Blocked = false;
+      for (auto &[OtherName, OtherDecls] : State.Decls) {
+        if (OtherName == Name) {
+          continue;
+        }
+        const auto OtherIt = LastUse.find(OtherName);
+        for (const auto &D : OtherDecls) {
+          if (D.Owner == &Body && D.Index >= First && D.Index <= Last &&
+              (OtherIt != LastUse.end() ? OtherIt->second : D.Index) >
+                  Last) {
+            Blocked = true;
+            break;
+          }
+        }
+        if (Blocked) {
+          break;
+        }
+      }
+      if (Blocked) {
+        continue;
+      }
+      Block WrappedBlock;
+      WrappedBlock.Statements.reserve(Last - First + 1);
+      for (std::size_t I = First; I <= Last; ++I) {
+        WrappedBlock.Statements.push_back(std::move(Body.Statements[I]));
+      }
+      Body.Statements.erase(Body.Statements.begin() + First,
+                            Body.Statements.begin() + Last + 1);
+      tightenBlock(WrappedBlock);
+      Body.Statements.insert(
+          Body.Statements.begin() + First,
+          makeStmt(BlockStatement{makeBlock(std::move(WrappedBlock))}));
+      Wrapped = true;
+      break;
+    }
+    if (!Wrapped) {
+      break;
+    }
+  }
+}
+
+void simplifyLocalScopes(Block &Body) {
+  removeDeadLocalDecls(Body);
+  BranchScopeNarrowing State;
+  scanRootBlock(Body, State);
+  std::size_t Count = 0;
+  for (const auto &Entry : State.Decls) {
+    Count += Entry.second.size();
+  }
+  if (Count < 8) {
+    return;
+  }
+  flattenTerminalIfElse(Body);
+  tightenBlock(Body);
+}
+
+using AllocSlotMap = std::map<std::string, unsigned>;
+
+void rewriteAllocBlock(Block &Body, const AllocSlotMap &Slots,
+                       const std::string &FrameName);
+
+void rewriteAllocExpr(ExprPtr &Expr, const AllocSlotMap &Slots,
+                      const std::string &FrameName) {
+  if (Expr == nullptr) {
+    return;
+  }
+  if (auto *Id = std::get_if<IdentifierExpr>(&Expr->Node)) {
+    auto It = Slots.find(Id->Name);
+    if (It != Slots.end()) {
+      Expr->Node = IndexAccessExpr{
+          makeExpr(IdentifierExpr{FrameName}),
+          makeExpr(LiteralExpr{std::to_string(It->second), ""})};
+    }
+    return;
+  }
+  std::visit(
+      [&](auto &Node) {
+        using T = std::decay_t<decltype(Node)>;
+        (void)Node;
+        if constexpr (std::is_same_v<T, MemberAccessExpr>) {
+          rewriteAllocExpr(Node.Base, Slots, FrameName);
+        } else if constexpr (std::is_same_v<T, IndexAccessExpr>) {
+          rewriteAllocExpr(Node.Base, Slots, FrameName);
+          rewriteAllocExpr(Node.Index, Slots, FrameName);
+        } else if constexpr (std::is_same_v<T, IndexRangeAccessExpr>) {
+          rewriteAllocExpr(Node.Base, Slots, FrameName);
+          rewriteAllocExpr(Node.Start, Slots, FrameName);
+          rewriteAllocExpr(Node.End, Slots, FrameName);
+        } else if constexpr (std::is_same_v<T, FunctionCallOptionsExpr>) {
+          rewriteAllocExpr(Node.Callee, Slots, FrameName);
+          for (NamedArgument &Arg : Node.Options) {
+            rewriteAllocExpr(Arg.Value, Slots, FrameName);
+          }
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          rewriteAllocExpr(Node.Operand, Slots, FrameName);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+          rewriteAllocExpr(Node.Left, Slots, FrameName);
+          rewriteAllocExpr(Node.Right, Slots, FrameName);
+        } else if constexpr (std::is_same_v<T, ConditionalExpr>) {
+          rewriteAllocExpr(Node.Condition, Slots, FrameName);
+          rewriteAllocExpr(Node.TrueValue, Slots, FrameName);
+          rewriteAllocExpr(Node.FalseValue, Slots, FrameName);
+        } else if constexpr (std::is_same_v<T, AssignmentExpr>) {
+          rewriteAllocExpr(Node.Left, Slots, FrameName);
+          rewriteAllocExpr(Node.Right, Slots, FrameName);
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+          rewriteAllocExpr(Node.Callee, Slots, FrameName);
+          for (ExprPtr &Arg : Node.Arguments) {
+            rewriteAllocExpr(Arg, Slots, FrameName);
+          }
+          for (NamedArgument &Arg : Node.NamedArguments) {
+            rewriteAllocExpr(Arg.Value, Slots, FrameName);
+          }
+        } else if constexpr (std::is_same_v<T, TupleExpr>) {
+          for (ExprPtr &Elem : Node.Elements) {
+            rewriteAllocExpr(Elem, Slots, FrameName);
+          }
+        } else if constexpr (std::is_same_v<T, InlineArrayExpr>) {
+          for (ExprPtr &Elem : Node.Elements) {
+            rewriteAllocExpr(Elem, Slots, FrameName);
+          }
+        }
+      },
+      Expr->Node);
+}
+
+bool rewriteAllocStmt(Statement &Stmt, const AllocSlotMap &Slots,
+                      const std::string &FrameName) {
+  if (auto *Decl = std::get_if<VariableDeclarationStatement>(&Stmt.Node)) {
+    rewriteAllocExpr(Decl->InitialValue, Slots, FrameName);
+    if (Decl->Variables.size() == 1 && Decl->Variables[0].has_value()) {
+      auto It = Slots.find(Decl->Variables[0]->Name);
+      if (It != Slots.end()) {
+        ExprPtr Init = std::move(Decl->InitialValue);
+        if (Init == nullptr) {
+          return false;
+        }
+        ExprPtr Target = makeExpr(IndexAccessExpr{
+            makeExpr(IdentifierExpr{FrameName}),
+            makeExpr(LiteralExpr{std::to_string(It->second), ""})});
+        Stmt = makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+            std::move(Target), "=", std::move(Init)})});
+      }
+    }
+    return true;
+  }
+  std::visit(
+      [&](auto &Node) {
+        using T = std::decay_t<decltype(Node)>;
+        (void)Node;
+        if constexpr (std::is_same_v<T, ReturnStatement>) {
+          rewriteAllocExpr(Node.Value, Slots, FrameName);
+        } else if constexpr (std::is_same_v<T, ExpressionStatement>) {
+          rewriteAllocExpr(Node.Value, Slots, FrameName);
+        } else if constexpr (std::is_same_v<T, RevertStatement>) {
+          rewriteAllocExpr(Node.Error, Slots, FrameName);
+          for (ExprPtr &Arg : Node.Arguments) {
+            rewriteAllocExpr(Arg, Slots, FrameName);
+          }
+        } else if constexpr (std::is_same_v<T, RequireStatement>) {
+          rewriteAllocExpr(Node.Condition, Slots, FrameName);
+          for (ExprPtr &Arg : Node.Arguments) {
+            rewriteAllocExpr(Arg, Slots, FrameName);
+          }
+        } else if constexpr (std::is_same_v<T, EmitStatement>) {
+          rewriteAllocExpr(Node.Event, Slots, FrameName);
+          for (ExprPtr &Arg : Node.Arguments) {
+            rewriteAllocExpr(Arg, Slots, FrameName);
+          }
+        } else if constexpr (std::is_same_v<T, IfStatement>) {
+          rewriteAllocExpr(Node.Condition, Slots, FrameName);
+          if (Node.Then != nullptr) {
+            rewriteAllocBlock(*Node.Then, Slots, FrameName);
+          }
+          if (Node.Else != nullptr) {
+            rewriteAllocBlock(*Node.Else, Slots, FrameName);
+          }
+        } else if constexpr (std::is_same_v<T, ForStatement>) {
+          if (Node.Init != nullptr && !rewriteAllocStmt(*Node.Init, Slots, FrameName)) {
+            Node.Init.reset();
+          }
+          rewriteAllocExpr(Node.Condition, Slots, FrameName);
+          rewriteAllocExpr(Node.Loop, Slots, FrameName);
+          if (Node.Body != nullptr && !rewriteAllocStmt(*Node.Body, Slots, FrameName)) {
+            Node.Body.reset();
+          }
+        } else if constexpr (std::is_same_v<T, WhileStatement>) {
+          rewriteAllocExpr(Node.Condition, Slots, FrameName);
+          if (Node.Body != nullptr) {
+            rewriteAllocBlock(*Node.Body, Slots, FrameName);
+          }
+        } else if constexpr (std::is_same_v<T, DoWhileStatement>) {
+          if (Node.Body != nullptr && !rewriteAllocStmt(*Node.Body, Slots, FrameName)) {
+            Node.Body.reset();
+          }
+          rewriteAllocExpr(Node.Condition, Slots, FrameName);
+        } else if constexpr (std::is_same_v<T, TryStatement>) {
+          rewriteAllocExpr(Node.ExternalCall, Slots, FrameName);
+          if (Node.Body != nullptr) {
+            rewriteAllocBlock(*Node.Body, Slots, FrameName);
+          }
+          for (TryCatchClause &Clause : Node.Catches) {
+            if (Clause.Body != nullptr) {
+              rewriteAllocBlock(*Clause.Body, Slots, FrameName);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, UncheckedBlockStatement>) {
+          if (Node.Body != nullptr) {
+            rewriteAllocBlock(*Node.Body, Slots, FrameName);
+          }
+        } else if constexpr (std::is_same_v<T, BlockStatement>) {
+          if (Node.Body != nullptr) {
+            rewriteAllocBlock(*Node.Body, Slots, FrameName);
+          }
+        }
+      },
+      Stmt.Node);
+  return true;
+}
+
+void rewriteAllocBlock(Block &Body, const AllocSlotMap &Slots,
+                       const std::string &FrameName) {
+  std::vector<Statement> Out;
+  Out.reserve(Body.Statements.size());
+  for (Statement &Stmt : Body.Statements) {
+    if (rewriteAllocStmt(Stmt, Slots, FrameName)) {
+      Out.push_back(std::move(Stmt));
+    }
+  }
+  Body.Statements = std::move(Out);
+}
+
+void packAllocLocalsIntoFrame(Block &Body,
+                              const std::vector<std::string> &AllocLocalNames,
+                              const std::set<std::string> &ReservedNames,
+                              std::size_t ParamCount) {
+  if (AllocLocalNames.size() < 3) {
+    return;
+  }
+  BranchScopeNarrowing State;
+  scanRootBlock(Body, State);
+  if (AllocLocalNames.size() == 3) {
+    std::size_t LocalCount = 0;
+    for (const auto &Entry : State.Decls) {
+      LocalCount += Entry.second.size();
+    }
+    if (LocalCount + ParamCount < 12) {
+      return;
+    }
+  }
+  std::vector<std::string> Packed;
+  std::set<std::string> Seen;
+  for (const std::string &Name : AllocLocalNames) {
+    if (!Seen.insert(Name).second) {
+      continue;
+    }
+    if (State.UnsupportedDecls.count(Name) != 0) {
+      continue;
+    }
+    auto It = State.Decls.find(Name);
+    if (It == State.Decls.end() || It->second.empty()) {
+      continue;
+    }
+    bool Ok = true;
+    for (const BranchScopeNarrowing::LocalDecl &D : It->second) {
+      if (!D.Single || D.Var.Type.Name != "uint256" ||
+          D.Var.Type.Syntax != nullptr || !D.Var.DataLocation.empty()) {
+        Ok = false;
+        break;
+      }
+    }
+    if (Ok) {
+      Packed.push_back(Name);
+    }
+  }
+  if (Packed.size() < 3) {
+    return;
+  }
+  std::string FrameName = "__mem";
+  for (unsigned I = 0;; ++I) {
+    if (I > 0) {
+      FrameName = "__mem_" + std::to_string(I - 1);
+    }
+    if (ReservedNames.count(FrameName) == 0 &&
+        State.Decls.count(FrameName) == 0 &&
+        State.Occurrences.count(FrameName) == 0) {
+      break;
+    }
+  }
+  AllocSlotMap Slots;
+  for (std::size_t I = 0; I < Packed.size(); ++I) {
+    Slots.emplace(Packed[I], static_cast<unsigned>(I));
+  }
+  rewriteAllocBlock(Body, Slots, FrameName);
+  VariableDeclaration FrameDecl{
+      TypeRef{"uint256[" + std::to_string(Packed.size()) + "]", nullptr},
+      "memory", FrameName};
+  std::size_t Pos = 0;
+  while (Pos < Body.Statements.size() &&
+         std::holds_alternative<CommentStatement>(Body.Statements[Pos].Node)) {
+    ++Pos;
+  }
+  Body.Statements.insert(
+      Body.Statements.begin() + Pos,
+      makeStmt(VariableDeclarationStatement{
+          std::vector<std::optional<VariableDeclaration>>{std::move(FrameDecl)},
+          nullptr}));
 }
 
 } // namespace
@@ -2536,6 +3238,45 @@ Block readBody(const llvm::Function &F,
   if (!AllocLocalNames.empty() && HoistedNames.size() >= 4) {
     narrowBranchLocalScopes(Result, HoistedNames);
   }
+  {
+    std::set<std::string> PackReservedNames = TempNameReserved;
+    PackReservedNames.insert(HoistedNames.begin(), HoistedNames.end());
+    for (const std::string &Name : AllocLocalNames) {
+      PackReservedNames.insert(Name);
+    }
+    if (!F.getName().empty()) {
+      PackReservedNames.insert(F.getName().str());
+    }
+    for (const llvm::Argument &Arg : F.args()) {
+      if (Arg.hasName()) {
+        PackReservedNames.insert(Arg.getName().str());
+      }
+    }
+    if (ArgumentNames != nullptr) {
+      for (const std::string &Name : *ArgumentNames) {
+        if (!Name.empty()) {
+          PackReservedNames.insert(Name);
+        }
+      }
+    }
+    if (ReturnTypes != nullptr) {
+      for (std::size_t I = 0; I < ReturnTypes->size(); ++I) {
+        PackReservedNames.insert("ret" + std::to_string(I));
+      }
+    }
+    if (StorageSlots != nullptr) {
+      for (const auto &Entry : *StorageSlots) {
+        if (!Entry.second.Name.empty()) {
+          PackReservedNames.insert(Entry.second.Name);
+        }
+      }
+    }
+    packAllocLocalsIntoFrame(
+        Result, AllocLocalNames, PackReservedNames,
+        ArgumentNames != nullptr ? ArgumentNames->size() : 0);
+  }
+  hoistEscapingBlockDecls(Result);
+  simplifyLocalScopes(Result);
 
   if (Payloads.empty()) {
     return Result;
