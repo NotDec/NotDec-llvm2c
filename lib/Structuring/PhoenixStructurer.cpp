@@ -4568,6 +4568,1389 @@ bool foldGotoDiamond(const StructuredCFG &Cfg, StructuredTree &Tree,
   return false;
 }
 
+// --- F1-c: short-circuit cascade, forward-skip and 2-exit search loop folds --
+//
+// Conditions in the shared structured model are opaque payload ids, so a
+// short-circuit `&&`/`||` cascade cannot be recomposed into one boolean
+// expression (the legacy clang CFG did that in CompoundConditionBuilder).
+// Instead these passes remove the cascade goto structurally:
+//
+//  * Forward skip: `if (c) goto L; T; L:` becomes `if (!c) { T } L:` where T is
+//    moved (not copied), so a nonlinear SESE tail is allowed when its only
+//    entry is the fallthrough from the If.
+//  * Shared-arm cascade: `if (c0) { A } else { if (c1) goto A; B }` clones the
+//    target arm A into the goto position (labels stripped) and moves B into
+//    the opposite arm of `if (c1)`.  No path executes both copies of A; the
+//    cloned arm must be acyclic, goto-free, TODO-free and bounded in size.
+//  * Two-exit search loop: `while (c) { ...; if (f) goto FOUND; ... }
+//    goto AFTER; FOUND: H; AFTER:` moves H into the break arm and drops both
+//    gotos (`break` exits to AFTER on either path).
+
+bool foldIsEmptySequence(const StructuredTree &Tree, NodeId Id,
+                         unsigned Depth = 0) {
+  if (Depth > 64) {
+    return false;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return true;
+  }
+  if (Node->Kind != StructuredNodeKind::Sequence) {
+    return false;
+  }
+  for (NodeId Child : Node->Children) {
+    if (!foldIsEmptySequence(Tree, Child, Depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether the leftmost rendered node of Id is the Label for Want.  Empty
+// Sequence wrappers are skipped; every other control node refuses the check
+// (the arm shapes handled here start directly with a Label).
+bool foldStartsWithLabel(const StructuredTree &Tree, NodeId Id, BlockId Want,
+                         unsigned Depth = 0) {
+  if (Depth > 64 || Id == InvalidNodeId || Want == InvalidBlockId) {
+    return false;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  if (Node->Kind == StructuredNodeKind::Label) {
+    return Node->Block == Want;
+  }
+  if (Node->Kind != StructuredNodeKind::Sequence) {
+    return false;
+  }
+  for (NodeId Child : Node->Children) {
+    if (foldIsEmptySequence(Tree, Child)) {
+      continue;
+    }
+    return foldStartsWithLabel(Tree, Child, Want, Depth + 1);
+  }
+  return false;
+}
+
+bool foldLeftmostLabel(const StructuredTree &Tree, NodeId Id,
+                       BlockId &Out, unsigned Depth = 0) {
+  if (Depth > 64 || Id == InvalidNodeId) {
+    return false;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  if (Node->Kind == StructuredNodeKind::Label) {
+    Out = Node->Block;
+    return Out != InvalidBlockId;
+  }
+  if (Node->Kind != StructuredNodeKind::Sequence) {
+    return false;
+  }
+  for (NodeId Child : Node->Children) {
+    if (foldIsEmptySequence(Tree, Child)) {
+      continue;
+    }
+    return foldLeftmostLabel(Tree, Child, Out, Depth + 1);
+  }
+  return false;
+}
+
+bool foldSubtreeContainsLabel(const StructuredTree &Tree, NodeId Id,
+                              BlockId Want, unsigned Depth = 0) {
+  if (Depth > 64 || Id == InvalidNodeId) {
+    return false;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  if (Node->Kind == StructuredNodeKind::Label) {
+    return Node->Block == Want;
+  }
+  for (NodeId Child : Node->Children) {
+    if (foldSubtreeContainsLabel(Tree, Child, Want, Depth + 1)) {
+      return true;
+    }
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    if (foldSubtreeContainsLabel(Tree, Case.Body, Want, Depth + 1)) {
+      return true;
+    }
+  }
+  return foldSubtreeContainsLabel(Tree, Node->Then, Want, Depth + 1) ||
+         foldSubtreeContainsLabel(Tree, Node->Else, Want, Depth + 1) ||
+         foldSubtreeContainsLabel(Tree, Node->Body, Want, Depth + 1) ||
+         foldSubtreeContainsLabel(Tree, Node->Default, Want, Depth + 1);
+}
+
+bool foldSubtreeHasTodo(const StructuredCFG &Cfg, const StructuredTree &Tree,
+                        NodeId Id, unsigned Depth = 0) {
+  if (Depth > 64 || Id == InvalidNodeId) {
+    return false;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  for (PayloadRef Ref : Node->Statements) {
+    if (Ref.isValid() && Cfg.payloadHasTodo(Ref)) {
+      return true;
+    }
+  }
+  if (Node->Condition.isValid() && Cfg.payloadHasTodo(Node->Condition)) {
+    return true;
+  }
+  for (const SwitchCase &Case : Node->Cases) {
+    if (Case.Value.isValid() && Cfg.payloadHasTodo(Case.Value)) {
+      return true;
+    }
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    if (Case.Value.isValid() && Cfg.payloadHasTodo(Case.Value)) {
+      return true;
+    }
+    if (foldSubtreeHasTodo(Cfg, Tree, Case.Body, Depth + 1)) {
+      return true;
+    }
+  }
+  for (NodeId Child : Node->Children) {
+    if (foldSubtreeHasTodo(Cfg, Tree, Child, Depth + 1)) {
+      return true;
+    }
+  }
+  return foldSubtreeHasTodo(Cfg, Tree, Node->Then, Depth + 1) ||
+         foldSubtreeHasTodo(Cfg, Tree, Node->Else, Depth + 1) ||
+         foldSubtreeHasTodo(Cfg, Tree, Node->Body, Depth + 1) ||
+         foldSubtreeHasTodo(Cfg, Tree, Node->Default, Depth + 1);
+}
+
+struct FoldCloneStats {
+  std::size_t Blocks = 0;
+  std::size_t Nodes = 0;
+  std::size_t Statements = 0;
+  bool HasSideEffect = false;
+};
+
+bool foldAnalyzeCloneCandidate(const StructuredCFG &Cfg,
+                               const StructuredTree &Tree, NodeId Id,
+                               FoldCloneStats &Stats, unsigned Depth = 0) {
+  if (Depth > 64 || Id == InvalidNodeId) {
+    return false;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  ++Stats.Nodes;
+  // Observe side effects (storage writes, external calls, emitted events,
+  // helper calls) including branch conditions and switch values.  The cascade
+  // arms are mutually exclusive at runtime, so cloning a side-effecting arm
+  // does not duplicate execution on any single path; instead callers tighten
+  // the clone budget for such arms to bound code growth.
+  for (PayloadRef Ref : Node->Statements) {
+    if (Cfg.payloadHasSideEffect(Ref)) {
+      Stats.HasSideEffect = true;
+    }
+  }
+  if (Cfg.payloadHasSideEffect(Node->Condition)) {
+    Stats.HasSideEffect = true;
+  }
+  for (const SwitchCase &Case : Node->Cases) {
+    if (Cfg.payloadHasSideEffect(Case.Value)) {
+      Stats.HasSideEffect = true;
+    }
+  }
+  switch (Node->Kind) {
+  case StructuredNodeKind::Label:
+    return true; // labels are stripped from the clone
+  case StructuredNodeKind::BasicBlock:
+    ++Stats.Blocks;
+    Stats.Statements += Node->Statements.size();
+    return true;
+  case StructuredNodeKind::Sequence:
+    for (NodeId Child : Node->Children) {
+      if (!foldAnalyzeCloneCandidate(Cfg, Tree, Child, Stats, Depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  case StructuredNodeKind::If:
+    if (!Node->Children.empty()) {
+      return false;
+    }
+    if (Node->Then != InvalidNodeId &&
+        !foldAnalyzeCloneCandidate(Cfg, Tree, Node->Then, Stats, Depth + 1)) {
+      return false;
+    }
+    if (Node->Else != InvalidNodeId &&
+        !foldAnalyzeCloneCandidate(Cfg, Tree, Node->Else, Stats, Depth + 1)) {
+      return false;
+    }
+    return true;
+  case StructuredNodeKind::Break:
+  case StructuredNodeKind::Continue:
+  case StructuredNodeKind::Return:
+  case StructuredNodeKind::Unreachable:
+    return true;
+  case StructuredNodeKind::Goto:
+  case StructuredNodeKind::While:
+  case StructuredNodeKind::DoWhile:
+  case StructuredNodeKind::InfiniteLoop:
+  case StructuredNodeKind::Switch:
+    return false;
+  }
+  return false;
+}
+
+NodeId foldCloneSubtree(StructuredTree &Tree, NodeId Id, unsigned Depth = 0) {
+  if (Depth > 64 || Id == InvalidNodeId) {
+    return InvalidNodeId;
+  }
+  StructuredNode Copy;
+  {
+    const StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr) {
+      return InvalidNodeId;
+    }
+    if (Node->Kind == StructuredNodeKind::Label) {
+      StructuredNode Empty;
+      Empty.Kind = StructuredNodeKind::Sequence;
+      return Tree.addNode(std::move(Empty));
+    }
+    Copy = *Node;
+  }
+  // Snapshot every child edge before any recursive addNode can reallocate
+  // Tree.nodes().  The Node pointer above is never dereferenced again.
+  const std::vector<NodeId> OrigChildren = Copy.Children;
+  const std::vector<StructuredSwitchCase> OrigCases = Copy.StructuredCases;
+  const NodeId OrigThen = Copy.Then;
+  const NodeId OrigElse = Copy.Else;
+  const NodeId OrigBody = Copy.Body;
+  const NodeId OrigDefault = Copy.Default;
+  Copy.Children.clear();
+  Copy.StructuredCases.clear();
+  for (NodeId Child : OrigChildren) {
+    NodeId NewChild = foldCloneSubtree(Tree, Child, Depth + 1);
+    if (NewChild == InvalidNodeId) {
+      return InvalidNodeId;
+    }
+    Copy.Children.push_back(NewChild);
+  }
+  auto CloneChild = [&](NodeId Child) -> NodeId {
+    if (Child == InvalidNodeId) {
+      return InvalidNodeId;
+    }
+    return foldCloneSubtree(Tree, Child, Depth + 1);
+  };
+  Copy.Then = CloneChild(OrigThen);
+  if (OrigThen != InvalidNodeId && Copy.Then == InvalidNodeId) {
+    return InvalidNodeId;
+  }
+  Copy.Else = CloneChild(OrigElse);
+  if (OrigElse != InvalidNodeId && Copy.Else == InvalidNodeId) {
+    return InvalidNodeId;
+  }
+  Copy.Body = CloneChild(OrigBody);
+  if (OrigBody != InvalidNodeId && Copy.Body == InvalidNodeId) {
+    return InvalidNodeId;
+  }
+  Copy.Default = CloneChild(OrigDefault);
+  if (OrigDefault != InvalidNodeId && Copy.Default == InvalidNodeId) {
+    return InvalidNodeId;
+  }
+  for (const StructuredSwitchCase &Case : OrigCases) {
+    StructuredSwitchCase ClonedCase = Case;
+    ClonedCase.Body = CloneChild(Case.Body);
+    if (Case.Body != InvalidNodeId && ClonedCase.Body == InvalidNodeId) {
+      return InvalidNodeId;
+    }
+    Copy.StructuredCases.push_back(ClonedCase);
+  }
+  return Tree.addNode(std::move(Copy));
+}
+
+bool foldEraseChild(StructuredTree &Tree, NodeId Parent, NodeId Child) {
+  if (Parent == InvalidNodeId || Child == InvalidNodeId ||
+      Parent >= Tree.nodes().size()) {
+    return false;
+  }
+  std::vector<NodeId> &Children = Tree.nodes()[Parent].Children;
+  auto It = std::find(Children.begin(), Children.end(), Child);
+  if (It == Children.end()) {
+    return false;
+  }
+  Children.erase(It);
+  return true;
+}
+
+NodeId foldBuildSequence(StructuredTree &Tree, std::vector<NodeId> Children) {
+  StructuredNode Sequence;
+  Sequence.Kind = StructuredNodeKind::Sequence;
+  Sequence.Children = std::move(Children);
+  return Tree.addNode(std::move(Sequence));
+}
+
+void foldCollectParents(const StructuredTree &Tree, NodeId Id, NodeId Parent,
+                        std::vector<NodeId> &Parents,
+                        std::vector<char> &Visited) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr || Id >= Visited.size() || Visited[Id]) {
+    return;
+  }
+  Visited[Id] = 1;
+  if (Parents.size() <= Id) {
+    Parents.resize(static_cast<std::size_t>(Id) + 1, InvalidNodeId);
+  }
+  Parents[Id] = Parent;
+  for (NodeId Child : Node->Children) {
+    foldCollectParents(Tree, Child, Id, Parents, Visited);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    foldCollectParents(Tree, Case.Body, Id, Parents, Visited);
+  }
+  foldCollectParents(Tree, Node->Then, Id, Parents, Visited);
+  foldCollectParents(Tree, Node->Else, Id, Parents, Visited);
+  foldCollectParents(Tree, Node->Body, Id, Parents, Visited);
+  foldCollectParents(Tree, Node->Default, Id, Parents, Visited);
+}
+
+void foldCollectPostOrder(const StructuredTree &Tree, NodeId Id,
+                          std::vector<NodeId> &Order,
+                          std::vector<char> &Visited, unsigned Depth = 0) {
+  if (Depth > 256 || Id == InvalidNodeId) {
+    return;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr || Id >= Visited.size() || Visited[Id]) {
+    return;
+  }
+  Visited[Id] = 1;
+  // Copy child ids before recursing in case callers append nodes later; this
+  // collector itself does not mutate the tree.
+  std::vector<NodeId> Children = Node->Children;
+  for (NodeId Child : Children) {
+    foldCollectPostOrder(Tree, Child, Order, Visited, Depth + 1);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    foldCollectPostOrder(Tree, Case.Body, Order, Visited, Depth + 1);
+  }
+  foldCollectPostOrder(Tree, Node->Then, Order, Visited, Depth + 1);
+  foldCollectPostOrder(Tree, Node->Else, Order, Visited, Depth + 1);
+  foldCollectPostOrder(Tree, Node->Body, Order, Visited, Depth + 1);
+  foldCollectPostOrder(Tree, Node->Default, Order, Visited, Depth + 1);
+  Order.push_back(Id);
+}
+
+void foldCollectLabelBlocks(const StructuredTree &Tree, NodeId Id,
+                            std::set<BlockId> &Out, unsigned Depth = 0) {
+  if (Depth > 64 || Id == InvalidNodeId) {
+    return;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  if (Node->Kind == StructuredNodeKind::Label &&
+      Node->Block != InvalidBlockId) {
+    Out.insert(Node->Block);
+  }
+  for (NodeId Child : Node->Children) {
+    foldCollectLabelBlocks(Tree, Child, Out, Depth + 1);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    foldCollectLabelBlocks(Tree, Case.Body, Out, Depth + 1);
+  }
+  foldCollectLabelBlocks(Tree, Node->Then, Out, Depth + 1);
+  foldCollectLabelBlocks(Tree, Node->Else, Out, Depth + 1);
+  foldCollectLabelBlocks(Tree, Node->Body, Out, Depth + 1);
+  foldCollectLabelBlocks(Tree, Node->Default, Out, Depth + 1);
+}
+
+std::size_t foldCountGotoTarget(const StructuredTree &Tree, NodeId Id,
+                                BlockId Want, unsigned Depth = 0) {
+  if (Depth > 256 || Id == InvalidNodeId) {
+    return 0;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return 0;
+  }
+  std::size_t Count = (Node->Kind == StructuredNodeKind::Goto &&
+                       Node->Target == Want)
+                          ? 1
+                          : 0;
+  for (NodeId Child : Node->Children) {
+    Count += foldCountGotoTarget(Tree, Child, Want, Depth + 1);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    Count += foldCountGotoTarget(Tree, Case.Body, Want, Depth + 1);
+  }
+  Count += foldCountGotoTarget(Tree, Node->Then, Want, Depth + 1);
+  Count += foldCountGotoTarget(Tree, Node->Else, Want, Depth + 1);
+  Count += foldCountGotoTarget(Tree, Node->Body, Want, Depth + 1);
+  Count += foldCountGotoTarget(Tree, Node->Default, Want, Depth + 1);
+  return Count;
+}
+
+// Forward skip: a Goto in one arm of If J whose target label renders later.
+// The whole rendered tail between J and the label is moved into the opposite
+// arm of J.  The Goto must be the last rendered node on its path so nothing
+// after it in its own arm becomes newly reachable.  Crossing an enclosing If
+// is only allowed when no nodes after that If are collected (its other arm
+// could also fall into them), and loops/switches are never crossed.
+void foldCollectGotoTargetsOutside(const StructuredTree &Tree, NodeId Id,
+                                   const std::set<NodeId> &Excluded,
+                                   std::set<BlockId> &Out, unsigned Depth = 0) {
+  if (Depth > 256 || Id == InvalidNodeId || Excluded.count(Id) != 0) {
+    return;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  if (Node->Kind == StructuredNodeKind::Goto &&
+      Node->Target != InvalidBlockId) {
+    Out.insert(Node->Target);
+  }
+  for (NodeId Child : Node->Children) {
+    foldCollectGotoTargetsOutside(Tree, Child, Excluded, Out, Depth + 1);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    foldCollectGotoTargetsOutside(Tree, Case.Body, Excluded, Out, Depth + 1);
+  }
+  foldCollectGotoTargetsOutside(Tree, Node->Then, Excluded, Out, Depth + 1);
+  foldCollectGotoTargetsOutside(Tree, Node->Else, Excluded, Out, Depth + 1);
+  foldCollectGotoTargetsOutside(Tree, Node->Body, Excluded, Out, Depth + 1);
+  foldCollectGotoTargetsOutside(Tree, Node->Default, Excluded, Out, Depth + 1);
+}
+
+bool foldForwardGoto(const StructuredCFG &Cfg, StructuredTree &Tree,
+                     NodeId RootId, NodeId GotoId,
+                     const std::vector<NodeId> &Parents) {
+  BlockId Target = InvalidBlockId;
+  {
+    const StructuredNode *GotoNode = Tree.getNode(GotoId);
+    if (GotoNode == nullptr || GotoNode->Kind != StructuredNodeKind::Goto ||
+        GotoNode->Target == InvalidBlockId) {
+      return false;
+    }
+    Target = GotoNode->Target;
+  }
+
+  NodeId Current = GotoId;
+  NodeId IfId = InvalidNodeId;
+  NodeId ArmNode = InvalidNodeId;
+  while (true) {
+    NodeId ParentId =
+        Parents.size() > Current ? Parents[Current] : InvalidNodeId;
+    if (ParentId == InvalidNodeId) {
+      return false;
+    }
+    const StructuredNode *Parent = Tree.getNode(ParentId);
+    if (Parent == nullptr) {
+      return false;
+    }
+    if (Parent->Kind == StructuredNodeKind::If) {
+      if (!Parent->Children.empty()) {
+        return false;
+      }
+      IfId = ParentId;
+      ArmNode = Current;
+      break;
+    }
+    if (Parent->Kind != StructuredNodeKind::Sequence) {
+      return false;
+    }
+    auto It = std::find(Parent->Children.begin(), Parent->Children.end(),
+                        Current);
+    if (It == Parent->Children.end()) {
+      return false;
+    }
+    for (++It; It != Parent->Children.end(); ++It) {
+      if (!foldIsEmptySequence(Tree, *It)) {
+        return false;
+      }
+    }
+    Current = ParentId;
+  }
+
+  const StructuredNode *IfNode = Tree.getNode(IfId);
+  if (IfNode == nullptr || IfNode->Children.empty() == false) {
+    return false;
+  }
+  // Leave two-arm goto diamonds to the existing foldGotoDiamond cleanup.
+  if (IfNode->Then != InvalidNodeId && IfNode->Else != InvalidNodeId) {
+    const StructuredNode *ThenNode = Tree.getNode(IfNode->Then);
+    const StructuredNode *ElseNode = Tree.getNode(IfNode->Else);
+    if (ThenNode != nullptr && ElseNode != nullptr &&
+        ThenNode->Kind == StructuredNodeKind::Goto &&
+        ElseNode->Kind == StructuredNodeKind::Goto) {
+      return false;
+    }
+  }
+  const bool ArmIsThen = IfNode->Then == ArmNode;
+  const bool ArmIsElse = IfNode->Else == ArmNode;
+  if (!ArmIsThen && !ArmIsElse) {
+    return false;
+  }
+
+  std::vector<NodeId> Tail;
+  std::vector<std::pair<NodeId, NodeId>> Removals;
+  Current = IfId;
+  bool CrossedIf = false;
+  bool Found = false;
+  while (!Found) {
+    NodeId ParentId =
+        Parents.size() > Current ? Parents[Current] : InvalidNodeId;
+    if (ParentId == InvalidNodeId) {
+      return false;
+    }
+    const StructuredNode *Parent = Tree.getNode(ParentId);
+    if (Parent == nullptr) {
+      return false;
+    }
+    if (Parent->Kind == StructuredNodeKind::Sequence) {
+      auto It = std::find(Parent->Children.begin(), Parent->Children.end(),
+                          Current);
+      if (It == Parent->Children.end()) {
+        return false;
+      }
+      for (++It; It != Parent->Children.end(); ++It) {
+        NodeId Sibling = *It;
+        if (foldIsEmptySequence(Tree, Sibling)) {
+          continue;
+        }
+        if (foldStartsWithLabel(Tree, Sibling, Target)) {
+          Found = true;
+          break;
+        }
+        if (foldSubtreeContainsLabel(Tree, Sibling, Target)) {
+          return false;
+        }
+        if (CrossedIf) {
+          return false;
+        }
+        Tail.push_back(Sibling);
+        Removals.emplace_back(ParentId, Sibling);
+      }
+      if (Found) {
+        break;
+      }
+      Current = ParentId;
+      continue;
+    }
+    if (Parent->Kind == StructuredNodeKind::If && Parent->Children.empty()) {
+      if (Parent->Then != Current && Parent->Else != Current) {
+        return false;
+      }
+      CrossedIf = true;
+      Current = ParentId;
+      continue;
+    }
+    return false;
+  }
+
+  if (!Tail.empty()) {
+    std::set<BlockId> WrappedBlocks;
+    std::set<NodeId> WrappedVisited;
+    for (NodeId TailNode : Tail) {
+      collectSubtreeBlocks(Tree, TailNode, WrappedBlocks, WrappedVisited);
+    }
+    std::set<NodeId> Excluded(Tail.begin(), Tail.end());
+    std::set<BlockId> ExternalTargets;
+    foldCollectGotoTargetsOutside(Tree, RootId, Excluded, ExternalTargets);
+    for (BlockId Block : WrappedBlocks) {
+      if (ExternalTargets.count(Block) != 0) {
+        return false;
+      }
+    }
+    const StructuredNode *IfSnapshot = Tree.getNode(IfId);
+    if (IfSnapshot == nullptr ||
+        hasExternalEntryIntoWrappedSegment(Cfg, WrappedBlocks,
+                                           IfSnapshot->Block, Target)) {
+      return false;
+    }
+  }
+
+  for (const auto &Removal : Removals) {
+    foldEraseChild(Tree, Removal.first, Removal.second);
+  }
+  if (Tail.empty()) {
+    // Remove a redundant fallthrough goto from its parent sequence directly so
+    // no empty wrapper is left behind for the trailing-exit cleanup.
+    const NodeId GotoParent =
+        Parents.size() > GotoId ? Parents[GotoId] : InvalidNodeId;
+    const StructuredNode *ParentNode = Tree.getNode(GotoParent);
+    if (ParentNode != nullptr &&
+        ParentNode->Kind == StructuredNodeKind::Sequence) {
+      foldEraseChild(Tree, GotoParent, GotoId);
+    }
+  }
+  NodeId TailSequence = InvalidNodeId;
+  if (!Tail.empty()) {
+    TailSequence = foldBuildSequence(Tree, Tail);
+  }
+  {
+    StructuredNode Empty;
+    Empty.Kind = StructuredNodeKind::Sequence;
+    Tree.nodes()[GotoId] = std::move(Empty);
+  }
+
+  const bool ArmEmpty = foldIsEmptySequence(Tree, ArmNode);
+  const NodeId OtherArm =
+      ArmIsThen ? Tree.nodes()[IfId].Else : Tree.nodes()[IfId].Then;
+  if (ArmEmpty) {
+    NodeId Combined = InvalidNodeId;
+    if (OtherArm == InvalidNodeId) {
+      Combined = TailSequence;
+    } else if (TailSequence == InvalidNodeId) {
+      Combined = OtherArm;
+    } else {
+      Combined = foldBuildSequence(Tree, {OtherArm, TailSequence});
+    }
+    StructuredNode &IfMutable = Tree.nodes()[IfId];
+    IfMutable.Then = Combined;
+    IfMutable.Else = InvalidNodeId;
+    if (ArmIsThen) {
+      IfMutable.ConditionNegated = !IfMutable.ConditionNegated;
+    }
+  } else if (TailSequence != InvalidNodeId) {
+    NodeId Combined = OtherArm == InvalidNodeId
+                          ? TailSequence
+                          : foldBuildSequence(Tree, {OtherArm, TailSequence});
+    StructuredNode &IfMutable = Tree.nodes()[IfId];
+    if (ArmIsThen) {
+      IfMutable.Else = Combined;
+    } else {
+      IfMutable.Then = Combined;
+    }
+  }
+  // If dropping the redundant goto left an armless/empty If, replace it with
+  // an empty Sequence.  The C backend's clang::IfStmt::Create rejects a null
+  // Then arm, so an empty If node must never survive cleanup.
+  {
+    StructuredNode &IfMutable = Tree.nodes()[IfId];
+    if (IfMutable.Kind == StructuredNodeKind::If &&
+        IfMutable.Children.empty() &&
+        foldIsEmptySequence(Tree, IfMutable.Then) &&
+        foldIsEmptySequence(Tree, IfMutable.Else)) {
+      StructuredNode Empty;
+      Empty.Kind = StructuredNodeKind::Sequence;
+      Tree.nodes()[IfId] = std::move(Empty);
+    }
+  }
+  return true;
+}
+
+void foldCollectNodeBlocks(const StructuredTree &Tree, NodeId Id,
+                           std::set<BlockId> &Out, unsigned Depth = 0) {
+  if (Depth > 64 || Id == InvalidNodeId) {
+    return;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  if (Node->Block != InvalidBlockId) {
+    Out.insert(Node->Block);
+  }
+  for (NodeId Child : Node->Children) {
+    foldCollectNodeBlocks(Tree, Child, Out, Depth + 1);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    foldCollectNodeBlocks(Tree, Case.Body, Out, Depth + 1);
+  }
+  foldCollectNodeBlocks(Tree, Node->Then, Out, Depth + 1);
+  foldCollectNodeBlocks(Tree, Node->Else, Out, Depth + 1);
+  foldCollectNodeBlocks(Tree, Node->Body, Out, Depth + 1);
+  foldCollectNodeBlocks(Tree, Node->Default, Out, Depth + 1);
+}
+
+// A natural loop whose exit target block was laid out *before* the loop by the
+// region fallback assembly emits `Goto Exit` after the loop even though Exit is
+// a preceding sibling.  Move the exit block range to after the loop and drop
+// the goto so the loop falls into its exit; this also fixes the rendered order
+// (the fallthrough into the region now enters the loop header, matching the
+// CFG, instead of entering the exit block first).
+bool foldBackwardLoopExitGoto(const StructuredCFG &Cfg, StructuredTree &Tree,
+                              NodeId RootId, NodeId GotoId,
+                              const std::vector<NodeId> &Parents) {
+  BlockId Target = InvalidBlockId;
+  {
+    const StructuredNode *GotoNode = Tree.getNode(GotoId);
+    if (GotoNode == nullptr || GotoNode->Kind != StructuredNodeKind::Goto ||
+        GotoNode->Target == InvalidBlockId) {
+      return false;
+    }
+    Target = GotoNode->Target;
+  }
+  const NodeId P1 = Parents.size() > GotoId ? Parents[GotoId] : InvalidNodeId;
+  if (P1 == InvalidNodeId) {
+    return false;
+  }
+  {
+    const StructuredNode *P1Node = Tree.getNode(P1);
+    if (P1Node == nullptr || P1Node->Kind != StructuredNodeKind::Sequence) {
+      return false;
+    }
+    NodeId LastNonEmpty = InvalidNodeId;
+    for (NodeId Child : P1Node->Children) {
+      if (!foldIsEmptySequence(Tree, Child)) {
+        LastNonEmpty = Child;
+      }
+    }
+    if (LastNonEmpty != GotoId) {
+      return false;
+    }
+  }
+  const NodeId SeqParent =
+      Parents.size() > P1 ? Parents[P1] : InvalidNodeId;
+  if (SeqParent == InvalidNodeId) {
+    return false;
+  }
+  std::size_t P1Index = static_cast<std::size_t>(-1);
+  {
+    const StructuredNode *ParentNode = Tree.getNode(SeqParent);
+    if (ParentNode == nullptr ||
+        ParentNode->Kind != StructuredNodeKind::Sequence) {
+      return false;
+    }
+    auto It = std::find(ParentNode->Children.begin(),
+                        ParentNode->Children.end(), P1);
+    if (It == ParentNode->Children.end()) {
+      return false;
+    }
+    P1Index = static_cast<std::size_t>(
+        std::distance(ParentNode->Children.begin(), It));
+  }
+  if (P1Index == 0) {
+    return false;
+  }
+  // Find the range of siblings before P1 that starts with the exit label.
+  std::size_t StartIndex = static_cast<std::size_t>(-1);
+  {
+    const StructuredNode *ParentNode = Tree.getNode(SeqParent);
+    for (std::size_t I = P1Index; I-- > 0;) {
+      NodeId Sibling = ParentNode->Children[I];
+      if (foldIsEmptySequence(Tree, Sibling)) {
+        continue;
+      }
+      if (foldStartsWithLabel(Tree, Sibling, Target)) {
+        StartIndex = I;
+        break;
+      }
+      if (foldSubtreeContainsLabel(Tree, Sibling, Target)) {
+        return false;
+      }
+    }
+  }
+  if (StartIndex == static_cast<std::size_t>(-1)) {
+    return false;
+  }
+  // The moved range must end in an unconditional transfer so that the
+  // following siblings remain unreachable exactly as before.
+  NodeId RangeLast = InvalidNodeId;
+  {
+    const StructuredNode *ParentNode = Tree.getNode(SeqParent);
+    for (std::size_t I = StartIndex; I < P1Index; ++I) {
+      if (!foldIsEmptySequence(Tree, ParentNode->Children[I])) {
+        RangeLast = ParentNode->Children[I];
+      }
+    }
+  }
+  if (RangeLast == InvalidNodeId ||
+      !endsWithUnconditionalRenderedTransfer(Tree, RangeLast)) {
+    return false;
+  }
+  // If a non-empty sibling renders before the moved range, it must end in an
+  // unconditional transfer; otherwise it could fall through into the old exit
+  // range and would now fall into P1 instead.
+  if (StartIndex > 0) {
+    NodeId PrevNonEmpty = InvalidNodeId;
+    const StructuredNode *ParentNode = Tree.getNode(SeqParent);
+    for (std::size_t I = StartIndex; I-- > 0;) {
+      NodeId Sibling = ParentNode->Children[I];
+      if (foldIsEmptySequence(Tree, Sibling)) {
+        continue;
+      }
+      PrevNonEmpty = Sibling;
+      break;
+    }
+    if (PrevNonEmpty != InvalidNodeId &&
+        !endsWithUnconditionalRenderedTransfer(Tree, PrevNonEmpty)) {
+      return false;
+    }
+  }
+  // Every block in the moved exit range (not only the range's first block)
+  // must be reachable only from inside P1 or from within the range itself;
+  // otherwise moving the range after P1 would change which path reaches an
+  // interior block.
+  std::set<BlockId> RangeBlocks;
+  {
+    const StructuredNode *ParentNode = Tree.getNode(SeqParent);
+    for (std::size_t I = StartIndex; I < P1Index; ++I) {
+      foldCollectNodeBlocks(Tree, ParentNode->Children[I], RangeBlocks);
+    }
+  }
+  std::set<BlockId> P1Blocks;
+  foldCollectNodeBlocks(Tree, P1, P1Blocks);
+  for (BlockId Block : RangeBlocks) {
+    const std::vector<BlockId> Predecessors = Cfg.predecessorsOf(Block);
+    if (Predecessors.empty()) {
+      return false;
+    }
+    for (BlockId Pred : Predecessors) {
+      if (P1Blocks.count(Pred) == 0 && RangeBlocks.count(Pred) == 0) {
+        return false;
+      }
+    }
+  }
+  if (foldCountGotoTarget(Tree, RootId, Target) != 1) {
+    return false;
+  }
+
+  foldEraseChild(Tree, P1, GotoId);
+  std::vector<NodeId> OldChildren = Tree.nodes()[SeqParent].Children;
+  std::vector<NodeId> NewChildren;
+  NewChildren.reserve(OldChildren.size());
+  for (std::size_t I = 0; I < StartIndex; ++I) {
+    NewChildren.push_back(OldChildren[I]);
+  }
+  NewChildren.push_back(P1);
+  for (std::size_t I = StartIndex; I < P1Index; ++I) {
+    NewChildren.push_back(OldChildren[I]);
+  }
+  for (std::size_t I = P1Index + 1; I < OldChildren.size(); ++I) {
+    NewChildren.push_back(OldChildren[I]);
+  }
+  Tree.nodes()[SeqParent].Children = std::move(NewChildren);
+  return true;
+}
+
+// Shared-arm cascade: If I's arm T starts with Label Target and the goto in
+// the opposite arm jumps back to that target, duplicate T into the goto arm
+// (labels stripped) and move the rest of that arm after an inner If J into
+// J's opposite arm.
+bool foldCascadeGoto(const StructuredCFG &Cfg, StructuredTree &Tree,
+                     NodeId GotoId, const std::vector<NodeId> &Parents) {
+  BlockId Target = InvalidBlockId;
+  {
+    const StructuredNode *GotoNode = Tree.getNode(GotoId);
+    if (GotoNode == nullptr || GotoNode->Kind != StructuredNodeKind::Goto ||
+        GotoNode->Target == InvalidBlockId) {
+      return false;
+    }
+    Target = GotoNode->Target;
+  }
+
+  // Find the innermost If J containing the goto, with only Sequences between.
+  NodeId Current = GotoId;
+  NodeId IfJId = InvalidNodeId;
+  NodeId ArmNodeJ = InvalidNodeId;
+  while (true) {
+    NodeId ParentId =
+        Parents.size() > Current ? Parents[Current] : InvalidNodeId;
+    if (ParentId == InvalidNodeId) {
+      return false;
+    }
+    const StructuredNode *Parent = Tree.getNode(ParentId);
+    if (Parent == nullptr) {
+      return false;
+    }
+    if (Parent->Kind == StructuredNodeKind::If) {
+      if (!Parent->Children.empty()) {
+        return false;
+      }
+      IfJId = ParentId;
+      ArmNodeJ = Current;
+      break;
+    }
+    if (Parent->Kind != StructuredNodeKind::Sequence) {
+      return false;
+    }
+    auto It = std::find(Parent->Children.begin(), Parent->Children.end(),
+                        Current);
+    if (It == Parent->Children.end()) {
+      return false;
+    }
+    for (++It; It != Parent->Children.end(); ++It) {
+      if (!foldIsEmptySequence(Tree, *It)) {
+        return false;
+      }
+    }
+    Current = ParentId;
+  }
+
+  bool ArmIsThenAtJ = false;
+  NodeId JOtherArm = InvalidNodeId;
+  {
+    const StructuredNode *IfJ = Tree.getNode(IfJId);
+    if (IfJ == nullptr) {
+      return false;
+    }
+    if (IfJ->Then == ArmNodeJ) {
+      ArmIsThenAtJ = true;
+      JOtherArm = IfJ->Else;
+    } else if (IfJ->Else == ArmNodeJ) {
+      ArmIsThenAtJ = false;
+      JOtherArm = IfJ->Then;
+    } else {
+      return false;
+    }
+  }
+
+  // Find ancestor If I whose opposite arm starts with Label Target, collecting
+  // siblings after J on the way (these form the suffix to move into J's other
+  // arm).  J itself may be I (goto targets the sibling arm of the same If).
+  NodeId TargetArm = InvalidNodeId;
+  std::vector<NodeId> SuffixAbove;
+  std::vector<std::pair<NodeId, NodeId>> Removals;
+  bool CrossedIf = false;
+  if (JOtherArm != InvalidNodeId &&
+      foldStartsWithLabel(Tree, JOtherArm, Target)) {
+    TargetArm = JOtherArm;
+  } else {
+    NodeId ArmCurrent = IfJId;
+    while (true) {
+      NodeId ParentId =
+          Parents.size() > ArmCurrent ? Parents[ArmCurrent] : InvalidNodeId;
+      if (ParentId == InvalidNodeId) {
+        return false;
+      }
+      const StructuredNode *Parent = Tree.getNode(ParentId);
+      if (Parent == nullptr) {
+        return false;
+      }
+      if (Parent->Kind == StructuredNodeKind::Sequence) {
+        auto It = std::find(Parent->Children.begin(), Parent->Children.end(),
+                            ArmCurrent);
+        if (It == Parent->Children.end()) {
+          return false;
+        }
+        for (++It; It != Parent->Children.end(); ++It) {
+          if (foldIsEmptySequence(Tree, *It)) {
+            continue;
+          }
+          if (CrossedIf) {
+            return false;
+          }
+          SuffixAbove.push_back(*It);
+          Removals.emplace_back(ParentId, *It);
+        }
+        ArmCurrent = ParentId;
+        continue;
+      }
+      if (Parent->Kind == StructuredNodeKind::If && Parent->Children.empty()) {
+        if (Parent->Then != ArmCurrent && Parent->Else != ArmCurrent) {
+          return false;
+        }
+        NodeId Other = Parent->Then == ArmCurrent ? Parent->Else
+                                                  : Parent->Then;
+        if (Other != InvalidNodeId &&
+            foldStartsWithLabel(Tree, Other, Target)) {
+          TargetArm = Other;
+          break;
+        }
+        // An intermediate If above J does not block the search as long as no
+        // suffix nodes are collected after it; its other arm would otherwise
+        // fall into those nodes too.
+        CrossedIf = true;
+        ArmCurrent = ParentId;
+        continue;
+      }
+      return false;
+    }
+  }
+
+  // Validate the arm that will be duplicated.
+  if (foldSubtreeHasTodo(Cfg, Tree, TargetArm)) {
+    return false;
+  }
+  FoldCloneStats Stats;
+  if (!foldAnalyzeCloneCandidate(Cfg, Tree, TargetArm, Stats) ||
+      Stats.Blocks == 0 || Stats.Blocks > 12 || Stats.Nodes > 160 ||
+      Stats.Statements > 160) {
+    return false;
+  }
+  // The cloned target arm and the goto arm execute on mutually exclusive paths,
+  // so side-effecting payloads (storage writes, calls, events) are not
+  // executed twice on any single run.  Still, keep side-effecting clones on a
+  // materially tighter budget than the general 12/160/160 clone cap to bound
+  // code growth and limit the blast radius of shared-arm duplication.  On
+  // pattern-103 the legitimate side-effecting cascade arms reach up to 10
+  // blocks / 37 statements / 39 nodes, so anything beyond the caps below is
+  // rejected instead of being duplicated.
+  if (Stats.HasSideEffect &&
+      (Stats.Blocks > 10 || Stats.Statements > 40 || Stats.Nodes > 48)) {
+    return false;
+  }
+
+  NodeId CloneRoot = foldCloneSubtree(Tree, TargetArm);
+  if (CloneRoot == InvalidNodeId) {
+    return false;
+  }
+  for (const auto &Removal : Removals) {
+    foldEraseChild(Tree, Removal.first, Removal.second);
+  }
+  {
+    StructuredNode Cloned = Tree.nodes()[CloneRoot];
+    Tree.nodes()[GotoId] = std::move(Cloned);
+    StructuredNode Empty;
+    Empty.Kind = StructuredNodeKind::Sequence;
+    Tree.nodes()[CloneRoot] = std::move(Empty);
+  }
+  if (!SuffixAbove.empty()) {
+    NodeId SuffixSequence = foldBuildSequence(Tree, SuffixAbove);
+    const NodeId JOther =
+        ArmIsThenAtJ ? Tree.nodes()[IfJId].Else : Tree.nodes()[IfJId].Then;
+    NodeId Combined = JOther == InvalidNodeId
+                          ? SuffixSequence
+                          : foldBuildSequence(Tree, {JOther, SuffixSequence});
+    StructuredNode &IfJ = Tree.nodes()[IfJId];
+    if (ArmIsThenAtJ) {
+      IfJ.Else = Combined;
+    } else {
+      IfJ.Then = Combined;
+    }
+  }
+  return true;
+}
+
+bool foldCollectLoopGotos(const StructuredTree &Tree, NodeId Id,
+                          BlockId Want, std::vector<NodeId> &Out,
+                          unsigned Depth = 0) {
+  if (Depth > 64) {
+    return false;
+  }
+  if (Id == InvalidNodeId) {
+    return true;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  if (Node->Kind == StructuredNodeKind::Goto) {
+    if (Node->Target == Want) {
+      Out.push_back(Id);
+    }
+    return true;
+  }
+  if (Node->Kind == StructuredNodeKind::While ||
+      Node->Kind == StructuredNodeKind::DoWhile ||
+      Node->Kind == StructuredNodeKind::InfiniteLoop ||
+      Node->Kind == StructuredNodeKind::Switch) {
+    // A goto inside a nested loop/switch cannot be turned into a break of
+    // the outer loop.
+    return false;
+  }
+  for (NodeId Child : Node->Children) {
+    if (!foldCollectLoopGotos(Tree, Child, Want, Out, Depth + 1)) {
+      return false;
+    }
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    if (!foldCollectLoopGotos(Tree, Case.Body, Want, Out, Depth + 1)) {
+      return false;
+    }
+  }
+  if (!foldCollectLoopGotos(Tree, Node->Then, Want, Out, Depth + 1) ||
+      !foldCollectLoopGotos(Tree, Node->Else, Want, Out, Depth + 1) ||
+      !foldCollectLoopGotos(Tree, Node->Body, Want, Out, Depth + 1) ||
+      !foldCollectLoopGotos(Tree, Node->Default, Want, Out, Depth + 1)) {
+    return false;
+  }
+  return true;
+}
+
+bool foldHandlerHasUnsafeTransfer(const StructuredTree &Tree, NodeId Id,
+                                  unsigned InnerScopeDepth = 0,
+                                  unsigned Depth = 0) {
+  if (Depth > 64 || Id == InvalidNodeId) {
+    return false;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  switch (Node->Kind) {
+  case StructuredNodeKind::Goto:
+    return true;
+  case StructuredNodeKind::Break:
+  case StructuredNodeKind::Continue:
+    return InnerScopeDepth == 0;
+  case StructuredNodeKind::While:
+  case StructuredNodeKind::DoWhile:
+  case StructuredNodeKind::InfiniteLoop: {
+    for (NodeId Child : Node->Children) {
+      if (foldHandlerHasUnsafeTransfer(Tree, Child, InnerScopeDepth + 1,
+                                       Depth + 1)) {
+        return true;
+      }
+    }
+    for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+      if (foldHandlerHasUnsafeTransfer(Tree, Case.Body, InnerScopeDepth + 1,
+                                       Depth + 1)) {
+        return true;
+      }
+    }
+    return foldHandlerHasUnsafeTransfer(Tree, Node->Then,
+                                        InnerScopeDepth + 1, Depth + 1) ||
+           foldHandlerHasUnsafeTransfer(Tree, Node->Else,
+                                        InnerScopeDepth + 1, Depth + 1) ||
+           foldHandlerHasUnsafeTransfer(Tree, Node->Body,
+                                        InnerScopeDepth + 1, Depth + 1) ||
+           foldHandlerHasUnsafeTransfer(Tree, Node->Default,
+                                        InnerScopeDepth + 1, Depth + 1);
+  }
+  case StructuredNodeKind::Switch:
+  default:
+    break;
+  }
+  for (NodeId Child : Node->Children) {
+    if (foldHandlerHasUnsafeTransfer(Tree, Child, InnerScopeDepth,
+                                     Depth + 1)) {
+      return true;
+    }
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    if (foldHandlerHasUnsafeTransfer(Tree, Case.Body, InnerScopeDepth,
+                                     Depth + 1)) {
+      return true;
+    }
+  }
+  return foldHandlerHasUnsafeTransfer(Tree, Node->Then, InnerScopeDepth,
+                                      Depth + 1) ||
+         foldHandlerHasUnsafeTransfer(Tree, Node->Else, InnerScopeDepth,
+                                      Depth + 1) ||
+         foldHandlerHasUnsafeTransfer(Tree, Node->Body, InnerScopeDepth,
+                                      Depth + 1) ||
+         foldHandlerHasUnsafeTransfer(Tree, Node->Default, InnerScopeDepth,
+                                      Depth + 1);
+}
+
+// Two-exit search loop:
+//   while (c) { ... if (f) goto FOUND; ... }
+//   goto AFTER;        // natural loop exit skips the found handler
+//   FOUND: H;
+//   AFTER: ...
+// becomes
+//   while (c) { ... if (f) { H; break; } ... }
+//   AFTER: ...
+// Both paths leave the loop to AFTER.
+bool foldTwoExitSearchLoop(const StructuredCFG &Cfg, StructuredTree &Tree,
+                           NodeId RootId, NodeId LoopId,
+                           const std::vector<NodeId> &Parents) {
+  (void)Cfg;
+  BlockId ExhaustTarget = InvalidBlockId;
+  NodeId PostGotoId = InvalidNodeId;
+  {
+    const StructuredNode *Loop = Tree.getNode(LoopId);
+    if (Loop == nullptr ||
+        (Loop->Kind != StructuredNodeKind::While &&
+         Loop->Kind != StructuredNodeKind::InfiniteLoop) ||
+        Loop->Body == InvalidNodeId) {
+      return false;
+    }
+    NodeId ParentId =
+        Parents.size() > LoopId ? Parents[LoopId] : InvalidNodeId;
+    if (ParentId == InvalidNodeId) {
+      return false;
+    }
+    const StructuredNode *Parent = Tree.getNode(ParentId);
+    if (Parent == nullptr || Parent->Kind != StructuredNodeKind::Sequence) {
+      return false;
+    }
+    auto It = std::find(Parent->Children.begin(), Parent->Children.end(),
+                        LoopId);
+    if (It == Parent->Children.end()) {
+      return false;
+    }
+    ++It;
+    while (It != Parent->Children.end() &&
+           foldIsEmptySequence(Tree, *It)) {
+      ++It;
+    }
+    if (It == Parent->Children.end()) {
+      return false;
+    }
+    PostGotoId = *It;
+    const StructuredNode *PostGoto = Tree.getNode(PostGotoId);
+    if (PostGoto == nullptr ||
+        PostGoto->Kind != StructuredNodeKind::Goto ||
+        PostGoto->Target == InvalidBlockId) {
+      return false;
+    }
+    ExhaustTarget = PostGoto->Target;
+  }
+
+  // Collect the found handler between the post-loop goto and the label it
+  // targets.  Only Sequences may be crossed here.
+  std::vector<NodeId> Handler;
+  std::vector<std::pair<NodeId, NodeId>> Removals;
+  NodeId Current = PostGotoId;
+  bool Found = false;
+  while (!Found) {
+    NodeId ParentId =
+        Parents.size() > Current ? Parents[Current] : InvalidNodeId;
+    if (ParentId == InvalidNodeId) {
+      return false;
+    }
+    const StructuredNode *Parent = Tree.getNode(ParentId);
+    if (Parent == nullptr || Parent->Kind != StructuredNodeKind::Sequence) {
+      return false;
+    }
+    auto It = std::find(Parent->Children.begin(), Parent->Children.end(),
+                        Current);
+    if (It == Parent->Children.end()) {
+      return false;
+    }
+    for (++It; It != Parent->Children.end(); ++It) {
+      NodeId Sibling = *It;
+      if (foldIsEmptySequence(Tree, Sibling)) {
+        continue;
+      }
+      if (foldStartsWithLabel(Tree, Sibling, ExhaustTarget)) {
+        Found = true;
+        break;
+      }
+      if (foldSubtreeContainsLabel(Tree, Sibling, ExhaustTarget)) {
+        return false;
+      }
+      Handler.push_back(Sibling);
+      Removals.emplace_back(ParentId, Sibling);
+    }
+    if (Found) {
+      break;
+    }
+    Current = ParentId;
+  }
+  if (Handler.empty()) {
+    return false;
+  }
+  BlockId FoundTarget = InvalidBlockId;
+  if (!foldLeftmostLabel(Tree, Handler.front(), FoundTarget)) {
+    return false;
+  }
+
+  const NodeId LoopBody =
+      Tree.getNode(LoopId) == nullptr ? InvalidNodeId : Tree.getNode(LoopId)->Body;
+  std::vector<NodeId> FoundGotos;
+  if (!foldCollectLoopGotos(Tree, LoopBody, FoundTarget, FoundGotos) ||
+      FoundGotos.size() != 1) {
+    return false;
+  }
+  const NodeId GotoId = FoundGotos.front();
+  for (NodeId HandlerNode : Handler) {
+    if (foldHandlerHasUnsafeTransfer(Tree, HandlerNode)) {
+      return false;
+    }
+  }
+  std::set<BlockId> HandlerLabels;
+  for (NodeId HandlerNode : Handler) {
+    foldCollectLabelBlocks(Tree, HandlerNode, HandlerLabels);
+  }
+  for (BlockId Label : HandlerLabels) {
+    const std::size_t Expected = Label == FoundTarget ? 1 : 0;
+    if (foldCountGotoTarget(Tree, RootId, Label) != Expected) {
+      return false;
+    }
+  }
+
+  // Transform: drop the post-loop goto, move the handler into the loop's
+  // found arm before a break.
+  NodeId LoopParentId =
+      Parents.size() > LoopId ? Parents[LoopId] : InvalidNodeId;
+  foldEraseChild(Tree, LoopParentId, PostGotoId);
+  for (const auto &Removal : Removals) {
+    foldEraseChild(Tree, Removal.first, Removal.second);
+  }
+  StructuredNode BreakNode;
+  BreakNode.Kind = StructuredNodeKind::Break;
+  NodeId BreakId = Tree.addNode(std::move(BreakNode));
+  std::vector<NodeId> Children = Handler;
+  Children.push_back(BreakId);
+  StructuredNode HandlerSequence;
+  HandlerSequence.Kind = StructuredNodeKind::Sequence;
+  HandlerSequence.Children = std::move(Children);
+  Tree.nodes()[GotoId] = std::move(HandlerSequence);
+  return true;
+}
+
+bool foldShortCircuitAndLoopGotos(const StructuredCFG &Cfg,
+                                  StructuredTree &Tree, NodeId RootId) {
+  if (RootId == InvalidNodeId || Tree.getNode(RootId) == nullptr) {
+    return false;
+  }
+  bool AnyChanged = false;
+  constexpr unsigned MaxRounds = 1024;
+  for (unsigned Round = 0; Round < MaxRounds; ++Round) {
+    std::vector<NodeId> Parents;
+    std::vector<char> ParentVisited(Tree.nodes().size(), 0);
+    foldCollectParents(Tree, RootId, InvalidNodeId, Parents, ParentVisited);
+    std::vector<NodeId> Order;
+    std::vector<char> OrderVisited(Tree.nodes().size(), 0);
+    foldCollectPostOrder(Tree, RootId, Order, OrderVisited);
+    bool Changed = false;
+    for (NodeId Id : Order) {
+      const StructuredNode *Node = Tree.getNode(Id);
+      if (Node == nullptr) {
+        continue;
+      }
+      if (Node->Kind == StructuredNodeKind::Goto) {
+        const BlockId Target = Node->Target;
+        // Forward skip first: it never duplicates code.
+        bool Folded = foldForwardGoto(Cfg, Tree, RootId, Id, Parents);
+        if (Folded && structDebugEnabled()) {
+          llvm::errs() << "[struct-fold] forward goto=" << Id
+                       << " target=" << Target << "\n";
+        }
+        if (!Folded) {
+          Folded = foldBackwardLoopExitGoto(Cfg, Tree, RootId, Id, Parents);
+          if (Folded && structDebugEnabled()) {
+            llvm::errs() << "[struct-fold] loop-exit goto=" << Id
+                         << " target=" << Target << "\n";
+          }
+        }
+        if (!Folded) {
+          Folded = foldCascadeGoto(Cfg, Tree, Id, Parents);
+          if (Folded && structDebugEnabled()) {
+            llvm::errs() << "[struct-fold] cascade goto=" << Id
+                         << " target=" << Target << "\n";
+          }
+        }
+        if (Folded) {
+          Changed = true;
+          break;
+        }
+      } else if (Node->Kind == StructuredNodeKind::While ||
+                 Node->Kind == StructuredNodeKind::InfiniteLoop) {
+        if (foldTwoExitSearchLoop(Cfg, Tree, RootId, Id, Parents)) {
+          Changed = true;
+          break;
+        }
+      }
+    }
+    if (!Changed) {
+      break;
+    }
+    AnyChanged = true;
+  }
+  return AnyChanged;
+}
+
+NodeId finishRootGotoFolds(const StructuredCFG &Cfg, StructuredTree &Tree,
+                           NodeId RootId) {
+  if (foldShortCircuitAndLoopGotos(Cfg, Tree, RootId) &&
+      structDebugEnabled()) {
+    llvm::errs() << "[struct-fold] final goto folds applied root=" << RootId
+                 << "\n";
+  }
+  return RootId;
+}
+
 void cleanupStructuredGotosImpl(const StructuredCFG &Cfg, StructuredTree &Tree,
                                 NodeId RootId, NodeId Id,
                                 const std::set<BlockId> &GlobalTargetedLabels) {
@@ -4635,6 +6018,10 @@ void cleanupStructuredGotos(const StructuredCFG &Cfg, StructuredTree &Tree,
         }
       }
     }
+  }
+  const bool FoldChanged = foldShortCircuitAndLoopGotos(Cfg, Tree, Id);
+  if (FoldChanged && structDebugEnabled()) {
+    llvm::errs() << "[struct-fold] goto folds applied root=" << Id << "\n";
   }
   cleanupStructuredGotosImpl(Cfg, Tree, Id, Id, GlobalTargetedLabels);
   NodeId NormalizedRoot =
@@ -7246,6 +8633,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
         RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
                                              /*AllowOuterPrefixHoist=*/false);
         RootId = inlineLoopSwitchArmGotos(Cfg, Tree, RootId);
+        RootId = finishRootGotoFolds(Cfg, Tree, RootId);
       }
       return RootId;
     }
@@ -7289,6 +8677,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
     RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
                                          /*AllowOuterPrefixHoist=*/false);
     RootId = inlineLoopSwitchArmGotos(Cfg, Tree, RootId);
+    RootId = finishRootGotoFolds(Cfg, Tree, RootId);
   }
   return RootId;
 }
@@ -7378,6 +8767,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
         RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
                                              /*AllowOuterPrefixHoist=*/true);
         RootId = inlineLoopSwitchArmGotos(Cfg, Tree, RootId);
+        RootId = finishRootGotoFolds(Cfg, Tree, RootId);
       }
       return RootId;
     }
@@ -7452,6 +8842,7 @@ NodeId PhoenixStructurer::structureRegion(const StructuredCFG &Cfg,
     RootId = finalizeRootLoopSwitchLatch(Cfg, Tree, RootId,
                                          /*AllowOuterPrefixHoist=*/true);
     RootId = inlineLoopSwitchArmGotos(Cfg, Tree, RootId);
+    RootId = finishRootGotoFolds(Cfg, Tree, RootId);
   }
   return RootId;
 }
