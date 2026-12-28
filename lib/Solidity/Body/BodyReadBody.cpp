@@ -1,6 +1,332 @@
 #include "BodyBuilderInternal.h"
 
+#include <llvm/ADT/DenseMap.h>
+
 namespace notdec::backend::solidity::detail {
+
+namespace {
+
+bool isExternalCallNeedingProtection(const llvm::CallBase &Call) {
+  if (Call.getType()->isVoidTy()) {
+    return false;
+  }
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef Name = Callee->getName();
+  return Name == "evm_call" || Name == "evm_callcode" ||
+         Name == "evm_delegatecall" || Name == "evm_staticcall" ||
+         Name == "evm_create" || Name == "evm_create2";
+}
+
+bool isEvmRevertCall(const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  return Callee != nullptr && Callee->getName() == "evm_revert";
+}
+
+bool isDroppedStoreSoleUser(const llvm::CallBase &Call) {
+  if (Call.use_empty()) {
+    return false;
+  }
+  const llvm::Instruction *UseInst = finalUseThroughSingleUseCasts(Call);
+  if (UseInst == nullptr) {
+    return false;
+  }
+  const auto *Store = llvm::dyn_cast<llvm::StoreInst>(UseInst);
+  if (Store == nullptr) {
+    return false;
+  }
+  return demotedSlotName(Store->getPointerOperand()) == nullptr;
+}
+
+bool externalCallHasInterveningSideEffect(const llvm::Instruction &Inst,
+                                          const llvm::Instruction &UseInst) {
+  if (UseInst.getParent() != Inst.getParent()) {
+    return true;
+  }
+  if (&Inst == &UseInst || !Inst.comesBefore(&UseInst)) {
+    return true;
+  }
+  for (const llvm::Instruction *Cur = Inst.getNextNode();
+       Cur != nullptr && Cur != &UseInst; Cur = Cur->getNextNode()) {
+    if (llvm::isa<llvm::StoreInst>(Cur)) {
+      return true;
+    }
+    const auto *Call = llvm::dyn_cast<llvm::CallBase>(Cur);
+    if (Call == nullptr) {
+      continue;
+    }
+    if (isSideEffectingEvmIntrinsic(*Call) ||
+        isStateReadIntrinsic(*Call) ||
+        isStorageMutatingInstruction(*Cur) ||
+        isRenderedHelperCall(*Call)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A side-effecting call can stay folded into an expression only while the
+// whole chain of users from the call to the final rendered consumer is linear:
+// one single-use instruction after another, in the defining block, with no
+// side effect in between, and ending in a real consumer (a terminator, a
+// demoted-slot assignment or an explicitly emitted call statement).  A shared
+// condition (e.g. one comparison reused by two branches) would otherwise
+// re-expand the call expression and execute it more than once.  Be
+// conservative: any other consumer (notably evm_return/evm_revert/evm_log*
+// which may drop its payload) forces materialization so the call still executes
+// exactly once at its definition point.
+bool isExternalCallInlineSafe(const llvm::CallBase &Call,
+                              const MaterializedValueMap &Materialized) {
+  if (Call.use_empty()) {
+    return true;
+  }
+  if (Materialized.count(&Call) != 0) {
+    return true;
+  }
+  auto IsDroppedConsumer = [](const llvm::CallBase &Consumer) {
+    const llvm::Function *Callee = Consumer.getCalledFunction();
+    if (Callee != nullptr) {
+      llvm::StringRef Name = Callee->getName();
+      if (Name == "evm_return" || Name == "evm_revert" ||
+          Name == "evm_log0" || Name == "evm_log1" ||
+          Name == "evm_log2" || Name == "evm_log3" ||
+          Name == "evm_log4") {
+        return true;
+      }
+    }
+    return getStringMetadata(Consumer, "notdec.solidity.revert").has_value() ||
+           getStringMetadata(Consumer, "notdec.solidity.event").has_value();
+  };
+  const llvm::Instruction *Current = &Call;
+  llvm::SmallPtrSet<const llvm::Instruction *, 8> Visited;
+  while (true) {
+    if (!Visited.insert(Current).second) {
+      return false;
+    }
+    if (Current != &Call && Materialized.count(Current) != 0) {
+      return true;
+    }
+    if (!Current->hasOneUse()) {
+      return false;
+    }
+    const llvm::User *User = *Current->user_begin();
+    const auto *UserInst = llvm::dyn_cast<llvm::Instruction>(User);
+    if (UserInst == nullptr) {
+      return false;
+    }
+    if (UserInst->getParent() != Call.getParent()) {
+      return false;
+    }
+    if (!Current->comesBefore(UserInst)) {
+      return false;
+    }
+    if (externalCallHasInterveningSideEffect(*Current, *UserInst)) {
+      return false;
+    }
+    if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(UserInst)) {
+      return demotedSlotName(Store->getPointerOperand()) != nullptr;
+    }
+    if (UserInst->isTerminator()) {
+      return llvm::isa<llvm::BranchInst>(UserInst) ||
+             llvm::isa<llvm::ReturnInst>(UserInst);
+    }
+    if (const auto *UserCall = llvm::dyn_cast<llvm::CallBase>(UserInst)) {
+      if (IsDroppedConsumer(*UserCall)) {
+        return false;
+      }
+      if (UserInst->getType()->isVoidTy()) {
+        const llvm::Function *Callee = UserCall->getCalledFunction();
+        const llvm::StringRef Name =
+            Callee == nullptr ? llvm::StringRef() : Callee->getName();
+        if (Name == "evm_sstore" || Name == "evm.storage.store") {
+          return true;
+        }
+        return isRenderedHelperCall(*UserCall);
+      }
+      // A non-void call consumer is only safe to inline through when the
+      // backend renders it as a real helper call; otherwise materialize
+      // conservatively.
+      if (!isRenderedHelperCall(*UserCall)) {
+        return false;
+      }
+      Current = UserInst;
+      continue;
+    }
+    if (UserInst->getType()->isVoidTy()) {
+      return false;
+    }
+    if (llvm::isa<llvm::CastInst>(UserInst) ||
+        llvm::isa<llvm::FreezeInst>(UserInst) ||
+        llvm::isa<llvm::BinaryOperator>(UserInst) ||
+        llvm::isa<llvm::ICmpInst>(UserInst) ||
+        llvm::isa<llvm::SelectInst>(UserInst)) {
+      Current = UserInst;
+      continue;
+    }
+    return false;
+  }
+}
+
+bool rangeHasStorageMutationAfter(const llvm::Instruction &Start) {
+  for (const llvm::Instruction *Cur = Start.getNextNode(); Cur != nullptr;
+       Cur = Cur->getNextNode()) {
+    if (isStorageMutatingInstruction(*Cur)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool blockHasStorageMutationBefore(const llvm::BasicBlock &BB,
+                                   const llvm::Instruction &Stop) {
+  for (const llvm::Instruction &I : BB) {
+    if (&I == &Stop) {
+      break;
+    }
+    if (isStorageMutatingInstruction(I)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool rangeHasStorageMutation(const llvm::Instruction &Begin,
+                             const llvm::Instruction &End) {
+  for (const llvm::Instruction *Cur = Begin.getNextNode();
+       Cur != nullptr && Cur != &End; Cur = Cur->getNextNode()) {
+    if (isStorageMutatingInstruction(*Cur)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool crossBlockStorageHazard(
+    const llvm::CallBase &Call, const llvm::Instruction &User,
+    const llvm::DenseMap<const llvm::BasicBlock *, bool>
+        &BlockHasStorageMutation,
+    bool AfterDefMutation) {
+  const llvm::BasicBlock *DefBB = Call.getParent();
+  const llvm::BasicBlock *UserBB = User.getParent();
+  auto BlockMutates = [&](const llvm::BasicBlock *BB) {
+    auto It = BlockHasStorageMutation.find(BB);
+    return It != BlockHasStorageMutation.end() && It->second;
+  };
+  const bool UserBlockMutatesBefore =
+      blockHasStorageMutationBefore(*UserBB, User);
+  const bool UserBlockMutatesAfter =
+      isStorageMutatingInstruction(User) ||
+      rangeHasStorageMutationAfter(User);
+  llvm::SmallVector<std::pair<const llvm::BasicBlock *, bool>, 16> Worklist;
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 16> VisitedNoMutation;
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 16> VisitedMutation;
+  auto Enqueue = [&](const llvm::BasicBlock *BB, bool HasMutation) {
+    if (HasMutation) {
+      if (!VisitedMutation.insert(BB).second) {
+        return;
+      }
+    } else {
+      if (!VisitedNoMutation.insert(BB).second) {
+        return;
+      }
+    }
+    Worklist.emplace_back(BB, HasMutation);
+  };
+  const llvm::Instruction *DefTerm = DefBB->getTerminator();
+  if (DefTerm != nullptr) {
+    for (unsigned I = 0; I < DefTerm->getNumSuccessors(); ++I) {
+      Enqueue(DefTerm->getSuccessor(I), AfterDefMutation);
+    }
+  }
+  while (!Worklist.empty()) {
+    auto [BB, SawMutation] = Worklist.pop_back_val();
+    if (BB == UserBB) {
+      if (SawMutation || UserBlockMutatesBefore) {
+        return true;
+      }
+      // Do not stop at UserBB: the use itself or instructions after it in the
+      // same block may mutate storage, and a loop back to UserBB would then
+      // re-read the mutated slot on the next iteration.
+      const bool NextMutation = SawMutation || UserBlockMutatesAfter;
+      const llvm::Instruction *Term = BB->getTerminator();
+      if (Term != nullptr) {
+        for (unsigned I = 0; I < Term->getNumSuccessors(); ++I) {
+          Enqueue(Term->getSuccessor(I), NextMutation);
+        }
+      }
+      continue;
+    }
+    const bool NextHasMutation = SawMutation || BlockMutates(BB);
+    const llvm::Instruction *Term = BB->getTerminator();
+    if (Term == nullptr) {
+      continue;
+    }
+    for (unsigned I = 0; I < Term->getNumSuccessors(); ++I) {
+      Enqueue(Term->getSuccessor(I), NextHasMutation);
+    }
+  }
+  return false;
+}
+
+bool storageReadHasHazard(
+    const llvm::CallBase &Call, const MaterializedValueMap &Materialized,
+    const llvm::DenseMap<const llvm::BasicBlock *, bool>
+        &BlockHasStorageMutation) {
+  const bool AfterDefMutation = rangeHasStorageMutationAfter(Call);
+  auto HasHazardAtSink = [&](const llvm::Instruction &Sink) {
+    if (Sink.getParent() == Call.getParent() && Call.comesBefore(&Sink)) {
+      return rangeHasStorageMutation(Call, Sink);
+    }
+    return crossBlockStorageHazard(Call, Sink, BlockHasStorageMutation,
+                                   AfterDefMutation);
+  };
+  // The storage read may be folded through a chain of side-effect-free
+  // expression instructions (cast/freeze/binop/icmp/select) before reaching a
+  // real evaluation sink.  Walk that chain (bounded) so a mutation between the
+  // read and the final consumer is still detected; materialized nodes and all
+  // non-expression users are real sinks.
+  llvm::SmallPtrSet<const llvm::Instruction *, 32> Visited;
+  llvm::SmallVector<const llvm::Instruction *, 16> Worklist;
+  Visited.insert(&Call);
+  Worklist.push_back(&Call);
+  while (!Worklist.empty()) {
+    const llvm::Instruction *Current = Worklist.pop_back_val();
+    for (const llvm::User *User : Current->users()) {
+      const auto *UserInst = llvm::dyn_cast<llvm::Instruction>(User);
+      if (UserInst == nullptr) {
+        return true;
+      }
+      if (!Visited.insert(UserInst).second) {
+        continue;
+      }
+      if (Visited.size() > 64) {
+        return true;
+      }
+      if (Materialized.count(UserInst) != 0) {
+        if (HasHazardAtSink(*UserInst)) {
+          return true;
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::CastInst>(UserInst) ||
+          llvm::isa<llvm::FreezeInst>(UserInst) ||
+          llvm::isa<llvm::BinaryOperator>(UserInst) ||
+          llvm::isa<llvm::ICmpInst>(UserInst) ||
+          llvm::isa<llvm::SelectInst>(UserInst)) {
+        Worklist.push_back(UserInst);
+        continue;
+      }
+      if (HasHazardAtSink(*UserInst)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
 
 
 
@@ -397,6 +723,125 @@ Block readBody(const llvm::Function &F,
         HoistedNames.push_back(Entry.second);
       }
     }
+
+    // Precompute once per block whether it contains a storage mutation, so the
+    // cross-block RAW hazard BFS does not rescan every block on each pop.
+    llvm::DenseMap<const llvm::BasicBlock *, bool> BlockHasStorageMutation;
+    for (const llvm::BasicBlock &BB : F) {
+      bool HasMutation = false;
+      for (const llvm::Instruction &I : BB) {
+        if (isStorageMutatingInstruction(I)) {
+          HasMutation = true;
+          break;
+        }
+      }
+      BlockHasStorageMutation.try_emplace(&BB, HasMutation);
+    }
+
+    // Post-fixed-point materialization for values whose folding across
+    // observable side effects would duplicate, drop or reorder side effects.
+    // The previews must not populate the main ValueExprCache (created after
+    // this block); a null cache scope guarantees the cache stays untouched.
+    {
+      ActiveValueExprCacheScope NoCacheScope(nullptr);
+      auto AddMaterialized = [&](const llvm::Instruction &Inst) {
+        if (MaterializedValues.count(&Inst) != 0) {
+          return;
+        }
+        std::string Name;
+        do {
+          Name = "temp_" + std::to_string(TempCount++);
+        } while (nameIsTaken(Name, ParameterTypes, ArgumentNames,
+                             StorageSlots) ||
+                 !ReservedNames.insert(Name).second);
+        MaterializedValues.emplace(&Inst, Name);
+        HoistedNames.push_back(std::move(Name));
+      };
+
+      // C1: external calls and CREATE must execute exactly once at their
+      // definition point instead of being re-expanded at each use.
+      for (const llvm::BasicBlock &BB : F) {
+        for (const llvm::Instruction &I : BB) {
+          const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+          if (Call == nullptr || !isExternalCallNeedingProtection(*Call) ||
+              Call->use_empty() || MaterializedValues.count(Call) != 0) {
+            continue;
+          }
+          if (isExternalCallInlineSafe(*Call, MaterializedValues)) {
+            continue;
+          }
+          const bool CrossOrMultiUse = !core::onlyUsedInCurrentBlock(*Call);
+          if (CrossOrMultiUse && !DominatesAllUsers(*Call)) {
+            continue;
+          }
+          ExprPtr Preview = valueExpr(*Call);
+          if (containsUnresolvedValue(Preview) ||
+              containsBareDynamicValue(Preview)) {
+            continue;
+          }
+          AddMaterialized(*Call);
+        }
+      }
+
+      // C4: single-word rendered helper calls that would be delayed past an
+      // intervening side-effecting intrinsic or rendered helper call.
+      for (const llvm::BasicBlock &BB : F) {
+        for (const llvm::Instruction &I : BB) {
+          const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+          if (Call == nullptr || Call->use_empty() ||
+              Call->getType()->isVoidTy() ||
+              isMultiWordStructType(Call->getType()) ||
+              !isRenderedHelperCall(*Call) ||
+              MaterializedValues.count(Call) != 0) {
+            continue;
+          }
+          if (!hasInterveningSideEffectBeforeSoleUse(*Call) &&
+              !isDroppedStoreSoleUser(*Call)) {
+            continue;
+          }
+          const bool CrossOrMultiUse = !core::onlyUsedInCurrentBlock(*Call);
+          if (CrossOrMultiUse && !DominatesAllUsers(*Call)) {
+            continue;
+          }
+          ExprPtr Preview = valueExpr(*Call);
+          if (containsUnresolvedValue(Preview) ||
+              containsBareDynamicValue(Preview)) {
+            continue;
+          }
+          AddMaterialized(*Call);
+        }
+      }
+
+      // C3: storage reads that can be re-expanded after a storage mutation
+      // must cache their value at the definition point.
+      for (const llvm::BasicBlock &BB : F) {
+        for (const llvm::Instruction &I : BB) {
+          const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+          if (Call == nullptr || !isStorageReadCall(*Call) ||
+              Call->use_empty() || !Call->getType()->isIntegerTy(256) ||
+              MaterializedValues.count(Call) != 0) {
+            continue;
+          }
+          if (!DT.isReachableFromEntry(Call->getParent())) {
+            continue;
+          }
+          if (!storageReadHasHazard(*Call, MaterializedValues,
+                                    BlockHasStorageMutation)) {
+            continue;
+          }
+          const bool CrossOrMultiUse = !core::onlyUsedInCurrentBlock(*Call);
+          if (CrossOrMultiUse && !DominatesAllUsers(*Call)) {
+            continue;
+          }
+          ExprPtr Preview = valueExpr(*Call);
+          if (containsUnresolvedValue(Preview) ||
+              containsBareDynamicValue(Preview)) {
+            continue;
+          }
+          AddMaterialized(*Call);
+        }
+      }
+    }
   }
   std::unordered_map<const llvm::Value *, ExprPtr> ValueExprCache;
   ActiveValueExprCacheScope CacheScope(&ValueExprCache);
@@ -592,11 +1037,33 @@ Block readBody(const llvm::Function &F,
                 Payloads, makeStmt(ExpressionStatement{std::move(*HelperCall)})));
             continue;
           }
+          // A non-void external call whose only user is a dropped store (any
+          // store outside the demoted-slot map) must still execute once.
+          if (isExternalCallNeedingProtection(*Call) &&
+              isDroppedStoreSoleUser(*Call)) {
+            std::optional<ExprPtr> Escape = evmCallEscapeExpr(*Call);
+            if (!Escape) {
+              Escape = evmBuiltinEscapeExpr(*Call);
+            }
+            if (Escape.has_value()) {
+              Out.push_back(addPayload(
+                  Payloads,
+                  makeStmt(ExpressionStatement{std::move(*Escape)})));
+              continue;
+            }
+          }
         }
         if (std::optional<std::string> Kind =
                 getStringMetadata(I, "notdec.solidity.revert")) {
           Out.push_back(addPayload(
               Payloads, formatRevertStatement(I, *Kind)));
+          continue;
+        }
+        if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+            Call != nullptr && isEvmRevertCall(*Call)) {
+          Out.push_back(addPayload(
+              Payloads,
+              makeStmt(RevertStatement{nullptr, {}, "unannotated_revert"})));
           continue;
         }
         if (std::optional<std::string> Kind =

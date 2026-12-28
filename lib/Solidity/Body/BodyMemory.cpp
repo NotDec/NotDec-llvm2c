@@ -311,6 +311,7 @@ const EvmBuiltinEscape kEvmBuiltinEscapes[] = {
     {"evm_tload", "__evm_tload", 1},
     {"evm_blockhash", "__evm_blockhash", 1},
     {"evm_create", "__evm_create", 3},
+    {"evm_create2", "__evm_create2", 4},
     {"evm_tstore", "__evm_tstore", 2},
 };
 

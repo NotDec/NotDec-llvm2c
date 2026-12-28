@@ -2,6 +2,149 @@
 
 namespace notdec::backend::solidity::detail {
 
+// The EVM intrinsics that read storage.  Kept as one list so the storage-read
+// hazard analysis and the state-read order barrier cannot drift apart.
+bool isStorageReadCall(const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef Name = Callee->getName();
+  return Name == "evm_sload" || Name == "evm.storage.load" ||
+         Name == "evm.storage.packed.load" ||
+         Name == "evm.storage.dynamic_array.length.load" ||
+         Name == "evm.storage.bytes.length.load" ||
+         Name == "evm.storage.bytes.short_data.load" ||
+         Name == "evm.storage.bytes.long_elem.load";
+}
+
+
+// Environment/state reads whose result can be changed by an external or state
+// write.  Folding an expression across one of these would reorder a state
+// read and a state write.
+bool isStateReadIntrinsic(const llvm::CallBase &Call) {
+  if (isStorageReadCall(Call)) {
+    return true;
+  }
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef Name = Callee->getName();
+  return Name == "evm_tload" || Name == "evm_balance" ||
+         Name == "evm_selfbalance" || Name == "evm_returndatasize";
+}
+
+
+// EVM intrinsics whose execution or result is observable (external state
+// changes, storage/transient writes, logs, aborts or metadata-tagged
+// events/reverts).  Used to decide whether folding an expression across one of
+// these instructions would change program order.
+bool isSideEffectingEvmIntrinsic(const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee != nullptr) {
+    llvm::StringRef Name = Callee->getName();
+    if (Name == "evm_call" || Name == "evm_callcode" ||
+        Name == "evm_delegatecall" || Name == "evm_staticcall" ||
+        Name == "evm_create" || Name == "evm_create2" ||
+        Name == "evm_tstore" || Name == "evm_sstore" ||
+        (Name.starts_with("evm.storage.") && Name.ends_with(".store")) ||
+        Name == "evm_selfdestruct" || Name == "evm_revert" ||
+        Name == "evm_return" || Name == "evm_log0" ||
+        Name == "evm_log1" || Name == "evm_log2" ||
+        Name == "evm_log3" || Name == "evm_log4") {
+      return true;
+    }
+  }
+  return getStringMetadata(Call, "notdec.solidity.revert").has_value() ||
+         getStringMetadata(Call, "notdec.solidity.event").has_value();
+}
+
+
+// Instructions that can change storage (or external state): all storage writes,
+// the EVM call/create family, SELFDESTRUCT, and rendered helper calls (which
+// may read or write storage).
+bool isStorageMutatingInstruction(const llvm::Instruction &I) {
+  const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+  if (Call == nullptr) {
+    return false;
+  }
+  const llvm::Function *Callee = Call->getCalledFunction();
+  if (Callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef Name = Callee->getName();
+  if (Name == "evm_sstore" ||
+      (Name.starts_with("evm.storage.") && Name.ends_with(".store")) ||
+      Name == "evm_call" || Name == "evm_callcode" ||
+      Name == "evm_delegatecall" || Name == "evm_create" ||
+      Name == "evm_create2" || Name == "evm_selfdestruct") {
+    return true;
+  }
+  return isRenderedHelperCall(*Call);
+}
+
+// Follow a single-use value through single-use casts to the instruction that
+// actually consumes it.  Returns null when the value has several users or a
+// non-instruction user.
+const llvm::Instruction *
+finalUseThroughSingleUseCasts(const llvm::Instruction &Inst) {
+  const llvm::Value *Current = &Inst;
+  for (unsigned Depth = 0; Depth < 64; ++Depth) {
+    if (!Current->hasOneUse()) {
+      return nullptr;
+    }
+    const llvm::User *User = *Current->user_begin();
+    const auto *UserInst = llvm::dyn_cast<llvm::Instruction>(User);
+    if (UserInst == nullptr) {
+      return nullptr;
+    }
+    if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(UserInst);
+        Cast != nullptr && Cast->hasOneUse()) {
+      Current = Cast;
+      continue;
+    }
+    return UserInst;
+  }
+  return nullptr;
+}
+
+// A single-use rendered helper call is normally inlined at its unique use.
+// That is only safe when no side-effecting instruction sits between the
+// definition and the use; otherwise the inlined call would be reordered after
+// the side effect.  The check runs in the post-fixed-point phase as well, where
+// demoted slots and struct returns are final.
+bool hasInterveningSideEffectBeforeSoleUse(const llvm::Instruction &Inst) {
+  const llvm::Instruction *UseInst = finalUseThroughSingleUseCasts(Inst);
+  if (UseInst == nullptr) {
+    return false;
+  }
+  if (UseInst->getParent() != Inst.getParent()) {
+    return true;
+  }
+  if (!Inst.comesBefore(UseInst)) {
+    // The use is before the definition in the same block (loop back-edge).
+    return true;
+  }
+  for (const llvm::Instruction *Cur = Inst.getNextNode();
+       Cur != nullptr && Cur != UseInst; Cur = Cur->getNextNode()) {
+    if (llvm::isa<llvm::StoreInst>(Cur)) {
+      return true;
+    }
+    const auto *Call = llvm::dyn_cast<llvm::CallBase>(Cur);
+    if (Call == nullptr) {
+      continue;
+    }
+    if (isSideEffectingEvmIntrinsic(*Call) ||
+        isStateReadIntrinsic(*Call) ||
+        isStorageMutatingInstruction(*Cur) ||
+        isRenderedHelperCall(*Call)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 
 
 // Raw LLVM value name for diagnostics/TODO comments.  This intentionally keeps
@@ -394,7 +537,10 @@ bool valueNeedsMaterialization(const llvm::Value &V) {
   if (V.getNumUses() == 0) {
     return false; // side effect only; emitted as a call statement
   }
-  return !core::onlyUsedInCurrentBlock(*Inst);
+  if (!core::onlyUsedInCurrentBlock(*Inst)) {
+    return true;
+  }
+  return hasInterveningSideEffectBeforeSoleUse(*Inst);
 }
 
 

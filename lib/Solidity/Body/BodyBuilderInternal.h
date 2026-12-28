@@ -192,6 +192,13 @@ const llvm::Value *bitwiseNotOperand(const llvm::BinaryOperator &Op);
 bool rightOperandNeedsSamePrecedenceParentheses(llvm::StringRef Operator);
 bool leftOperandNeedsSamePrecedenceParentheses(llvm::StringRef Operator);
 bool isRenderedHelperCall(const llvm::CallBase &Call);
+bool isStorageReadCall(const llvm::CallBase &Call);
+bool isStateReadIntrinsic(const llvm::CallBase &Call);
+bool isSideEffectingEvmIntrinsic(const llvm::CallBase &Call);
+bool isStorageMutatingInstruction(const llvm::Instruction &I);
+const llvm::Instruction *
+finalUseThroughSingleUseCasts(const llvm::Instruction &Inst);
+bool hasInterveningSideEffectBeforeSoleUse(const llvm::Instruction &Inst);
 bool valueNeedsMaterialization(const llvm::Value &V);
 bool hasRewriteHiddenMetadata(const llvm::Instruction &I);
 bool isPureArithmeticMaterializationCall(const llvm::CallBase &Call);

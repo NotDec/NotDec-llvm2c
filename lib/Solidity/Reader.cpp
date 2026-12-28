@@ -395,6 +395,15 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     }
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := create(arg0, arg1, arg2)";
+  } else if (Name == "__evm_create2") {
+    Fn.Name = Name.str();
+    // Creating a contract changes the state.
+    Fn.StateMutability.clear();
+    for (const char *Param : {"arg0", "arg1", "arg2", "arg3"}) {
+      Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, Param, "", false});
+    }
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "value := create2(arg0, arg1, arg2, arg3)";
   } else if (Name == "__evm_tstore") {
     Fn.Name = Name.str();
     Fn.StateMutability.clear();
