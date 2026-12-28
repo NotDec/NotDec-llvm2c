@@ -18,7 +18,8 @@ const llvm::Value *ptrToIntPointerValue(const llvm::Value *V) {
 
 
 const llvm::Value *findStoredValueBeforeReturn(const llvm::CallBase &Call,
-                                               const llvm::Value *StorePointer) {
+                                               const llvm::Value *StorePointer,
+                                               const llvm::StoreInst **OutStore) {
   if (StorePointer == nullptr) {
     return nullptr;
   }
@@ -28,6 +29,9 @@ const llvm::Value *findStoredValueBeforeReturn(const llvm::CallBase &Call,
     --It;
     const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&*It);
     if (Store != nullptr && Store->getPointerOperand() == StorePointer) {
+      if (OutStore != nullptr) {
+        *OutStore = Store;
+      }
       return Store->getValueOperand();
     }
   }
@@ -35,12 +39,13 @@ const llvm::Value *findStoredValueBeforeReturn(const llvm::CallBase &Call,
 }
 
 
-const llvm::Value *findAllocatedSingleWordReturnValue(const llvm::CallBase &Call) {
+const llvm::Value *findAllocatedSingleWordReturnValue(
+    const llvm::CallBase &Call, const llvm::StoreInst **OutStore) {
   // MemoryBufferAnalysis rewrites dynamic ABI buffers to calloc-backed
   // pointers before Solidity printing.  For one-word returns, the returned
   // pointer and preceding store identify the high-level return expression.
   const llvm::Value *StorePointer = ptrToIntPointerValue(Call.getArgOperand(1));
-  return findStoredValueBeforeReturn(Call, StorePointer);
+  return findStoredValueBeforeReturn(Call, StorePointer, OutStore);
 }
 
 
@@ -94,7 +99,8 @@ storeOffsetFromReturnBase(const llvm::Value *Pointer, const llvm::Value *BasePtr
 const llvm::Value *findReturnBufferStoreBefore(const llvm::CallBase &Call,
                                                const llvm::Value *BasePtr,
                                                const llvm::Value *BaseInt,
-                                               std::uint64_t BufferOffset) {
+                                               std::uint64_t BufferOffset,
+                                               const llvm::StoreInst **OutStore) {
   for (auto It = llvm::BasicBlock::const_iterator(&Call), Begin =
                                                       Call.getParent()->begin();
        It != Begin;) {
@@ -106,6 +112,9 @@ const llvm::Value *findReturnBufferStoreBefore(const llvm::CallBase &Call,
     if (std::optional<std::uint64_t> Offset = storeOffsetFromReturnBase(
             Store->getPointerOperand(), BasePtr, BaseInt);
         Offset.has_value() && *Offset == BufferOffset) {
+      if (OutStore != nullptr) {
+        *OutStore = Store;
+      }
       return Store->getValueOperand();
     }
   }
@@ -113,7 +122,9 @@ const llvm::Value *findReturnBufferStoreBefore(const llvm::CallBase &Call,
 }
 
 
-std::optional<Statement> formatSingleWordReturn(const llvm::CallBase &Call) {
+std::optional<Statement>
+formatSingleWordReturn(const llvm::CallBase &Call,
+                       std::set<const llvm::StoreInst *> *ConsumedStores) {
   const llvm::Function *Callee = Call.getCalledFunction();
   if (Callee == nullptr || Callee->getName() != "evm_return" ||
       Call.arg_size() < 3) {
@@ -146,12 +157,16 @@ std::optional<Statement> formatSingleWordReturn(const llvm::CallBase &Call) {
     // outlined formal, or another i256 address; match stores against the exact
     // base value, not just the calloc shape.
     const llvm::Value *BasePtr = ptrToIntPointerValue(Call.getArgOperand(1));
+    const llvm::StoreInst *MatchStore = nullptr;
     const llvm::Value *Stored = findReturnBufferStoreBefore(
-        Call, BasePtr, Call.getArgOperand(1), 0);
+        Call, BasePtr, Call.getArgOperand(1), 0, &MatchStore);
     if (Stored == nullptr) {
-      Stored = findAllocatedSingleWordReturnValue(Call);
+      Stored = findAllocatedSingleWordReturnValue(Call, &MatchStore);
     }
     if (Stored != nullptr) {
+      if (ConsumedStores != nullptr && MatchStore != nullptr) {
+        ConsumedStores->insert(MatchStore);
+      }
       return makeStmt(ReturnStatement{wordReturnExpr(valueExpr(*Stored), *Stored)});
     }
     return std::nullopt;
@@ -172,6 +187,9 @@ std::optional<Statement> formatSingleWordReturn(const llvm::CallBase &Call) {
     if (!StoreOffset.has_value() || *StoreOffset != *ReturnOffset) {
       continue;
     }
+    if (ConsumedStores != nullptr) {
+      ConsumedStores->insert(Store);
+    }
     return makeStmt(ReturnStatement{
         wordReturnExpr(valueExpr(*Store->getValueOperand()),
                        *Store->getValueOperand())});
@@ -189,7 +207,8 @@ std::optional<Statement> formatSingleWordReturn(const llvm::CallBase &Call) {
 // early-exit branches terminal; a partial buffer falls through to the
 // __evm_return escape instead of silently dropping the return.
 std::optional<std::vector<Statement>>
-formatMultiWordReturn(const llvm::CallBase &Call) {
+formatMultiWordReturn(const llvm::CallBase &Call,
+                      std::set<const llvm::StoreInst *> *ConsumedStores) {
   const llvm::Function *Callee = Call.getCalledFunction();
   if (Callee == nullptr || Callee->getName() != "evm_return" ||
       Call.arg_size() < 3) {
@@ -232,6 +251,7 @@ formatMultiWordReturn(const llvm::CallBase &Call) {
       constantIntValue(Call.getArgOperand(1));
   const llvm::Value *BasePtr = ptrToIntPointerValue(Call.getArgOperand(1));
   std::vector<const llvm::Value *> Stored(Count, nullptr);
+  std::vector<const llvm::StoreInst *> MatchedStores(Count, nullptr);
 
   if (ReturnOffset.has_value()) {
     // Static frame: every word uses its own inttoptr(constant) address.
@@ -251,6 +271,7 @@ formatMultiWordReturn(const llvm::CallBase &Call) {
       for (unsigned I = 0; I < Count; ++I) {
         if (*PointerOffset == *ReturnOffset + 32 * I) {
           Stored[I] = Store->getValueOperand();
+          MatchedStores[I] = Store;
         }
       }
     }
@@ -271,6 +292,7 @@ formatMultiWordReturn(const llvm::CallBase &Call) {
       std::uint64_t Index = *Offset / 32;
       if (Index < Count) {
         Stored[Index] = Store->getValueOperand();
+        MatchedStores[Index] = Store;
       }
     }
   }
@@ -285,10 +307,18 @@ formatMultiWordReturn(const llvm::CallBase &Call) {
   auto SavedAllocBases = currentContext().AllocBases;
   const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
   auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+  auto SavedAllocState = saveAllocLocalState();
   for (const llvm::Value *Value : Stored) {
     Values.push_back(wordReturnExpr(valueExpr(*Value), *Value));
   }
   if (Count <= 4) {
+    if (ConsumedStores != nullptr) {
+      for (const llvm::StoreInst *Store : MatchedStores) {
+        if (Store != nullptr) {
+          ConsumedStores->insert(Store);
+        }
+      }
+    }
     return std::vector<Statement>{makeStmt(
         ReturnStatement{makeExpr(TupleExpr{std::move(Values)})})};
   }
@@ -301,7 +331,15 @@ formatMultiWordReturn(const llvm::CallBase &Call) {
       currentContext().AllocBases = std::move(SavedAllocBases);
       currentContext().NextAllocBase = SavedNextAllocBase;
       currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+      restoreAllocLocalState(std::move(SavedAllocState));
       return std::nullopt;
+    }
+  }
+  if (ConsumedStores != nullptr) {
+    for (const llvm::StoreInst *Store : MatchedStores) {
+      if (Store != nullptr) {
+        ConsumedStores->insert(Store);
+      }
     }
   }
   std::vector<Statement> Statements;
@@ -355,6 +393,7 @@ std::optional<Statement> formatRawReturnEscape(const llvm::CallBase &Call) {
   auto SavedAllocBases = currentContext().AllocBases;
   const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
   auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+  auto SavedAllocState = saveAllocLocalState();
   ExprPtr Offset = wordOperandExpr(valueExpr(*Call.getArgOperand(1)),
                                    *Call.getArgOperand(1));
   ExprPtr Length = wordOperandExpr(valueExpr(*Call.getArgOperand(2)),
@@ -366,6 +405,7 @@ std::optional<Statement> formatRawReturnEscape(const llvm::CallBase &Call) {
     currentContext().AllocBases = std::move(SavedAllocBases);
     currentContext().NextAllocBase = SavedNextAllocBase;
     currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+    restoreAllocLocalState(std::move(SavedAllocState));
     return std::nullopt;
   }
   recordIntrinsicUse("__evm_return");

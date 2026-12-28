@@ -22,6 +22,14 @@ namespace notdec::backend::solidity::detail {
 // local variable and every later reference goes through the local's name.
 using MaterializedValueMap = std::map<const llvm::Value *, std::string>;
 
+// Real EVM linear-memory allocations (calloc/calloc_unbounded rewritten from
+// the free-memory pointer by MemoryBufferRewritePass) that are actually
+// referenced by the rendered function body.  Each entry reserves one
+// function-level local ("mem_N") initialized once at the allocation's
+// definition point with __evm_alloc(size); every later use of the allocation
+// base refers to that same local instead of re-advancing slot 0x40.
+using AllocLocalMap = std::map<const llvm::Value *, std::string>;
+
 // Phi merges are rendered through dephication variables: LLVMFunctionCFGBuilder
 // turns every incoming edge into an assignment to the phi's variable and the
 // merge reads that variable back.  This map reserves the declared local name
@@ -102,6 +110,13 @@ struct BodyBuilderContext {
   // bookkeeping and everything derived from it) stays expressible.
   std::map<const llvm::Value *, unsigned> AllocBases;
   unsigned NextAllocBase = 0;
+
+  // Function-level allocation-local state, installed by AllocLocalScope while
+  // one Solidity function body is built.
+  AllocLocalMap *AllocLocals = nullptr;
+  std::set<std::string> *AllocReservedNames = nullptr;
+  std::vector<std::string> *AllocLocalNames = nullptr;
+  unsigned *NextAllocLocalIndex = nullptr;
 };
 
 inline BodyBuilderContext &currentContext() {
@@ -158,6 +173,97 @@ checkedSubAddNegConstant(const llvm::Value *V) {
     return std::nullopt;
   }
   return It->second;
+}
+
+class AllocLocalScope {
+public:
+  AllocLocalScope(AllocLocalMap *AllocLocals,
+                  std::set<std::string> *ReservedNames,
+                  std::vector<std::string> *Names,
+                  unsigned *NextIndex)
+      : PreviousAllocLocals(currentContext().AllocLocals),
+        PreviousReservedNames(currentContext().AllocReservedNames),
+        PreviousLocalNames(currentContext().AllocLocalNames),
+        PreviousNextIndex(currentContext().NextAllocLocalIndex) {
+    BodyBuilderContext &Context = currentContext();
+    Context.AllocLocals = AllocLocals;
+    Context.AllocReservedNames = ReservedNames;
+    Context.AllocLocalNames = Names;
+    Context.NextAllocLocalIndex = NextIndex;
+  }
+
+  ~AllocLocalScope() {
+    BodyBuilderContext &Context = currentContext();
+    Context.AllocLocals = PreviousAllocLocals;
+    Context.AllocReservedNames = PreviousReservedNames;
+    Context.AllocLocalNames = PreviousLocalNames;
+    Context.NextAllocLocalIndex = PreviousNextIndex;
+  }
+
+  AllocLocalScope(const AllocLocalScope &) = delete;
+  AllocLocalScope &operator=(const AllocLocalScope &) = delete;
+
+private:
+  AllocLocalMap *PreviousAllocLocals;
+  std::set<std::string> *PreviousReservedNames;
+  std::vector<std::string> *PreviousLocalNames;
+  unsigned *PreviousNextIndex;
+};
+
+// Snapshot/restore of the function-level allocation-local mapping.  Used to
+// roll back speculative previews (a failed call/copy/store/mstore rendering
+// must not reserve an unused mem_N local or an unused __evm_alloc prelude).
+struct AllocLocalStateSnapshot {
+  bool Active = false;
+  AllocLocalMap Locals;
+  std::vector<std::string> Names;
+  std::set<std::string> ReservedNames;
+  unsigned NextIndex = 0;
+};
+
+inline AllocLocalStateSnapshot saveAllocLocalState() {
+  AllocLocalStateSnapshot Snapshot;
+  BodyBuilderContext &Context = currentContext();
+  if (Context.AllocLocals == nullptr) {
+    return Snapshot;
+  }
+  Snapshot.Active = true;
+  Snapshot.Locals = *Context.AllocLocals;
+  if (Context.AllocLocalNames != nullptr) {
+    Snapshot.Names = *Context.AllocLocalNames;
+  }
+  if (Context.AllocReservedNames != nullptr) {
+    Snapshot.ReservedNames = *Context.AllocReservedNames;
+  }
+  if (Context.NextAllocLocalIndex != nullptr) {
+    Snapshot.NextIndex = *Context.NextAllocLocalIndex;
+  }
+  return Snapshot;
+}
+
+inline void restoreAllocLocalState(AllocLocalStateSnapshot &&Snapshot) {
+  if (!Snapshot.Active) {
+    return;
+  }
+  BodyBuilderContext &Context = currentContext();
+  if (Context.AllocLocals != nullptr) {
+    *Context.AllocLocals = std::move(Snapshot.Locals);
+  }
+  if (Context.AllocLocalNames != nullptr) {
+    *Context.AllocLocalNames = std::move(Snapshot.Names);
+  }
+  if (Context.AllocReservedNames != nullptr) {
+    *Context.AllocReservedNames = std::move(Snapshot.ReservedNames);
+  }
+  if (Context.NextAllocLocalIndex != nullptr) {
+    *Context.NextAllocLocalIndex = Snapshot.NextIndex;
+  }
+  // Previews may have cached an expression that referenced a rolled-back
+  // mem_N identifier.  Drop such cached values so a later render recomputes
+  // them against the restored allocation-local mapping.
+  if (Context.ValueExprCache != nullptr) {
+    Context.ValueExprCache->clear();
+  }
 }
 
 class FunctionRenderScope {

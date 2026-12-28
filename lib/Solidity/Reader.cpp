@@ -1394,6 +1394,47 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := mload(offset)";
+  } else if (Name == "__evm_mstore") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "mstore(offset, value)";
+  } else if (Name == "__evm_mstore8") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = "mstore8(offset, value)";
+  } else if (Name == "__evm_returndatacopy") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(
+        Parameter{TypeRef{"uint256"}, "destOffset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
+    Asm.Body = "returndatacopy(destOffset, offset, size)";
+  } else if (Name == "__evm_codecopy") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(
+        Parameter{TypeRef{"uint256"}, "destOffset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
+    Asm.Body = "codecopy(destOffset, offset, size)";
+  } else if (Name == "__evm_calldatacopy") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(
+        Parameter{TypeRef{"uint256"}, "destOffset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
+    Asm.Body = "calldatacopy(destOffset, offset, size)";
+  } else if (Name == "__evm_mcopy") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(
+        Parameter{TypeRef{"uint256"}, "destOffset", "", false});
+    Fn.Parameters.push_back(
+        Parameter{TypeRef{"uint256"}, "srcOffset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
+    // solcv8.25 defaults to a Cancun-compatible EVM version where Yul mcopy is
+    // available (verified against solcv8.25 --bin; shanghai rejects it).
+    Asm.Body = "mcopy(destOffset, srcOffset, size)";
   } else if (Name == "__evm_msize") {
     Fn.Name = Name.str();
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
@@ -1506,6 +1547,14 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "index", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := shl(128, add(index, 1))";
+  } else if (Name == "__evm_alloc") {
+    Fn.Name = Name.str();
+    // Real EVM linear-memory allocator: reserve size bytes from slot 0x40 and
+    // advance the pointer by the 32-byte padded extent.
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "ptr", "", false});
+    Asm.Body = "ptr := mload(0x40) let padded := and(add(size, 31), not(31)) "
+               "mstore(0x40, add(ptr, padded))";
   } else if (Name == "__evm_sstore") {
     Fn.Name = Name.str();
     // A storage write changes the state, so this escape keeps the default

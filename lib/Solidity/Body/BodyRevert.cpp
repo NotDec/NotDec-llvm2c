@@ -4,16 +4,10 @@ namespace notdec::backend::solidity::detail {
 
 
 
-Statement formatRevertStatement(const llvm::Instruction &I,
-                                             llvm::StringRef Kind) {
+Statement formatRevertStatement(
+    const llvm::Instruction &I, llvm::StringRef Kind,
+    std::set<const llvm::StoreInst *> *ConsumedStores) {
   if (Kind == "error_string") {
-    if (std::optional<std::string> Literal = getStringMetadata(
-            I, "notdec.solidity_revert.error_string_literal")) {
-      return makeStmt(RequireStatement{
-          makeExpr(LiteralExpr{"false", ""}),
-          {makeExpr(LiteralExpr{solidityStringLiteral(*Literal), ""})}});
-    }
-
     auto extractConstWord256 =
         [](const llvm::Value *V) -> std::optional<llvm::APInt> {
       if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
@@ -107,7 +101,8 @@ Statement formatRevertStatement(const llvm::Instruction &I,
     auto findStoredConstWord =
         [&](const llvm::Instruction *Anchor, const llvm::Value *BaseInt,
             const llvm::Value *BasePtr,
-            std::uint64_t ByteOff) -> std::optional<llvm::APInt> {
+            std::uint64_t ByteOff,
+            const llvm::StoreInst **OutStore) -> std::optional<llvm::APInt> {
       unsigned Steps = 0;
       for (const llvm::Instruction *Prev = Anchor->getPrevNode();
            Prev != nullptr && Steps < 48; Prev = Prev->getPrevNode(), ++Steps) {
@@ -120,6 +115,9 @@ Statement formatRevertStatement(const llvm::Instruction &I,
                                  ByteOff)) {
           continue;
         }
+        if (OutStore != nullptr) {
+          *OutStore = Store;
+        }
         return extractConstWord256(Store->getValueOperand());
       }
       return std::nullopt;
@@ -128,7 +126,8 @@ Statement formatRevertStatement(const llvm::Instruction &I,
     auto findStoredConstInt =
         [&](const llvm::Instruction *Anchor, const llvm::Value *BaseInt,
             const llvm::Value *BasePtr,
-            std::uint64_t ByteOff) -> std::optional<llvm::APInt> {
+            std::uint64_t ByteOff,
+            const llvm::StoreInst **OutStore) -> std::optional<llvm::APInt> {
       unsigned Steps = 0;
       for (const llvm::Instruction *Prev = Anchor->getPrevNode();
            Prev != nullptr && Steps < 48; Prev = Prev->getPrevNode(), ++Steps) {
@@ -142,6 +141,9 @@ Statement formatRevertStatement(const llvm::Instruction &I,
         }
         if (const auto *CI =
                 llvm::dyn_cast<llvm::ConstantInt>(Store->getValueOperand())) {
+          if (OutStore != nullptr) {
+            *OutStore = Store;
+          }
           return CI->getValue().zextOrTrunc(256);
         }
         return std::nullopt;
@@ -152,21 +154,197 @@ Statement formatRevertStatement(const llvm::Instruction &I,
     auto extractDecodedString =
         [&](const llvm::Instruction *Anchor, const llvm::Value *BaseInt,
             const llvm::Value *BasePtr,
-            std::uint64_t Len) -> std::optional<std::string> {
+            std::uint64_t Len,
+            std::vector<const llvm::StoreInst *> *StoresOut)
+        -> std::optional<std::string> {
       const unsigned NumWords = static_cast<unsigned>((Len + 31) / 32);
       std::vector<llvm::APInt> Words;
       Words.reserve(NumWords);
       for (unsigned W = 0; W < NumWords; ++W) {
         const std::uint64_t ByteOff = 68 + static_cast<std::uint64_t>(W) * 32;
+        const llvm::StoreInst *MatchedStore = nullptr;
         std::optional<llvm::APInt> Word =
-            findStoredConstWord(Anchor, BaseInt, BasePtr, ByteOff);
+            findStoredConstWord(Anchor, BaseInt, BasePtr, ByteOff,
+                                &MatchedStore);
         if (!Word) {
           return std::nullopt;
+        }
+        if (StoresOut != nullptr && MatchedStore != nullptr) {
+          StoresOut->push_back(MatchedStore);
         }
         Words.push_back(std::move(*Word));
       }
       return decodeAsciiErrorString(Words, Len);
     };
+
+    // Consume every store that builds an Error(string) payload relative to
+    // the revert buffer base: selector at 0, ABI offset at 4, length at 36,
+    // and the string words starting at 68.
+    auto consumeStringBufferStores =
+        [&](const llvm::Instruction *Anchor, const llvm::Value *BaseInt,
+            const llvm::Value *BasePtr,
+            std::uint64_t StringLen) -> bool {
+      if (ConsumedStores == nullptr) {
+        return false;
+      }
+      bool MatchedAny = false;
+      std::vector<std::uint64_t> Offsets{0, 4, 36};
+      const std::uint64_t NumWords =
+          (StringLen + 31) / 32;
+      for (std::uint64_t W = 0; W < NumWords; ++W) {
+        Offsets.push_back(68 + W * 32);
+      }
+      unsigned Steps = 0;
+      for (const llvm::Instruction *Prev = Anchor->getPrevNode();
+           Prev != nullptr && Steps < 64;
+           Prev = Prev->getPrevNode(), ++Steps) {
+        const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Prev);
+        if (Store == nullptr) {
+          continue;
+        }
+        for (std::uint64_t Off : Offsets) {
+          if (matchMemStoreOffset(Store->getPointerOperand(), BaseInt,
+                                  BasePtr, Off)) {
+            ConsumedStores->insert(Store);
+            MatchedAny = true;
+            break;
+          }
+        }
+      }
+      return MatchedAny;
+    };
+
+    if (std::optional<std::string> Literal = getStringMetadata(
+            I, "notdec.solidity_revert.error_string_literal")) {
+      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+      if (Call != nullptr && Call->arg_size() >= 3) {
+        const llvm::Value *OffsetVal = Call->getArgOperand(1);
+        const llvm::Value *BasePtr = nullptr;
+        if (const auto *P2I = llvm::dyn_cast<llvm::PtrToIntInst>(OffsetVal)) {
+          BasePtr = P2I->getOperand(0)->stripPointerCasts();
+        }
+        bool Matched =
+            consumeStringBufferStores(&I, OffsetVal, BasePtr, Literal->size());
+        if (!Matched && ConsumedStores != nullptr) {
+          auto TryBase = [&](const llvm::Value *BaseInt,
+                             const llvm::Value *ExplicitPtr) -> bool {
+            if (BaseInt == nullptr) {
+              return false;
+            }
+            const llvm::Value *CandidatePtr = ExplicitPtr;
+            if (CandidatePtr == nullptr) {
+              if (const auto *P2I =
+                      llvm::dyn_cast<llvm::PtrToIntInst>(BaseInt)) {
+                CandidatePtr = P2I->getOperand(0)->stripPointerCasts();
+              }
+            }
+            return consumeStringBufferStores(&I, BaseInt, CandidatePtr,
+                                             Literal->size());
+          };
+          auto IsFreeMemoryPointerValue =
+              [&](const llvm::Value *V) -> bool {
+            if (V == nullptr) {
+              return false;
+            }
+            V = V->stripPointerCasts();
+            if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(V)) {
+              const llvm::Value *Off = memoryOffsetOfPointer(
+                  Load->getPointerOperand()->stripPointerCasts());
+              if (Off != nullptr) {
+                std::optional<llvm::APInt> CI = constantIntValue(Off);
+                if (CI.has_value() && CI->getActiveBits() <= 64 &&
+                    CI->getZExtValue() == 64) {
+                  return true;
+                }
+              }
+            }
+            if (const auto *P2I = llvm::dyn_cast<llvm::PtrToIntInst>(V)) {
+              return isHostAllocationPointer(
+                  P2I->getOperand(0)->stripPointerCasts());
+            }
+            return isHostAllocationPointer(V);
+          };
+          // A reloaded free-memory base leaves the trailing size as
+          // `sub (base + tail), reloaded_base`; recover the write base from
+          // that subtraction (mirroring SolidityRevertPass's trailing payload
+          // base fallback).
+          const llvm::Value *AltBase = nullptr;
+          if (const auto *Size = llvm::dyn_cast<llvm::BinaryOperator>(
+                  Call->getArgOperand(2));
+              Size != nullptr &&
+              Size->getOpcode() == llvm::Instruction::Sub &&
+              (Size->getOperand(1) == OffsetVal ||
+               (IsFreeMemoryPointerValue(Size->getOperand(1)) &&
+                IsFreeMemoryPointerValue(OffsetVal)))) {
+            if (const auto *End = llvm::dyn_cast<llvm::BinaryOperator>(
+                    Size->getOperand(0));
+                End != nullptr &&
+                End->getOpcode() == llvm::Instruction::Add) {
+              for (unsigned K = 0; K < 2; ++K) {
+                std::optional<llvm::APInt> Tail =
+                    constantIntValue(End->getOperand(1 - K));
+                if (Tail.has_value() && Tail->getActiveBits() <= 64 &&
+                    Tail->getZExtValue() >= 4) {
+                  AltBase = End->getOperand(K);
+                  break;
+                }
+              }
+            }
+          }
+          if (TryBase(AltBase, nullptr)) {
+            Matched = true;
+          }
+          // The revert base may be a reload of the free-memory slot (0x40)
+          // while the payload stores use an earlier load of the same slot in
+          // the same basic block.  Backtrack to that earlier load as the base.
+          if (!Matched) {
+            const auto *Reload =
+                llvm::dyn_cast<llvm::LoadInst>(OffsetVal);
+            if (Reload != nullptr) {
+              auto SameMemorySlot = [&](const llvm::Value *A,
+                                        const llvm::Value *B) -> bool {
+                const llvm::Value *PA = A->stripPointerCasts();
+                const llvm::Value *PB = B->stripPointerCasts();
+                if (PA == PB) {
+                  return true;
+                }
+                const llvm::Value *OA = memoryOffsetOfPointer(PA);
+                const llvm::Value *OB = memoryOffsetOfPointer(PB);
+                if (OA == nullptr || OB == nullptr) {
+                  return false;
+                }
+                if (OA == OB) {
+                  return true;
+                }
+                std::optional<llvm::APInt> CA = constantIntValue(OA);
+                std::optional<llvm::APInt> CB = constantIntValue(OB);
+                return CA.has_value() && CB.has_value() && *CA == *CB;
+              };
+              for (const llvm::Instruction *Prev = I.getPrevNode();
+                   Prev != nullptr; Prev = Prev->getPrevNode()) {
+                const auto *PrevLoad =
+                    llvm::dyn_cast<llvm::LoadInst>(Prev);
+                if (PrevLoad == nullptr || PrevLoad == Reload ||
+                    PrevLoad->getType() != Reload->getType()) {
+                  continue;
+                }
+                if (!SameMemorySlot(PrevLoad->getPointerOperand(),
+                                    Reload->getPointerOperand())) {
+                  continue;
+                }
+                if (TryBase(PrevLoad, nullptr)) {
+                  Matched = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      return makeStmt(RequireStatement{
+          makeExpr(LiteralExpr{"false", ""}),
+          {makeExpr(LiteralExpr{solidityStringLiteral(*Literal), ""})}});
+    }
 
     if (std::optional<std::string> LengthStr =
             getStringMetadata(I, "notdec.solidity_revert.error_string_length")) {
@@ -180,8 +358,16 @@ Statement formatRevertStatement(const llvm::Instruction &I,
         if (const auto *P2I = llvm::dyn_cast<llvm::PtrToIntInst>(OffsetVal)) {
           BasePtr = P2I->getOperand(0)->stripPointerCasts();
         }
+        std::vector<const llvm::StoreInst *> UsedStores;
         if (std::optional<std::string> Text =
-                extractDecodedString(&I, OffsetVal, BasePtr, Len)) {
+                extractDecodedString(&I, OffsetVal, BasePtr, Len,
+                                     &UsedStores)) {
+          if (ConsumedStores != nullptr) {
+            for (const llvm::StoreInst *Store : UsedStores) {
+              ConsumedStores->insert(Store);
+            }
+          }
+          consumeStringBufferStores(&I, OffsetVal, BasePtr, Len);
           return makeStmt(RequireStatement{
               makeExpr(LiteralExpr{"false", ""}),
               {makeExpr(LiteralExpr{solidityStringLiteral(*Text), ""})}});
@@ -218,13 +404,31 @@ Statement formatRevertStatement(const llvm::Instruction &I,
                     llvm::dyn_cast<llvm::PtrToIntInst>(StoreBase)) {
               StoreBasePtr = P2I->getOperand(0)->stripPointerCasts();
             }
+            const llvm::StoreInst *Hdr32Store = nullptr;
+            const llvm::StoreInst *HdrLenStore = nullptr;
             std::optional<llvm::APInt> Hdr32 =
-                findStoredConstInt(&I, StoreBase, StoreBasePtr, 4);
+                findStoredConstInt(&I, StoreBase, StoreBasePtr, 4,
+                                   &Hdr32Store);
             std::optional<llvm::APInt> HdrLen =
-                findStoredConstInt(&I, StoreBase, StoreBasePtr, 36);
+                findStoredConstInt(&I, StoreBase, StoreBasePtr, 36,
+                                   &HdrLenStore);
             if (Hdr32 && *Hdr32 == 32 && HdrLen && *HdrLen == Len) {
+              std::vector<const llvm::StoreInst *> UsedStores;
               if (std::optional<std::string> Text =
-                      extractDecodedString(&I, StoreBase, StoreBasePtr, Len)) {
+                      extractDecodedString(&I, StoreBase, StoreBasePtr, Len,
+                                           &UsedStores)) {
+                if (ConsumedStores != nullptr) {
+                  if (Hdr32Store != nullptr) {
+                    ConsumedStores->insert(Hdr32Store);
+                  }
+                  if (HdrLenStore != nullptr) {
+                    ConsumedStores->insert(HdrLenStore);
+                  }
+                  for (const llvm::StoreInst *Store : UsedStores) {
+                    ConsumedStores->insert(Store);
+                  }
+                }
+                consumeStringBufferStores(&I, StoreBase, StoreBasePtr, Len);
                 return makeStmt(RequireStatement{
                     makeExpr(LiteralExpr{"false", ""}),
                     {makeExpr(LiteralExpr{
@@ -545,6 +749,7 @@ Statement formatRevertStatement(const llvm::Instruction &I,
               if (!Text) {
                 return std::nullopt;
               }
+              consumeStringBufferStores(HelperCall, OffsetVal, BasePtr, Len);
               return makeStmt(RequireStatement{
                   makeExpr(LiteralExpr{"false", ""}),
                   {makeExpr(LiteralExpr{solidityStringLiteral(*Text), ""})}});
@@ -630,17 +835,29 @@ Statement formatRevertStatement(const llvm::Instruction &I,
           return E;
         };
 
-        ExprPtr OffsetExpr =
-            wordOperandExpr(valueExpr(*OffsetVal), *OffsetVal);
-        bool OffsetResolved = !containsUnresolvedValue(OffsetExpr) &&
-                              !containsBareDynamicValue(OffsetExpr);
+        std::optional<ExprPtr> OffsetExpr;
+        bool OffsetComputed = false;
+        auto GetOffsetExpr = [&]() -> std::optional<ExprPtr> {
+          if (!OffsetComputed) {
+            OffsetComputed = true;
+            ExprPtr Off =
+                wordOperandExpr(valueExpr(*OffsetVal), *OffsetVal);
+            if (!containsUnresolvedValue(Off) &&
+                !containsBareDynamicValue(Off)) {
+              OffsetExpr = std::move(Off);
+            }
+          }
+          return OffsetExpr;
+        };
         bool AllRendered = true;
+        std::vector<const llvm::StoreInst *> UsedStores;
         std::vector<ExprPtr> Args;
         Args.reserve(Spec->Params.size());
         for (std::size_t W = 0; W < Spec->Params.size(); ++W) {
           const std::uint64_t ByteOff = 4 + 32 * W;
           bool FoundStore = false;
           bool StoreUnresolved = false;
+          const llvm::StoreInst *FoundStoreInst = nullptr;
           ExprPtr Arg;
           unsigned Steps = 0;
           for (const llvm::Instruction *Prev = I.getPrevNode();
@@ -652,6 +869,7 @@ Statement formatRevertStatement(const llvm::Instruction &I,
               continue;
             }
             FoundStore = true;
+            FoundStoreInst = Store;
             Arg = valueExpr(*Store->getValueOperand());
             if (containsUnresolvedValue(Arg) ||
                 containsBareDynamicValue(Arg)) {
@@ -664,11 +882,12 @@ Statement formatRevertStatement(const llvm::Instruction &I,
             break;
           }
           if (!FoundStore) {
-            if (!OffsetResolved) {
+            std::optional<ExprPtr> Offset = GetOffsetExpr();
+            if (!Offset) {
               AllRendered = false;
               break;
             }
-            Arg = makeEvmMloadExpr(OffsetExpr, ByteOff);
+            Arg = makeEvmMloadExpr(*Offset, ByteOff);
           }
           llvm::StringRef Type(Spec->Params[W].Type);
           if (Type == "address") {
@@ -692,8 +911,30 @@ Statement formatRevertStatement(const llvm::Instruction &I,
                 makeExpr(IdentifierExpr{Type.str()}), {std::move(Arg)}, {}});
           }
           Args.push_back(std::move(Arg));
+          if (FoundStore && FoundStoreInst != nullptr) {
+            UsedStores.push_back(FoundStoreInst);
+          }
         }
         if (AllRendered) {
+          // The selector word at offset 0 is also part of the consumed custom
+          // error payload even though the high-level form only reads args.
+          unsigned Steps = 0;
+          for (const llvm::Instruction *Prev = I.getPrevNode();
+               Prev != nullptr && Steps < 48;
+               Prev = Prev->getPrevNode(), ++Steps) {
+            const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Prev);
+            if (Store == nullptr ||
+                !matchStoreOffset(Store->getPointerOperand(), 0)) {
+              continue;
+            }
+            UsedStores.push_back(Store);
+            break;
+          }
+          if (ConsumedStores != nullptr) {
+            for (const llvm::StoreInst *Store : UsedStores) {
+              ConsumedStores->insert(Store);
+            }
+          }
           return makeStmt(RevertStatement{
               makeExpr(IdentifierExpr{Spec->Name}), std::move(Args), ""});
         }

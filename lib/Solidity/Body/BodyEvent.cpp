@@ -14,22 +14,27 @@ public:
   EventRenderStateSnapshot()
       : IntrinsicUses(currentContext().IntrinsicUses),
         AllocBases(currentContext().AllocBases),
-        NextAllocBase(currentContext().NextAllocBase) {}
+        NextAllocBase(currentContext().NextAllocBase),
+        AllocState(saveAllocLocalState()) {}
 
   void restore() {
     currentContext().IntrinsicUses = IntrinsicUses;
     currentContext().AllocBases = AllocBases;
     currentContext().NextAllocBase = NextAllocBase;
+    restoreAllocLocalState(std::move(AllocState));
   }
 
 private:
   std::set<std::string> IntrinsicUses;
   std::map<const llvm::Value *, unsigned> AllocBases;
   unsigned NextAllocBase = 0;
+  AllocLocalStateSnapshot AllocState;
 };
 
 EventDataRecovery recoverEventDataWords(const llvm::CallBase &Call,
-                                        unsigned DataWords) {
+                                        unsigned DataWords,
+                                        std::set<const llvm::StoreInst *>
+                                            *ConsumedStores) {
   EventDataRecovery Result;
   if (DataWords == 0) {
     return Result;
@@ -39,7 +44,9 @@ EventDataRecovery recoverEventDataWords(const llvm::CallBase &Call,
   if (const auto *P2I = llvm::dyn_cast<llvm::PtrToIntInst>(OffsetVal)) {
     BasePtr = P2I->getOperand(0)->stripPointerCasts();
   }
-  auto findStoredWord = [&](unsigned WordIdx) -> std::optional<ExprPtr> {
+  auto findStoredWord =
+      [&](unsigned WordIdx,
+          const llvm::StoreInst **OutStore = nullptr) -> std::optional<ExprPtr> {
     const std::uint64_t ByteOff = static_cast<std::uint64_t>(WordIdx) * 32;
     unsigned Steps = 0;
     for (const llvm::Instruction *Prev = Call.getPrevNode();
@@ -95,6 +102,9 @@ EventDataRecovery recoverEventDataWords(const llvm::CallBase &Call,
         ExprPtr ValExpr = valueExpr(*Store->getValueOperand());
         if (!containsUnresolvedValue(ValExpr) &&
             !containsBareDynamicValue(ValExpr)) {
+          if (OutStore != nullptr) {
+            *OutStore = Store;
+          }
           return ValExpr;
         }
         Snapshot.restore();
@@ -105,9 +115,14 @@ EventDataRecovery recoverEventDataWords(const llvm::CallBase &Call,
   };
 
   std::vector<std::optional<ExprPtr>> StoredWords(DataWords);
+  std::vector<const llvm::StoreInst *> StoredStores(DataWords, nullptr);
   bool NeedMemoryRead = false;
   for (unsigned W = 0; W < DataWords; ++W) {
-    StoredWords[W] = findStoredWord(W);
+    StoredWords[W] = findStoredWord(W, &StoredStores[W]);
+    if (StoredWords[W].has_value() && ConsumedStores != nullptr &&
+        StoredStores[W] != nullptr) {
+      ConsumedStores->insert(StoredStores[W]);
+    }
     if (!StoredWords[W].has_value()) {
       NeedMemoryRead = true;
     }
@@ -200,14 +215,15 @@ ExprPtr convertEventArgument(ExprPtr Arg, llvm::StringRef Type) {
 
 } // namespace
 
-Statement formatEventStatement(const llvm::Instruction &I,
-                                            llvm::StringRef Kind) {
+Statement formatEventStatement(
+    const llvm::Instruction &I, llvm::StringRef Kind,
+    std::set<const llvm::StoreInst *> *ConsumedStores) {
   if (std::optional<KnownEventSpec> Known = lookupKnownEvent(I)) {
     const auto *Call = llvm::cast<llvm::CallBase>(&I);
     std::vector<ExprPtr> TopicArgs = getEventTopicArguments(I);
     EventDataRecovery Data;
     if (Known->DataWords > 0) {
-      Data = recoverEventDataWords(*Call, Known->DataWords);
+      Data = recoverEventDataWords(*Call, Known->DataWords, ConsumedStores);
     }
     std::vector<ExprPtr> Args;
     Args.reserve(Known->Params.size());
@@ -240,7 +256,8 @@ Statement formatEventStatement(const llvm::Instruction &I,
     const std::size_t TopicCount = Args.size();
     if (Types.size() > TopicCount) {
       EventDataRecovery Data = recoverEventDataWords(
-          *Call, static_cast<unsigned>(Types.size() - TopicCount));
+          *Call, static_cast<unsigned>(Types.size() - TopicCount),
+          ConsumedStores);
       for (ExprPtr &DataArg : Data.Args) {
         Args.push_back(std::move(DataArg));
       }

@@ -1,5 +1,8 @@
 #include "BodyBuilderInternal.h"
 
+#include <limits>
+#include <llvm/IR/Operator.h>
+
 namespace notdec::backend::solidity::detail {
 
 
@@ -234,19 +237,26 @@ const llvm::Value *memoryOffsetOfPointer(const llvm::Value *Pointer) {
   if (Pointer == nullptr) {
     return nullptr;
   }
+  Pointer = Pointer->stripPointerCasts();
   if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Pointer)) {
     return ITP->getOperand(0);
   }
   if (const auto *Expr = llvm::dyn_cast<llvm::ConstantExpr>(Pointer);
-      Expr != nullptr && Expr->getOpcode() == llvm::Instruction::IntToPtr) {
+      Expr != nullptr && Expr->getOpcode() == llvm::Instruction::IntToPtr &&
+      Expr->getNumOperands() == 1) {
     return Expr->getOperand(0);
   }
-  if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Pointer);
-      GEP != nullptr && GEP->getNumOperands() == 3) {
-    const auto *Base =
-        llvm::dyn_cast<llvm::GlobalVariable>(GEP->getPointerOperand());
+  if (const auto *GEP = llvm::dyn_cast<llvm::GEPOperator>(Pointer)) {
+    const auto *Base = llvm::dyn_cast<llvm::GlobalVariable>(
+        GEP->getPointerOperand()->stripPointerCasts());
     if (Base != nullptr && Base->getName().starts_with("notdec_evm_memory")) {
-      return GEP->getOperand(2);
+      const unsigned NumIndices = GEP->getNumIndices();
+      if (NumIndices == 2) {
+        return GEP->getOperand(2);
+      }
+      if (NumIndices == 1 && GEP->getSourceElementType()->isIntegerTy(8)) {
+        return GEP->getOperand(1);
+      }
     }
   }
   return nullptr;
@@ -275,6 +285,56 @@ bool isHostAllocationPointer(const llvm::Value *V) {
 std::optional<ExprPtr> allocBaseForPointer(const llvm::Value *Ptr) {
   if (Ptr == nullptr || !isHostAllocationPointer(Ptr)) {
     return std::nullopt;
+  }
+  // When the current function's alloc-local scope is active, every referenced
+  // allocation gets one function-level local ("mem_N") that is assigned once
+  // at the allocation's definition point with __evm_alloc(size).  All uses of
+  // the same allocation base share that local instead of advancing the EVM
+  // free-memory pointer again.
+  if (currentContext().AllocLocals != nullptr &&
+      currentContext().AllocReservedNames != nullptr &&
+      currentContext().AllocLocalNames != nullptr &&
+      currentContext().NextAllocLocalIndex != nullptr) {
+    AllocLocalMap &Locals = *currentContext().AllocLocals;
+    auto It = Locals.find(Ptr);
+    if (It != Locals.end()) {
+      recordIntrinsicUse("__evm_alloc");
+      return makeExpr(IdentifierExpr{It->second});
+    }
+    const auto *Call = llvm::dyn_cast<llvm::CallBase>(Ptr);
+    if (Call != nullptr) {
+      auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+      auto SavedAllocBases = currentContext().AllocBases;
+      const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+      auto SavedAllocState = saveAllocLocalState();
+      std::optional<ExprPtr> SizeExpr = allocationSizeExpr(*Call);
+      bool SizeOk = SizeExpr.has_value() &&
+                    !containsUnresolvedValue(*SizeExpr) &&
+                    !containsBareDynamicValue(*SizeExpr);
+      if (SizeOk) {
+        std::string Name;
+        unsigned &Next = *currentContext().NextAllocLocalIndex;
+        std::set<std::string> &Reserved =
+            *currentContext().AllocReservedNames;
+        do {
+          Name = "mem_" + std::to_string(Next++);
+        } while (nameIsTaken(Name, currentContext().ParameterTypes,
+                             currentContext().ArgumentNames,
+                             currentContext().StorageSlots) ||
+                 !Reserved.insert(Name).second);
+        Locals.emplace(Ptr, Name);
+        currentContext().AllocLocalNames->push_back(Name);
+        recordIntrinsicUse("__evm_alloc");
+        (void)SavedAllocState;
+        return makeExpr(IdentifierExpr{Name});
+      }
+      // The size expression could not be rendered safely; roll back the
+      // speculative preview and fall back to the legacy symbolic base.
+      restoreAllocLocalState(std::move(SavedAllocState));
+      currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+      currentContext().AllocBases = std::move(SavedAllocBases);
+      currentContext().NextAllocBase = SavedNextAllocBase;
+    }
   }
   // The same pointer always maps to the same index, so a helper body that
   // is re-rendered during the emittability fixed point stays identical.
@@ -332,12 +392,23 @@ std::optional<ExprPtr> evmBuiltinEscapeExpr(const llvm::CallBase &Call) {
         return std::nullopt;
       }
     }
+    auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+    auto SavedAllocBases = currentContext().AllocBases;
+    const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+    auto SavedAllocState = saveAllocLocalState();
+    auto Rollback = [&]() {
+      restoreAllocLocalState(std::move(SavedAllocState));
+      currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+      currentContext().AllocBases = std::move(SavedAllocBases);
+      currentContext().NextAllocBase = SavedNextAllocBase;
+    };
     std::vector<ExprPtr> Args;
     Args.reserve(Spec.Words);
     for (unsigned I = Leading; I < Call.arg_size(); ++I) {
       const llvm::Value *Operand = Call.getArgOperand(I);
       ExprPtr Arg = wordOperandExpr(valueExpr(*Operand), *Operand);
       if (containsUnresolvedValue(Arg) || containsBareDynamicValue(Arg)) {
+        Rollback();
         return std::nullopt;
       }
       Args.push_back(std::move(Arg));
@@ -381,12 +452,23 @@ std::optional<ExprPtr> evmCallEscapeExpr(const llvm::CallBase &Call) {
   if (Call.arg_size() != kRuntimeArgs + WordArgs) {
     return std::nullopt;
   }
+  auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+  auto SavedAllocBases = currentContext().AllocBases;
+  const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+  auto SavedAllocState = saveAllocLocalState();
+  auto Rollback = [&]() {
+    restoreAllocLocalState(std::move(SavedAllocState));
+    currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+    currentContext().AllocBases = std::move(SavedAllocBases);
+    currentContext().NextAllocBase = SavedNextAllocBase;
+  };
   std::vector<ExprPtr> Args;
   Args.reserve(WordArgs);
   for (unsigned I = 0; I < WordArgs; ++I) {
     const llvm::Value *Operand = Call.getArgOperand(kRuntimeArgs + I);
     ExprPtr Arg = wordOperandExpr(valueExpr(*Operand), *Operand);
     if (containsUnresolvedValue(Arg) || containsBareDynamicValue(Arg)) {
+      Rollback();
       return std::nullopt;
     }
     Args.push_back(std::move(Arg));
@@ -394,6 +476,516 @@ std::optional<ExprPtr> evmCallEscapeExpr(const llvm::CallBase &Call) {
   recordIntrinsicUse(Intrinsic.str());
   return makeExpr(CallExpr{makeExpr(IdentifierExpr{Intrinsic.str()}),
                            std::move(Args), {}});
+}
+
+
+const std::string *allocLocalName(const llvm::Value *Ptr) {
+  if (Ptr == nullptr || currentContext().AllocLocals == nullptr) {
+    return nullptr;
+  }
+  auto It = currentContext().AllocLocals->find(Ptr);
+  return It == currentContext().AllocLocals->end() ? nullptr : &It->second;
+}
+
+
+namespace {
+
+void collectMemoryBaseRootsImpl(
+    const llvm::Value *V,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &Out,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &Visited,
+    unsigned Depth) {
+  if (V == nullptr || Depth > 32) {
+    return;
+  }
+  V = V->stripPointerCasts();
+  if (!Visited.insert(V).second) {
+    return;
+  }
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V)) {
+    switch (CE->getOpcode()) {
+    case llvm::Instruction::IntToPtr:
+    case llvm::Instruction::PtrToInt:
+    case llvm::Instruction::BitCast:
+    case llvm::Instruction::GetElementPtr:
+      for (const llvm::Use &Op : CE->operands()) {
+        collectMemoryBaseRootsImpl(Op.get(), Out, Visited, Depth + 1);
+      }
+      break;
+    default:
+      break;
+    }
+    return;
+  }
+  if (llvm::isa<llvm::Constant>(V)) {
+    return;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    if (isHostAllocationPointer(Call)) {
+      Out.insert(Call);
+      return;
+    }
+    if (isRenderedHelperCall(*Call) && !Call->getType()->isVoidTy()) {
+      Out.insert(Call);
+    }
+    return;
+  }
+  if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(V)) {
+    if (Arg->getArgNo() >= 4) {
+      Out.insert(Arg);
+    }
+    return;
+  }
+  if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(V)) {
+    collectMemoryBaseRootsImpl(Cast->getOperand(0), Out, Visited, Depth + 1);
+    return;
+  }
+  if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(V)) {
+    collectMemoryBaseRootsImpl(GEP->getPointerOperand(), Out, Visited,
+                               Depth + 1);
+    return;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    collectMemoryBaseRootsImpl(BO->getOperand(0), Out, Visited, Depth + 1);
+    collectMemoryBaseRootsImpl(BO->getOperand(1), Out, Visited, Depth + 1);
+    return;
+  }
+  if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I) {
+      collectMemoryBaseRootsImpl(Phi->getIncomingValue(I), Out, Visited,
+                                 Depth + 1);
+    }
+    return;
+  }
+  if (const auto *Select = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    collectMemoryBaseRootsImpl(Select->getTrueValue(), Out, Visited,
+                               Depth + 1);
+    collectMemoryBaseRootsImpl(Select->getFalseValue(), Out, Visited,
+                               Depth + 1);
+    return;
+  }
+}
+
+std::optional<std::uint64_t>
+constantOffsetFromBase(const llvm::Value *V, const llvm::Value *Base,
+                       unsigned Depth) {
+  if (V == nullptr || Depth > 16) {
+    return std::nullopt;
+  }
+  V = V->stripPointerCasts();
+  if (V == Base) {
+    return std::uint64_t{0};
+  }
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V)) {
+    if (CE->getOpcode() == llvm::Instruction::IntToPtr ||
+        CE->getOpcode() == llvm::Instruction::PtrToInt ||
+        CE->getOpcode() == llvm::Instruction::BitCast) {
+      return constantOffsetFromBase(CE->getOperand(0), Base, Depth + 1);
+    }
+    return std::nullopt;
+  }
+  if (const auto *PTI = llvm::dyn_cast<llvm::PtrToIntInst>(V)) {
+    return constantOffsetFromBase(PTI->getOperand(0), Base, Depth + 1);
+  }
+  if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(V)) {
+    return constantOffsetFromBase(ITP->getOperand(0), Base, Depth + 1);
+  }
+  if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(V)) {
+    std::optional<std::uint64_t> BaseOff =
+        constantOffsetFromBase(GEP->getPointerOperand(), Base, Depth + 1);
+    if (!BaseOff) {
+      return std::nullopt;
+    }
+    llvm::APInt ConstOff(64, 0);
+    if (GEP->accumulateConstantOffset(GEP->getModule()->getDataLayout(),
+                                      ConstOff) &&
+        !ConstOff.isNegative()) {
+      std::uint64_t Add = ConstOff.getZExtValue();
+      if (*BaseOff > std::numeric_limits<std::uint64_t>::max() - Add) {
+        return std::nullopt;
+      }
+      return *BaseOff + Add;
+    }
+    return std::nullopt;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::Add) {
+      for (unsigned I = 0; I < 2; ++I) {
+        std::optional<std::uint64_t> BaseOff =
+            constantOffsetFromBase(BO->getOperand(I), Base, Depth + 1);
+        if (!BaseOff) {
+          continue;
+        }
+        std::optional<llvm::APInt> CI =
+            constantIntValue(BO->getOperand(1 - I));
+        if (!CI || CI->getActiveBits() > 64) {
+          return std::nullopt;
+        }
+        std::uint64_t Add = CI->getZExtValue();
+        if (*BaseOff > std::numeric_limits<std::uint64_t>::max() - Add) {
+          return std::nullopt;
+        }
+        return *BaseOff + Add;
+      }
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+
+void collectMemoryBaseRoots(
+    const llvm::Value *V,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &Out,
+    unsigned Depth) {
+  llvm::SmallPtrSet<const llvm::Value *, 32> Visited;
+  collectMemoryBaseRootsImpl(V, Out, Visited, Depth);
+}
+
+
+// A calloc_unbounded() allocation has no size at its definition point.  Keep
+// a conservative reserve covering the largest constant offset any use reaches
+// from the base (minimum 256 bytes), so later allocations do not overlap the
+// buffer's constant writes.
+std::uint64_t unboundedReserveBytes(const llvm::CallBase &Call) {
+  const llvm::Function *F = Call.getFunction();
+  if (F == nullptr || F->getParent() == nullptr) {
+    return 256;
+  }
+  const llvm::DataLayout &DL = F->getParent()->getDataLayout();
+  std::uint64_t MaxExtent = 0;
+  auto NoteOffset = [&](std::uint64_t Off, std::uint64_t Width) {
+    if (Off > std::numeric_limits<std::uint64_t>::max() - Width) {
+      MaxExtent = std::numeric_limits<std::uint64_t>::max();
+      return;
+    }
+    MaxExtent = std::max(MaxExtent, Off + Width);
+  };
+  for (const llvm::BasicBlock &BB : *F) {
+    for (const llvm::Instruction &I : BB) {
+      if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        if (auto Off =
+                constantOffsetFromBase(Store->getPointerOperand(), &Call, 0)) {
+          llvm::Type *Ty = Store->getValueOperand()->getType();
+          std::uint64_t Width =
+              Ty->isSized() ? DL.getTypeStoreSize(Ty).getFixedValue() : 32;
+          NoteOffset(*Off, Width > 0 ? Width : 32);
+        }
+        continue;
+      }
+      if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (auto Off =
+                constantOffsetFromBase(Load->getPointerOperand(), &Call, 0)) {
+          llvm::Type *Ty = Load->getType();
+          std::uint64_t Width =
+              Ty->isSized() ? DL.getTypeStoreSize(Ty).getFixedValue() : 32;
+          NoteOffset(*Off, Width > 0 ? Width : 32);
+        }
+        continue;
+      }
+      for (const llvm::Value *Op : I.operands()) {
+        if (auto Off = constantOffsetFromBase(Op, &Call, 0)) {
+          NoteOffset(*Off, 32);
+        }
+      }
+    }
+  }
+  if (MaxExtent == std::numeric_limits<std::uint64_t>::max()) {
+    return 256;
+  }
+  return std::max<std::uint64_t>(256, MaxExtent);
+}
+
+
+std::optional<ExprPtr> allocationSizeExpr(const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr) {
+    return std::nullopt;
+  }
+  llvm::StringRef Name = Callee->getName();
+  if (Name == "calloc") {
+    if (Call.arg_size() != 2) {
+      return std::nullopt;
+    }
+    const llvm::Value *CountV = Call.getArgOperand(0);
+    const llvm::Value *SizeV = Call.getArgOperand(1);
+    if (llvm::isa<llvm::UndefValue, llvm::PoisonValue>(CountV) ||
+        llvm::isa<llvm::UndefValue, llvm::PoisonValue>(SizeV)) {
+      return std::nullopt;
+    }
+    std::optional<llvm::APInt> CountCI = constantIntValue(CountV);
+    std::optional<llvm::APInt> SizeCI = constantIntValue(SizeV);
+    if (CountCI.has_value() && SizeCI.has_value()) {
+      llvm::APInt Count = CountCI->zextOrTrunc(256);
+      llvm::APInt Size = SizeCI->zextOrTrunc(256);
+      bool Overflow = false;
+      llvm::APInt Product = Count.umul_ov(Size, Overflow);
+      if (Overflow) {
+        // A wrapped n*s would corrupt slot 0x40; reserve a small safe size
+        // instead of emitting a wrapped allocation extent.
+        return makeExpr(LiteralExpr{"256", ""});
+      }
+      return makeExpr(LiteralExpr{formatInteger(Product), ""});
+    }
+    if (CountCI.has_value() && CountCI->isOne()) {
+      ExprPtr SizeExpr = wordOperandExpr(valueExpr(*SizeV), *SizeV);
+      if (containsUnresolvedValue(SizeExpr) ||
+          containsBareDynamicValue(SizeExpr)) {
+        return std::nullopt;
+      }
+      return SizeExpr;
+    }
+    ExprPtr CountExpr = wordOperandExpr(valueExpr(*CountV), *CountV);
+    ExprPtr SizeExpr = wordOperandExpr(valueExpr(*SizeV), *SizeV);
+    if (containsUnresolvedValue(CountExpr) ||
+        containsBareDynamicValue(CountExpr) ||
+        containsUnresolvedValue(SizeExpr) ||
+        containsBareDynamicValue(SizeExpr)) {
+      return std::nullopt;
+    }
+    return makeBinaryExpr(std::move(CountExpr), "*", std::move(SizeExpr), 20);
+  }
+  if (Name == "calloc_unbounded") {
+    return makeExpr(
+        LiteralExpr{std::to_string(unboundedReserveBytes(Call)), ""});
+  }
+  return std::nullopt;
+}
+
+
+std::optional<ExprPtr> memoryAddressExpr(const llvm::Value *Ptr) {
+  if (Ptr == nullptr) {
+    return std::nullopt;
+  }
+  const llvm::Value *P = Ptr->stripPointerCasts();
+  if (llvm::isa<llvm::ConstantPointerNull>(P)) {
+    return makeExpr(LiteralExpr{"0", ""});
+  }
+  if (const llvm::Value *Offset = memoryOffsetOfPointer(P)) {
+    ExprPtr OffsetExpr = valueExpr(*Offset);
+    if (containsUnresolvedValue(OffsetExpr) ||
+        containsBareDynamicValue(OffsetExpr)) {
+      return std::nullopt;
+    }
+    return wordOperandExpr(std::move(OffsetExpr), *Offset);
+  }
+  auto Addr = allocPointerAddressExpr(P);
+  if (!Addr || containsUnresolvedValue(*Addr) ||
+      containsBareDynamicValue(*Addr)) {
+    return std::nullopt;
+  }
+  return *Addr;
+}
+
+
+// Low-level memory copies that create/consume EVM memory side effects.  With
+// no high-level Solidity form available, render them through the assembly
+// prelude so the effect is not silently dropped.  A hidden-rewrite marker
+// suppresses the copy; an unrenderable operand preview rolls back the
+// speculative intrinsic/alloc-base state.
+std::optional<ExprPtr> evmCopyEscapeExpr(const llvm::CallBase &Call) {
+  if (hasRewriteHiddenMetadata(Call)) {
+    return std::nullopt;
+  }
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr) {
+    return std::nullopt;
+  }
+  llvm::StringRef Name = Callee->getName();
+  // EvmCalldataAccessPass lowers evm_calldatacopy to LLVM's memcpy intrinsic
+  // with a calldata-view source pointer.  Recover that copy as the same
+  // __evm_calldatacopy escape when the source pointer resolves back to the
+  // calldata base plus a byte offset.
+  if (Name.starts_with("llvm.memcpy.p0.p0.i256")) {
+    if (Call.arg_size() != 4) {
+      return std::nullopt;
+    }
+    auto ResolveCalldataOffset =
+        [](const llvm::Value *Ptr) -> std::optional<ExprPtr> {
+      if (Ptr == nullptr) {
+        return std::nullopt;
+      }
+      const llvm::Value *P = Ptr->stripPointerCasts();
+      if (isCalldataBasePointer(*P)) {
+        return makeExpr(LiteralExpr{"0", ""});
+      }
+      if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(P)) {
+        if (isCalldataBasePointer(*GEP->getPointerOperand()) &&
+            GEP->getNumIndices() == 1 &&
+            GEP->getSourceElementType()->isIntegerTy(8)) {
+          const llvm::Value *Idx = GEP->getOperand(1);
+          ExprPtr OffExpr = wordOperandExpr(valueExpr(*Idx), *Idx);
+          if (containsUnresolvedValue(OffExpr) ||
+              containsBareDynamicValue(OffExpr)) {
+            return std::nullopt;
+          }
+          return OffExpr;
+        }
+        return std::nullopt;
+      }
+      const llvm::Value *Addr = nullptr;
+      if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(P)) {
+        Addr = ITP->getOperand(0);
+      } else if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(P);
+                 CE != nullptr &&
+                 CE->getOpcode() == llvm::Instruction::IntToPtr) {
+        Addr = CE->getOperand(0);
+      }
+      if (Addr == nullptr) {
+        return std::nullopt;
+      }
+      const auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(Addr);
+      if (Add == nullptr || Add->getOpcode() != llvm::Instruction::Add) {
+        return std::nullopt;
+      }
+      for (unsigned I = 0; I < 2; ++I) {
+        const llvm::Value *Base = Add->getOperand(I);
+        const llvm::Value *Pointed = nullptr;
+        if (const auto *PTI = llvm::dyn_cast<llvm::PtrToIntInst>(Base)) {
+          Pointed = PTI->getOperand(0);
+        } else if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(Base);
+                   CE != nullptr &&
+                   CE->getOpcode() == llvm::Instruction::PtrToInt) {
+          Pointed = CE->getOperand(0);
+        }
+        if (Pointed == nullptr) {
+          continue;
+        }
+        if (!isCalldataBasePointer(*Pointed->stripPointerCasts())) {
+          continue;
+        }
+        const llvm::Value *Off = Add->getOperand(1 - I);
+        ExprPtr OffExpr = wordOperandExpr(valueExpr(*Off), *Off);
+        if (containsUnresolvedValue(OffExpr) ||
+            containsBareDynamicValue(OffExpr)) {
+          return std::nullopt;
+        }
+        return OffExpr;
+      }
+      return std::nullopt;
+    };
+    auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+    auto SavedAllocBases = currentContext().AllocBases;
+    const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+    auto SavedAllocState = saveAllocLocalState();
+    auto Rollback = [&]() {
+      restoreAllocLocalState(std::move(SavedAllocState));
+      currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+      currentContext().AllocBases = std::move(SavedAllocBases);
+      currentContext().NextAllocBase = SavedNextAllocBase;
+    };
+    std::optional<ExprPtr> SrcOffset =
+        ResolveCalldataOffset(Call.getArgOperand(1));
+    if (!SrcOffset) {
+      // Not a calldata copy; leave it dropped rather than mis-typing it.
+      Rollback();
+      return std::nullopt;
+    }
+    auto DstOffset = memoryAddressExpr(Call.getArgOperand(0));
+    if (!DstOffset || containsUnresolvedValue(*DstOffset) ||
+        containsBareDynamicValue(*DstOffset)) {
+      Rollback();
+      return std::nullopt;
+    }
+    ExprPtr SizeExpr = wordOperandExpr(
+        valueExpr(*Call.getArgOperand(2)), *Call.getArgOperand(2));
+    if (containsUnresolvedValue(SizeExpr) ||
+        containsBareDynamicValue(SizeExpr)) {
+      Rollback();
+      return std::nullopt;
+    }
+    recordIntrinsicUse("__evm_calldatacopy");
+    return makeExpr(CallExpr{
+        makeExpr(IdentifierExpr{"__evm_calldatacopy"}),
+        {std::move(*DstOffset), std::move(*SrcOffset), std::move(SizeExpr)},
+        {}});
+  }
+  llvm::StringRef Intrinsic;
+  unsigned Leading = 0;
+  if (Name == "evm_returndatacopy") {
+    Intrinsic = "__evm_returndatacopy";
+    Leading = 2;
+  } else if (Name == "evm_codecopy") {
+    Intrinsic = "__evm_codecopy";
+    Leading = 2;
+  } else if (Name == "evm_calldatacopy") {
+    Intrinsic = "__evm_calldatacopy";
+    Leading = 2;
+  } else if (Name == "evm_mcopy") {
+    Intrinsic = "__evm_mcopy";
+    Leading = 1;
+  } else {
+    return std::nullopt;
+  }
+  if (Call.arg_size() != Leading + 3) {
+    return std::nullopt;
+  }
+  auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+  auto SavedAllocBases = currentContext().AllocBases;
+  const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+  auto SavedAllocState = saveAllocLocalState();
+  std::vector<ExprPtr> Args;
+  Args.reserve(3);
+  for (unsigned I = Leading; I < Call.arg_size(); ++I) {
+    const llvm::Value *Operand = Call.getArgOperand(I);
+    ExprPtr Arg = wordOperandExpr(valueExpr(*Operand), *Operand);
+    if (containsUnresolvedValue(Arg) || containsBareDynamicValue(Arg)) {
+      restoreAllocLocalState(std::move(SavedAllocState));
+      currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+      currentContext().AllocBases = std::move(SavedAllocBases);
+      currentContext().NextAllocBase = SavedNextAllocBase;
+      return std::nullopt;
+    }
+    Args.push_back(std::move(Arg));
+  }
+  recordIntrinsicUse(Intrinsic.str());
+  return makeExpr(CallExpr{makeExpr(IdentifierExpr{Intrinsic.str()}),
+                           std::move(Args), {}});
+}
+
+
+// A raw i256 memory load rendered through __evm_mload: not a demoted SSA
+// slot, not a calldata load, and not a pointer-derived calldata access.
+bool isLowLevelMemoryLoad(const llvm::LoadInst &Load) {
+  if (!Load.getType()->isIntegerTy(256)) {
+    return false;
+  }
+  const llvm::Value *Ptr = Load.getPointerOperand();
+  if (demotedSlotName(Ptr) != nullptr) {
+    return false;
+  }
+  if (getStringMetadata(Load, "notdec.solidity.calldata.raw").has_value() ||
+      getStringMetadata(Load, "notdec.solidity.calldata.index").has_value() ||
+      getStringMetadata(Load, "notdec.solidity.calldata.length").has_value()) {
+    return false;
+  }
+  if (llvm::isa<llvm::ConstantPointerNull>(Ptr)) {
+    return true;
+  }
+  if (const llvm::Value *Offset = memoryOffsetOfPointer(Ptr)) {
+    if (dependsOnPointerAddress(*Offset)) {
+      llvm::SmallPtrSet<const llvm::Value *, 8> Roots;
+      collectMemoryBaseRoots(Offset, Roots);
+      return !Roots.empty();
+    }
+    return true;
+  }
+  if (isHostAllocationPointer(Ptr)) {
+    return true;
+  }
+  if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr)) {
+    if (isHostAllocationPointer(GEP->getPointerOperand())) {
+      return true;
+    }
+  }
+  if (const auto *PtrLoad = llvm::dyn_cast<llvm::LoadInst>(Ptr)) {
+    if (demotedSlotName(PtrLoad->getPointerOperand()) != nullptr) {
+      return true;
+    }
+  }
+  return false;
 }
 
 

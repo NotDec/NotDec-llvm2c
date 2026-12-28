@@ -230,6 +230,16 @@ std::optional<ExprPtr> allocBaseForPointer(const llvm::Value *Ptr);
 std::optional<ExprPtr> allocBaseExpr(const llvm::Value &V);
 std::optional<ExprPtr> evmBuiltinEscapeExpr(const llvm::CallBase &Call);
 std::optional<ExprPtr> evmCallEscapeExpr(const llvm::CallBase &Call);
+std::optional<ExprPtr> evmCopyEscapeExpr(const llvm::CallBase &Call);
+std::optional<ExprPtr> allocationSizeExpr(const llvm::CallBase &Call);
+std::optional<ExprPtr> memoryAddressExpr(const llvm::Value *Ptr);
+void collectMemoryBaseRoots(
+    const llvm::Value *V,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &Out,
+    unsigned Depth = 0);
+std::uint64_t unboundedReserveBytes(const llvm::CallBase &Call);
+bool isLowLevelMemoryLoad(const llvm::LoadInst &Load);
+const std::string *allocLocalName(const llvm::Value *Ptr);
 std::optional<ExprPtr> rawMemoryLoadExpr(const llvm::LoadInst &Load);
 ExprPtr makeEvmMloadExpr(ExprPtr OffsetExpr, std::uint64_t ByteOff);
 std::optional<ExprPtr> allocPointerAddressExpr(const llvm::Value *Ptr,
@@ -283,6 +293,8 @@ bool payloadStatementHasRecoveryGap(const Statement &Stmt);
 bool payloadBlockHasRecoveryGap(const Block &Body);
 bool payloadExpressionHasSideEffect(const Expression &Expr);
 bool payloadStatementHasSideEffect(const Statement &Stmt);
+bool payloadExpressionHasObservableSideEffect(const Expression &Expr);
+bool payloadStatementHasObservableSideEffect(const Statement &Stmt);
 bool containsBareDynamicValueImpl(
     const ExprPtr &Expr,
     llvm::SmallPtrSet<const Expression *, 32> &Visited);
@@ -299,19 +311,26 @@ bool needsSignedWidthBridge(const ExprPtr &Expr, llvm::StringRef TargetType);
 ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName);
 ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName = "ret0");
 const llvm::Value *ptrToIntPointerValue(const llvm::Value *V);
-const llvm::Value *findStoredValueBeforeReturn(const llvm::CallBase &Call,
-                                               const llvm::Value *StorePointer);
-const llvm::Value *findAllocatedSingleWordReturnValue(const llvm::CallBase &Call);
+const llvm::Value *findStoredValueBeforeReturn(
+    const llvm::CallBase &Call, const llvm::Value *StorePointer,
+    const llvm::StoreInst **OutStore = nullptr);
+const llvm::Value *findAllocatedSingleWordReturnValue(
+    const llvm::CallBase &Call, const llvm::StoreInst **OutStore = nullptr);
 std::optional<std::uint64_t>
 storeOffsetFromReturnBase(const llvm::Value *Pointer, const llvm::Value *BasePtr,
                           const llvm::Value *BaseInt);
-const llvm::Value *findReturnBufferStoreBefore(const llvm::CallBase &Call,
-                                               const llvm::Value *BasePtr,
-                                               const llvm::Value *BaseInt,
-                                               std::uint64_t BufferOffset);
-std::optional<Statement> formatSingleWordReturn(const llvm::CallBase &Call);
+const llvm::Value *findReturnBufferStoreBefore(
+    const llvm::CallBase &Call, const llvm::Value *BasePtr,
+    const llvm::Value *BaseInt, std::uint64_t BufferOffset,
+    const llvm::StoreInst **OutStore = nullptr);
+std::optional<Statement>
+formatSingleWordReturn(const llvm::CallBase &Call,
+                       std::set<const llvm::StoreInst *> *ConsumedStores =
+                           nullptr);
 std::optional<std::vector<Statement>>
-formatMultiWordReturn(const llvm::CallBase &Call);
+formatMultiWordReturn(const llvm::CallBase &Call,
+                      std::set<const llvm::StoreInst *> *ConsumedStores =
+                          nullptr);
 std::optional<Statement> formatRawReturnEscape(const llvm::CallBase &Call);
 std::optional<ExprPtr>
 renderOutlinedArgumentValue(const llvm::Value *Value,
@@ -365,10 +384,12 @@ std::optional<std::string>
 getEventName(const llvm::Instruction &I, llvm::StringRef Kind);
 std::vector<ExprPtr>
 getEventTopicArguments(const llvm::Instruction &I);
-Statement formatRevertStatement(const llvm::Instruction &I,
-                                             llvm::StringRef Kind);
-Statement formatEventStatement(const llvm::Instruction &I,
-                                            llvm::StringRef Kind);
+Statement formatRevertStatement(
+    const llvm::Instruction &I, llvm::StringRef Kind,
+    std::set<const llvm::StoreInst *> *ConsumedStores = nullptr);
+Statement formatEventStatement(
+    const llvm::Instruction &I, llvm::StringRef Kind,
+    std::set<const llvm::StoreInst *> *ConsumedStores = nullptr);
 std::string sanitizeIdentifier(llvm::StringRef Name);
 
 std::optional<BodyBuilder::KnownEventSpec> lookupKnownEventTable(

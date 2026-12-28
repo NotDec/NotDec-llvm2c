@@ -1,6 +1,7 @@
 #include "BodyBuilderInternal.h"
 
 #include <llvm/ADT/DenseMap.h>
+#include <functional>
 
 namespace notdec::backend::solidity::detail {
 
@@ -324,6 +325,584 @@ bool storageReadHasHazard(
     }
   }
   return false;
+}
+
+} // namespace
+
+namespace {
+
+// Which memory bases have a low-level consumer that actually reads the EVM
+// linear memory content.  Stores to unescaped bases are dead under the
+// recovered high-level semantics and are not emitted as raw mstore/mstore8.
+struct EscapedMemoryInfo {
+  llvm::SmallPtrSet<const llvm::Value *, 32> EscapedBases;
+  llvm::SmallPtrSet<const llvm::Value *, 32> EscapedRawBases;
+  llvm::SmallPtrSet<const llvm::Value *, 32> LowLevelEscapedBases;
+  llvm::SmallPtrSet<const llvm::Value *, 32> LowLevelEscapedRawBases;
+  bool RawMemoryEscaped = false;
+  bool LowLevelRawMemoryEscapeUnknownBase = false;
+};
+
+
+// Base identity of a memory region when collectMemoryBaseRoots finds no
+// tracked root (calloc/helper/argument).  Strip casts and constant offsets so
+// inttoptr(%fmp + 68), %fmp and inttoptr(%fmp) all map to %fmp, while a load
+// from the 0x40 slot remains its own base instead of collapsing every
+// buffer-relative store onto the free-memory pointer slot.
+const llvm::Value *memoryRegionBaseKey(const llvm::Value *V,
+                                       unsigned Depth = 0) {
+  if (V == nullptr || Depth > 16) {
+    return nullptr;
+  }
+  V = V->stripPointerCasts();
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V)) {
+    if (CE->getOpcode() == llvm::Instruction::IntToPtr ||
+        CE->getOpcode() == llvm::Instruction::PtrToInt ||
+        CE->getOpcode() == llvm::Instruction::BitCast) {
+      return memoryRegionBaseKey(CE->getOperand(0), Depth + 1);
+    }
+    if (CE->getOpcode() == llvm::Instruction::GetElementPtr) {
+      return memoryRegionBaseKey(CE->getOperand(0), Depth + 1);
+    }
+    return V;
+  }
+  if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(V)) {
+    return memoryRegionBaseKey(ITP->getOperand(0), Depth + 1);
+  }
+  if (const auto *PTI = llvm::dyn_cast<llvm::PtrToIntInst>(V)) {
+    return memoryRegionBaseKey(PTI->getOperand(0), Depth + 1);
+  }
+  if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(V)) {
+    return memoryRegionBaseKey(GEP->getPointerOperand(), Depth + 1);
+  }
+  if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(V)) {
+    return memoryRegionBaseKey(Cast->getOperand(0), Depth + 1);
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::Add ||
+        BO->getOpcode() == llvm::Instruction::Or) {
+      for (unsigned I = 0; I < 2; ++I) {
+        if (llvm::isa<llvm::ConstantInt>(BO->getOperand(I)) ||
+            llvm::isa<llvm::UndefValue, llvm::PoisonValue>(
+                BO->getOperand(I))) {
+          return memoryRegionBaseKey(BO->getOperand(1 - I), Depth + 1);
+        }
+      }
+    }
+    return nullptr;
+  }
+  return V;
+}
+
+
+bool isHighLevelRevertStatement(const Statement &Stmt) {
+  if (std::holds_alternative<RequireStatement>(Stmt.Node)) {
+    return true;
+  }
+  if (const auto *Revert = std::get_if<RevertStatement>(&Stmt.Node)) {
+    return Revert->Error != nullptr;
+  }
+  return false;
+}
+
+
+bool valueMayBeMemoryAddress(const llvm::Value *V, unsigned Depth = 0) {
+  if (V == nullptr || Depth > 16) {
+    return false;
+  }
+  if (V->getType()->isPointerTy()) {
+    return true;
+  }
+  V = V->stripPointerCasts();
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V)) {
+    return CE->getOpcode() == llvm::Instruction::IntToPtr ||
+           CE->getOpcode() == llvm::Instruction::PtrToInt ||
+           CE->getOpcode() == llvm::Instruction::GetElementPtr ||
+           CE->getOpcode() == llvm::Instruction::BitCast;
+  }
+  if (llvm::isa<llvm::IntToPtrInst, llvm::PtrToIntInst,
+                llvm::GetElementPtrInst>(V)) {
+    return true;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    if (isHostAllocationPointer(Call) ||
+        (isRenderedHelperCall(*Call) && !Call->getType()->isVoidTy())) {
+      return true;
+    }
+    return false;
+  }
+  if (llvm::isa<llvm::Argument>(V)) {
+    return llvm::cast<llvm::Argument>(V)->getArgNo() >= 4;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    return valueMayBeMemoryAddress(BO->getOperand(0), Depth + 1) ||
+           valueMayBeMemoryAddress(BO->getOperand(1), Depth + 1);
+  }
+  if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(V)) {
+    return valueMayBeMemoryAddress(Cast->getOperand(0), Depth + 1);
+  }
+  return false;
+}
+
+
+EscapedMemoryInfo computeEscapedMemoryInfo(
+    const llvm::Function &F,
+    const llvm::SmallPtrSetImpl<const llvm::CallBase *> &HighLevelReturns,
+    const llvm::SmallPtrSetImpl<const llvm::CallBase *> &HighLevelReverts) {
+  EscapedMemoryInfo Info;
+  auto MarkRoots = [&](const llvm::Value *V, bool RawIfEmpty,
+                       bool LowLevelConsumer) {
+    llvm::SmallPtrSet<const llvm::Value *, 8> Roots;
+    collectMemoryBaseRoots(V, Roots);
+    if (Roots.empty()) {
+      if (RawIfEmpty) {
+        Info.RawMemoryEscaped = true;
+        const llvm::Value *BaseKey = memoryRegionBaseKey(V);
+        if (BaseKey != nullptr) {
+          Info.EscapedRawBases.insert(BaseKey);
+          if (LowLevelConsumer) {
+            Info.LowLevelEscapedRawBases.insert(BaseKey);
+          }
+        } else if (LowLevelConsumer) {
+          Info.LowLevelRawMemoryEscapeUnknownBase = true;
+        }
+      }
+      return;
+    }
+    for (const llvm::Value *Root : Roots) {
+      Info.EscapedBases.insert(Root);
+      if (LowLevelConsumer) {
+        Info.LowLevelEscapedBases.insert(Root);
+      }
+    }
+  };
+
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      if (const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
+        if (const llvm::Value *RV = Ret->getReturnValue()) {
+          MarkRoots(RV, /*RawIfEmpty=*/false, /*LowLevelConsumer=*/false);
+        }
+        continue;
+      }
+      if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (isLowLevelMemoryLoad(*Load)) {
+          MarkRoots(Load->getPointerOperand(), /*RawIfEmpty=*/true,
+                    /*LowLevelConsumer=*/true);
+        }
+        continue;
+      }
+      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+      if (Call == nullptr) {
+        continue;
+      }
+      const llvm::Function *Callee = Call->getCalledFunction();
+      if (Callee == nullptr) {
+        continue;
+      }
+      llvm::StringRef Name = Callee->getName();
+      if (isRenderedHelperCall(*Call)) {
+        unsigned RuntimeCount = 4;
+        if (currentContext().Helpers != nullptr) {
+          auto It = currentContext().Helpers->find(Callee);
+          if (It != currentContext().Helpers->end()) {
+            RuntimeCount = It->second.RuntimeArgCount;
+          }
+        }
+        for (unsigned A = RuntimeCount; A < Call->arg_size(); ++A) {
+          const llvm::Value *Arg = Call->getArgOperand(A);
+          const bool RawIfEmpty =
+              valueMayBeMemoryAddress(Arg) ||
+              Arg->getType()->isPointerTy();
+          MarkRoots(Arg, RawIfEmpty, /*LowLevelConsumer=*/false);
+        }
+        continue;
+      }
+      auto MarkWord = [&](unsigned ArgIndex, bool RawIfEmpty,
+                          bool LowLevelConsumer) {
+        if (ArgIndex < Call->arg_size()) {
+          MarkRoots(Call->getArgOperand(ArgIndex), RawIfEmpty,
+                    LowLevelConsumer);
+        }
+      };
+      auto NonZeroLength = [&](unsigned LengthArg) {
+        std::optional<llvm::APInt> Len =
+            constantIntValue(Call->getArgOperand(LengthArg));
+        return !(Len.has_value() && Len->isZero());
+      };
+      if (Name == "evm_call" || Name == "evm_callcode") {
+        if (Call->arg_size() == 10) {
+          MarkWord(6, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
+          MarkWord(8, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
+        }
+      } else if (Name == "evm_delegatecall" || Name == "evm_staticcall") {
+        if (Call->arg_size() == 9) {
+          MarkWord(5, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
+          MarkWord(7, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
+        }
+      } else if (Name == "evm_create") {
+        if (Call->arg_size() >= 5) {
+          MarkWord(3, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
+        }
+      } else if (Name == "evm_create2") {
+        if (Call->arg_size() >= 6) {
+          MarkWord(3, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
+        }
+      } else if (Name == "evm_sha3") {
+        if (Call->arg_size() == 3) {
+          MarkWord(1, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
+        }
+      } else if (Name == "evm_mcopy") {
+        if (Call->arg_size() == 4) {
+          MarkWord(1, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
+          MarkWord(2, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
+        }
+      } else if (Name == "evm_return") {
+        if (!HighLevelReturns.count(Call) && Call->arg_size() >= 3 &&
+            NonZeroLength(2)) {
+          MarkWord(1, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
+        }
+      } else if (Name == "evm_revert") {
+        if (!HighLevelReverts.count(Call) && Call->arg_size() >= 3 &&
+            NonZeroLength(2)) {
+          MarkWord(1, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/false);
+        }
+      } else if (Name.starts_with("evm_log") && Name.size() == 8) {
+        if (Call->arg_size() >= 3 && NonZeroLength(2)) {
+          MarkWord(1, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/false);
+        }
+      }
+    }
+  }
+  return Info;
+}
+
+
+bool storeBaseIsEscaped(const llvm::Value *Ptr,
+                        const EscapedMemoryInfo &Info) {
+  llvm::SmallPtrSet<const llvm::Value *, 8> Roots;
+  collectMemoryBaseRoots(Ptr, Roots);
+  if (Roots.empty()) {
+    return Info.RawMemoryEscaped;
+  }
+  for (const llvm::Value *Root : Roots) {
+    if (Info.EscapedBases.count(Root)) {
+      return true;
+    }
+    if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(Root);
+        Arg != nullptr && Arg->getArgNo() >= 4) {
+      return true;
+    }
+    if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(Root);
+        Call != nullptr && !isHostAllocationPointer(Call)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+
+// Shared-buffer guard for stores also consumed by a high-level formatter: a
+// consumed store must still be materialized when one of the low-level memory
+// consumers in the same function reads the same base/region.
+bool storeSharesLowLevelConsumer(const llvm::Value *Ptr,
+                                 const EscapedMemoryInfo &Info) {
+  llvm::SmallPtrSet<const llvm::Value *, 8> Roots;
+  collectMemoryBaseRoots(Ptr, Roots);
+  if (!Roots.empty()) {
+    for (const llvm::Value *Root : Roots) {
+      if (Info.LowLevelEscapedBases.count(Root)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  const llvm::Value *BaseKey = memoryRegionBaseKey(Ptr);
+  if (BaseKey != nullptr) {
+    return Info.LowLevelEscapedRawBases.count(BaseKey) != 0 ||
+           Info.LowLevelRawMemoryEscapeUnknownBase;
+  }
+  return Info.LowLevelRawMemoryEscapeUnknownBase;
+}
+
+// Narrow hoisted local declarations into an enclosing `if` branch when every
+// occurrence of the variable lies inside that branch and the branch itself is
+// not nested in a loop.  The legacy Solidity codegen allocates stack slots for
+// every local in scope, so an extra allocation local (mem_N) can push an
+// already-tight function over the 16-slot DUP/SWAP limit; narrowing
+// branch-only temporaries/phis keeps the added local affordable without
+// changing semantics.
+struct BranchScopeNarrowing {
+  std::map<std::string, std::vector<std::vector<const Block *>>> Occurrences;
+  std::set<const Block *> MovableBlocks;
+  std::map<const Block *, int> MovableBlockEnclosingLoopDepth;
+};
+
+void collectExprOccurrences(const ExprPtr &Expr,
+                            std::vector<const Block *> &Path,
+                            BranchScopeNarrowing &State) {
+  if (Expr == nullptr) {
+    return;
+  }
+  auto Visit = [&](const ExprPtr &Child) {
+    collectExprOccurrences(Child, Path, State);
+  };
+  std::visit(
+      [&](const auto &Node) {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, IdentifierExpr>) {
+          State.Occurrences[Node.Name].push_back(Path);
+        } else if constexpr (std::is_same_v<T, MemberAccessExpr>) {
+          Visit(Node.Base);
+        } else if constexpr (std::is_same_v<T, IndexAccessExpr>) {
+          Visit(Node.Base);
+          Visit(Node.Index);
+        } else if constexpr (std::is_same_v<T, IndexRangeAccessExpr>) {
+          Visit(Node.Base);
+          Visit(Node.Start);
+          Visit(Node.End);
+        } else if constexpr (std::is_same_v<T, FunctionCallOptionsExpr>) {
+          Visit(Node.Callee);
+          for (const NamedArgument &Arg : Node.Options) {
+            Visit(Arg.Value);
+          }
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          Visit(Node.Operand);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+          Visit(Node.Left);
+          Visit(Node.Right);
+        } else if constexpr (std::is_same_v<T, ConditionalExpr>) {
+          Visit(Node.Condition);
+          Visit(Node.TrueValue);
+          Visit(Node.FalseValue);
+        } else if constexpr (std::is_same_v<T, AssignmentExpr>) {
+          Visit(Node.Left);
+          Visit(Node.Right);
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+          Visit(Node.Callee);
+          for (const ExprPtr &Arg : Node.Arguments) {
+            Visit(Arg);
+          }
+          for (const NamedArgument &Arg : Node.NamedArguments) {
+            Visit(Arg.Value);
+          }
+        } else if constexpr (std::is_same_v<T, TupleExpr> ||
+                             std::is_same_v<T, InlineArrayExpr>) {
+          for (const ExprPtr &Element : Node.Elements) {
+            Visit(Element);
+          }
+        }
+      },
+      Expr->Node);
+}
+
+void collectStmtOccurrences(const Statement &Stmt,
+                            std::vector<const Block *> &Path, int LoopDepth,
+                            BranchScopeNarrowing &State);
+
+void collectBlockOccurrences(const BlockPtr &Body,
+                             std::vector<const Block *> &Path, int LoopDepth,
+                             BranchScopeNarrowing &State) {
+  if (Body == nullptr) {
+    return;
+  }
+  Path.push_back(Body.get());
+  for (const Statement &Stmt : Body->Statements) {
+    collectStmtOccurrences(Stmt, Path, LoopDepth, State);
+  }
+  Path.pop_back();
+}
+
+void collectStmtOccurrences(const Statement &Stmt,
+                            std::vector<const Block *> &Path, int LoopDepth,
+                            BranchScopeNarrowing &State) {
+  std::visit(
+      [&](const auto &Node) {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, ReturnStatement> ||
+                      std::is_same_v<T, ExpressionStatement>) {
+          collectExprOccurrences(Node.Value, Path, State);
+        } else if constexpr (std::is_same_v<T, VariableDeclarationStatement>) {
+          collectExprOccurrences(Node.InitialValue, Path, State);
+        } else if constexpr (std::is_same_v<T, RevertStatement>) {
+          collectExprOccurrences(Node.Error, Path, State);
+          for (const ExprPtr &Arg : Node.Arguments) {
+            collectExprOccurrences(Arg, Path, State);
+          }
+        } else if constexpr (std::is_same_v<T, RequireStatement>) {
+          collectExprOccurrences(Node.Condition, Path, State);
+          for (const ExprPtr &Arg : Node.Arguments) {
+            collectExprOccurrences(Arg, Path, State);
+          }
+        } else if constexpr (std::is_same_v<T, EmitStatement>) {
+          collectExprOccurrences(Node.Event, Path, State);
+          for (const ExprPtr &Arg : Node.Arguments) {
+            collectExprOccurrences(Arg, Path, State);
+          }
+        } else if constexpr (std::is_same_v<T, IfStatement>) {
+          collectExprOccurrences(Node.Condition, Path, State);
+          if (Node.Then != nullptr) {
+            State.MovableBlocks.insert(Node.Then.get());
+            State.MovableBlockEnclosingLoopDepth[Node.Then.get()] = LoopDepth;
+            collectBlockOccurrences(Node.Then, Path, LoopDepth, State);
+          }
+          if (Node.Else != nullptr) {
+            State.MovableBlocks.insert(Node.Else.get());
+            State.MovableBlockEnclosingLoopDepth[Node.Else.get()] = LoopDepth;
+            collectBlockOccurrences(Node.Else, Path, LoopDepth, State);
+          }
+        } else if constexpr (std::is_same_v<T, ForStatement>) {
+          if (Node.Init != nullptr) {
+            collectStmtOccurrences(*Node.Init, Path, LoopDepth, State);
+          }
+          collectExprOccurrences(Node.Condition, Path, State);
+          collectExprOccurrences(Node.Loop, Path, State);
+          if (Node.Body != nullptr) {
+            if (const auto *BlockStmt =
+                    std::get_if<BlockStatement>(&Node.Body->Node)) {
+              collectBlockOccurrences(BlockStmt->Body, Path, LoopDepth + 1,
+                                      State);
+            } else {
+              collectStmtOccurrences(*Node.Body, Path, LoopDepth + 1, State);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, WhileStatement>) {
+          collectExprOccurrences(Node.Condition, Path, State);
+          collectBlockOccurrences(Node.Body, Path, LoopDepth + 1, State);
+        } else if constexpr (std::is_same_v<T, DoWhileStatement>) {
+          if (Node.Body != nullptr) {
+            if (const auto *BlockStmt =
+                    std::get_if<BlockStatement>(&Node.Body->Node)) {
+              collectBlockOccurrences(BlockStmt->Body, Path, LoopDepth + 1,
+                                      State);
+            } else {
+              collectStmtOccurrences(*Node.Body, Path, LoopDepth + 1, State);
+            }
+          }
+          collectExprOccurrences(Node.Condition, Path, State);
+        } else if constexpr (std::is_same_v<T, TryStatement>) {
+          collectExprOccurrences(Node.ExternalCall, Path, State);
+          collectBlockOccurrences(Node.Body, Path, LoopDepth, State);
+          for (const TryCatchClause &Clause : Node.Catches) {
+            collectBlockOccurrences(Clause.Body, Path, LoopDepth, State);
+          }
+        } else if constexpr (std::is_same_v<T, UncheckedBlockStatement> ||
+                             std::is_same_v<T, BlockStatement>) {
+          collectBlockOccurrences(Node.Body, Path, LoopDepth, State);
+        }
+      },
+      Stmt.Node);
+}
+
+bool stmtContainsName(const Statement &Stmt, const std::string &Name) {
+  BranchScopeNarrowing Temp;
+  std::vector<const Block *> Path;
+  collectStmtOccurrences(Stmt, Path, 0, Temp);
+  return Temp.Occurrences.find(Name) != Temp.Occurrences.end();
+}
+
+void narrowBranchLocalScopes(Block &Body,
+                             const std::vector<std::string> &HoistedNames) {
+  BranchScopeNarrowing State;
+  std::vector<const Block *> Path{&Body};
+  for (const Statement &Stmt : Body.Statements) {
+    collectStmtOccurrences(Stmt, Path, 0, State);
+  }
+
+  std::map<std::string, const Block *> MoveTargets;
+  for (const std::string &Name : HoistedNames) {
+    auto It = State.Occurrences.find(Name);
+    if (It == State.Occurrences.end() || It->second.empty()) {
+      continue;
+    }
+    const auto &Paths = It->second;
+    std::size_t Lcp = Paths.front().size();
+    for (const auto &OccurrencePath : Paths) {
+      std::size_t I = 0;
+      while (I < Lcp && I < OccurrencePath.size() &&
+             OccurrencePath[I] == Paths.front()[I]) {
+        ++I;
+      }
+      Lcp = I;
+    }
+    if (Lcp <= 1) {
+      continue;
+    }
+    const Block *Target = nullptr;
+    for (std::size_t I = Lcp; I > 1; --I) {
+      const Block *Candidate = Paths.front()[I - 1];
+      if (State.MovableBlocks.count(Candidate) == 0) {
+        continue;
+      }
+      auto DepthIt = State.MovableBlockEnclosingLoopDepth.find(Candidate);
+      if (DepthIt != State.MovableBlockEnclosingLoopDepth.end() &&
+          DepthIt->second == 0) {
+        Target = Candidate;
+        break;
+      }
+    }
+    if (Target != nullptr && Target != &Body) {
+      MoveTargets.emplace(Name, Target);
+    }
+  }
+  if (MoveTargets.empty()) {
+    return;
+  }
+
+  std::vector<std::tuple<Block *, Statement *, Statement>> PendingMoves;
+  std::vector<Statement> NewRoot;
+  NewRoot.reserve(Body.Statements.size());
+  for (Statement &Stmt : Body.Statements) {
+    bool Moved = false;
+    if (const auto *Decl =
+            std::get_if<VariableDeclarationStatement>(&Stmt.Node);
+        Decl != nullptr && Decl->InitialValue == nullptr &&
+        Decl->Variables.size() == 1 && Decl->Variables[0].has_value()) {
+      auto It = MoveTargets.find(Decl->Variables[0]->Name);
+      if (It != MoveTargets.end()) {
+        Block *Target = const_cast<Block *>(It->second);
+        Statement *Anchor = nullptr;
+        for (Statement &Candidate : Target->Statements) {
+          if (stmtContainsName(Candidate, Decl->Variables[0]->Name)) {
+            Anchor = &Candidate;
+            break;
+          }
+        }
+        PendingMoves.emplace_back(
+            Target, Anchor != nullptr ? Anchor : Target->Statements.data(),
+            Stmt);
+        Moved = true;
+      }
+    }
+    if (!Moved) {
+      NewRoot.push_back(std::move(Stmt));
+    }
+  }
+  Body.Statements = std::move(NewRoot);
+  std::map<Block *, std::vector<std::pair<Statement *, Statement>>> ByTarget;
+  for (auto &Move : PendingMoves) {
+    ByTarget[std::get<0>(Move)].emplace_back(std::get<1>(Move),
+                                             std::move(std::get<2>(Move)));
+  }
+  for (auto &Entry : ByTarget) {
+    Block *Target = Entry.first;
+    std::map<Statement *, std::vector<Statement>> Before;
+    for (auto &Move : Entry.second) {
+      Before[Move.first].push_back(std::move(Move.second));
+    }
+    std::vector<Statement> NewTarget;
+    NewTarget.reserve(Target->Statements.size() + Entry.second.size());
+    for (Statement &Candidate : Target->Statements) {
+      auto It = Before.find(&Candidate);
+      if (It != Before.end()) {
+        for (Statement &Decl : It->second) {
+          NewTarget.push_back(std::move(Decl));
+        }
+      }
+      NewTarget.push_back(std::move(Candidate));
+    }
+    Target->Statements = std::move(NewTarget);
+  }
 }
 
 } // namespace
@@ -746,6 +1325,12 @@ Block readBody(const llvm::Function &F,
       EventParamTypes, &MaterializedValues, &PhiValueNames, &StructReturns,
       &DemotedValues, Helpers, &CheckedArith, &CheckedSubFromAddNeg,
       &ExprRoles, &PayloadRootRoles, nullptr, nullptr, IsPayable);
+  // Previews during the fixed point / discovery passes may reference
+  // intrinsics (notably __evm_alloc_base) that the final rendered body never
+  // uses.  Save the contract-level set and restore it before final rendering
+  // so only actually emitted intrinsics get a prelude.
+  const std::set<std::string> FunctionIntrinsicUsesBefore =
+      currentContext().IntrinsicUses;
   {
     unsigned TempCount = 0;
     for (const llvm::BasicBlock &BB : F) {
@@ -1131,9 +1716,17 @@ Block readBody(const llvm::Function &F,
           if (CrossOrMultiUse && !DominatesAllUsers(*Call)) {
             continue;
           }
+          auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+          auto SavedAllocBases = currentContext().AllocBases;
+          const unsigned SavedNextAllocBase =
+              currentContext().NextAllocBase;
           ExprPtr Preview = valueExpr(*Call);
-          if (containsUnresolvedValue(Preview) ||
-              containsBareDynamicValue(Preview)) {
+          bool PreviewValid = !containsUnresolvedValue(Preview) &&
+                              !containsBareDynamicValue(Preview);
+          currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+          currentContext().AllocBases = std::move(SavedAllocBases);
+          currentContext().NextAllocBase = SavedNextAllocBase;
+          if (!PreviewValid) {
             continue;
           }
           AddMaterialized(*Call);
@@ -1160,9 +1753,17 @@ Block readBody(const llvm::Function &F,
           if (CrossOrMultiUse && !DominatesAllUsers(*Call)) {
             continue;
           }
+          auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+          auto SavedAllocBases = currentContext().AllocBases;
+          const unsigned SavedNextAllocBase =
+              currentContext().NextAllocBase;
           ExprPtr Preview = valueExpr(*Call);
-          if (containsUnresolvedValue(Preview) ||
-              containsBareDynamicValue(Preview)) {
+          bool PreviewValid = !containsUnresolvedValue(Preview) &&
+                              !containsBareDynamicValue(Preview);
+          currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+          currentContext().AllocBases = std::move(SavedAllocBases);
+          currentContext().NextAllocBase = SavedNextAllocBase;
+          if (!PreviewValid) {
             continue;
           }
           AddMaterialized(*Call);
@@ -1190,9 +1791,17 @@ Block readBody(const llvm::Function &F,
           if (CrossOrMultiUse && !DominatesAllUsers(*Call)) {
             continue;
           }
+          auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+          auto SavedAllocBases = currentContext().AllocBases;
+          const unsigned SavedNextAllocBase =
+              currentContext().NextAllocBase;
           ExprPtr Preview = valueExpr(*Call);
-          if (containsUnresolvedValue(Preview) ||
-              containsBareDynamicValue(Preview)) {
+          bool PreviewValid = !containsUnresolvedValue(Preview) &&
+                              !containsBareDynamicValue(Preview);
+          currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+          currentContext().AllocBases = std::move(SavedAllocBases);
+          currentContext().NextAllocBase = SavedNextAllocBase;
+          if (!PreviewValid) {
             continue;
           }
           AddMaterialized(*Call);
@@ -1208,9 +1817,11 @@ Block readBody(const llvm::Function &F,
       // assignments from renumbering the actual render below.
       auto SavedAllocBases = currentContext().AllocBases;
       const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+      auto SavedIntrinsicUses = currentContext().IntrinsicUses;
       MaterializePureDAG(/*MultiUseMinWeight=*/64, /*AnyUseMinWeight=*/0);
       currentContext().AllocBases = std::move(SavedAllocBases);
       currentContext().NextAllocBase = SavedNextAllocBase;
+      currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
     }
   }
   std::set<std::string> TempNameReserved;
@@ -1234,6 +1845,80 @@ Block readBody(const llvm::Function &F,
   unsigned NextTempIndex = 0;
   currentContext().ReservedTempNames = &TempNameReserved;
   currentContext().NextTempIndex = &NextTempIndex;
+
+  // Function-level allocation locals (mem_N) for calloc/calloc_unbounded
+  // bases actually referenced by the rendered body.  The scope stays active
+  // through the final render so every use of the same allocation resolves to
+  // the same local initialized once at the allocation's definition point.
+  AllocLocalMap AllocLocals;
+  std::set<std::string> AllocReservedNames(HoistedNames.begin(),
+                                           HoistedNames.end());
+  std::vector<std::string> AllocLocalNames;
+  unsigned NextAllocLocalIndex = 0;
+  AllocLocalScope AllocScope(&AllocLocals, &AllocReservedNames,
+                             &AllocLocalNames, &NextAllocLocalIndex);
+
+  // Precompute the stores already consumed by high-level return/event/revert
+  // formatters.  They must not be re-emitted as raw mstore/mstore8 side
+  // effects.  The previews run against throwaway state and are rolled back.
+  std::set<const llvm::StoreInst *> ConsumedHighLevelStores;
+  llvm::SmallPtrSet<const llvm::CallBase *, 16> HighLevelReturns;
+  llvm::SmallPtrSet<const llvm::CallBase *, 16> HighLevelReverts;
+  {
+    std::unordered_map<const llvm::Value *, ExprPtr> ScratchCache;
+    ActiveValueExprCacheScope ScratchScope(&ScratchCache);
+    auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+    auto SavedAllocBases = currentContext().AllocBases;
+    const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+    auto SavedAllocState = saveAllocLocalState();
+    for (const llvm::BasicBlock &BB : F) {
+      for (const llvm::Instruction &I : BB) {
+        const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+        if (Call != nullptr) {
+          if (const llvm::Function *Callee = Call->getCalledFunction()) {
+            llvm::StringRef Name = Callee->getName();
+            if (Name == "evm_return") {
+              std::set<const llvm::StoreInst *> Tmp;
+              bool HighLevel =
+                  formatMultiWordReturn(*Call, &Tmp).has_value();
+              if (!HighLevel &&
+                  formatSingleWordReturn(*Call, &Tmp).has_value()) {
+                HighLevel = true;
+              }
+              if (HighLevel) {
+                HighLevelReturns.insert(Call);
+                ConsumedHighLevelStores.insert(Tmp.begin(), Tmp.end());
+              }
+            }
+          }
+        }
+        if (std::optional<std::string> Kind =
+                getStringMetadata(I, "notdec.solidity.revert")) {
+          std::set<const llvm::StoreInst *> Tmp;
+          Statement Stmt = formatRevertStatement(I, *Kind, &Tmp);
+          if (isHighLevelRevertStatement(Stmt)) {
+            if (Call != nullptr) {
+              HighLevelReverts.insert(Call);
+            }
+            ConsumedHighLevelStores.insert(Tmp.begin(), Tmp.end());
+          }
+        }
+        if (std::optional<std::string> Kind =
+                getStringMetadata(I, "notdec.solidity.event")) {
+          std::set<const llvm::StoreInst *> Tmp;
+          Statement EventStmt = formatEventStatement(I, *Kind, &Tmp);
+          (void)EventStmt;
+          ConsumedHighLevelStores.insert(Tmp.begin(), Tmp.end());
+        }
+      }
+    }
+    restoreAllocLocalState(std::move(SavedAllocState));
+    currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+    currentContext().AllocBases = std::move(SavedAllocBases);
+    currentContext().NextAllocBase = SavedNextAllocBase;
+  }
+  EscapedMemoryInfo EscapedMemory =
+      computeEscapedMemoryInfo(F, HighLevelReturns, HighLevelReverts);
   std::unordered_map<const llvm::Value *, ExprPtr> ValueExprCache;
   ActiveValueExprCacheScope CacheScope(&ValueExprCache);
   std::vector<Payload> Payloads;
@@ -1273,10 +1958,14 @@ Block readBody(const llvm::Function &F,
                             const std::vector<std::string> &HoistedNames,
                             const MaterializedValueMap &MaterializedValues,
                             const PhiValueNameMap &PhiValueNames,
-                            const StructReturnValueMap &StructReturns)
+                            const StructReturnValueMap &StructReturns,
+                            const std::set<const llvm::StoreInst *>
+                                &ConsumedStoreSet,
+                            const EscapedMemoryInfo &EscapedMemory)
         : Payloads(Payloads), EntryBlock(EntryBlock),
           HoistedNames(HoistedNames), MaterializedValues(MaterializedValues),
-          PhiValueNames(PhiValueNames), StructReturns(StructReturns) {}
+          PhiValueNames(PhiValueNames), StructReturns(StructReturns),
+          ConsumedStoreSet(ConsumedStoreSet), EscapedMemory(EscapedMemory) {}
 
     void collectStatements(const llvm::BasicBlock &BB,
                            std::vector<PayloadRef> &Out) override {
@@ -1327,6 +2016,92 @@ Block readBody(const llvm::Function &F,
                 Payloads,
                 makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
                     makeExpr(IdentifierExpr{*Slot}), "=", std::move(Value)})})));
+            continue;
+          }
+          // A low-level memory store with a real consumer (call/create/sha3/
+          // copy/return/revert/log/mload/helper argument) is restored as a
+          // raw __evm_mstore/__evm_mstore8, unless a high-level formatter
+          // already consumed it.  The EVM free-memory pointer slot 0x40 is
+          // never replayed: Solidity manages that slot itself.
+          if (llvm::isa<llvm::UndefValue, llvm::PoisonValue>(
+                  Store->getValueOperand())) {
+            continue;
+          }
+          const llvm::Value *StorePtr = Store->getPointerOperand();
+          std::optional<llvm::APInt> ConstPtr =
+              constantIntToPtrValue(StorePtr);
+          bool WritesFreeMemorySlot =
+              ConstPtr.has_value() && ConstPtr->getActiveBits() <= 64 &&
+              ConstPtr->getZExtValue() == 64;
+          if (!WritesFreeMemorySlot) {
+            const llvm::Value *Offset = memoryOffsetOfPointer(
+                StorePtr->stripPointerCasts());
+            if (Offset != nullptr) {
+              std::optional<llvm::APInt> OffsetCI =
+                  constantIntValue(Offset);
+              WritesFreeMemorySlot =
+                  OffsetCI.has_value() &&
+                  OffsetCI->getActiveBits() <= 64 &&
+                  OffsetCI->getZExtValue() == 64;
+            }
+          }
+          if (WritesFreeMemorySlot) {
+            continue;
+          }
+          if (ConsumedStoreSet.count(Store) != 0 &&
+              !storeSharesLowLevelConsumer(StorePtr, EscapedMemory)) {
+            continue;
+          }
+          if (!storeBaseIsEscaped(StorePtr, EscapedMemory)) {
+            continue;
+          }
+          const llvm::Value *StoreValue = Store->getValueOperand();
+          const bool IsWordStore = StoreValue->getType()->isIntegerTy(256);
+          const bool IsByteStore = StoreValue->getType()->isIntegerTy(8);
+          if (!IsWordStore && !IsByteStore) {
+            continue;
+          }
+          {
+            auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+            auto SavedAllocBases = currentContext().AllocBases;
+            const unsigned SavedNextAllocBase =
+                currentContext().NextAllocBase;
+            auto SavedAllocState = saveAllocLocalState();
+            std::optional<ExprPtr> OffsetExpr =
+                memoryAddressExpr(StorePtr);
+            ExprPtr ValueExpr = wordOperandExpr(
+                valueExpr(*StoreValue), *StoreValue);
+            bool OffsetIsFreeMemorySlot = false;
+            if (OffsetExpr.has_value() && *OffsetExpr != nullptr) {
+              if (const auto *Literal =
+                      std::get_if<LiteralExpr>(&(*OffsetExpr)->Node)) {
+                OffsetIsFreeMemorySlot =
+                    Literal->SubDenomination.empty() &&
+                    Literal->Text == "64";
+              }
+            }
+            if (!OffsetExpr.has_value() ||
+                OffsetIsFreeMemorySlot ||
+                containsUnresolvedValue(*OffsetExpr) ||
+                containsBareDynamicValue(*OffsetExpr) ||
+                containsUnresolvedValue(ValueExpr) ||
+                containsBareDynamicValue(ValueExpr)) {
+              restoreAllocLocalState(std::move(SavedAllocState));
+              currentContext().IntrinsicUses =
+                  std::move(SavedIntrinsicUses);
+              currentContext().AllocBases = std::move(SavedAllocBases);
+              currentContext().NextAllocBase = SavedNextAllocBase;
+              continue;
+            }
+            const char *Intrinsic =
+                IsByteStore ? "__evm_mstore8" : "__evm_mstore";
+            recordIntrinsicUse(Intrinsic);
+            Out.push_back(addPayload(
+                Payloads,
+                makeStmt(ExpressionStatement{makeExpr(CallExpr{
+                    makeExpr(IdentifierExpr{Intrinsic}),
+                    {std::move(*OffsetExpr), std::move(ValueExpr)},
+                    {}})})));
           }
           continue;
         }
@@ -1389,6 +2164,47 @@ Block readBody(const llvm::Function &F,
           continue;
         }
         if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          if (const llvm::Function *Callee = Call->getCalledFunction()) {
+            llvm::StringRef Name = Callee->getName();
+            if (Name == "calloc" || Name == "calloc_unbounded") {
+              if (const std::string *LocalName = allocLocalName(Call)) {
+                // Recompute the allocation extent at the definition point.
+                // The name only exists when the preview succeeded, so this
+                // must render; on the defensive failure path keep the
+                // declaration zero-initialized rather than emitting invalid
+                // code.
+                std::optional<ExprPtr> SizeExpr =
+                    allocationSizeExpr(*Call);
+                ExprPtr SizeInitializer;
+                if (SizeExpr.has_value() &&
+                    !containsUnresolvedValue(*SizeExpr) &&
+                    !containsBareDynamicValue(*SizeExpr)) {
+                  SizeInitializer = std::move(*SizeExpr);
+                } else {
+                  SizeInitializer =
+                      makeExpr(LiteralExpr{"256", ""});
+                }
+                recordIntrinsicUse("__evm_alloc");
+                Out.push_back(addPayload(
+                    Payloads,
+                    makeStmt(VariableDeclarationStatement{
+                        std::vector<std::optional<VariableDeclaration>>{
+                            VariableDeclaration{TypeRef{"uint256"}, "",
+                                                *LocalName}},
+                        makeExpr(CallExpr{
+                            makeExpr(IdentifierExpr{"__evm_alloc"}),
+                            {std::move(SizeInitializer)}, {}})})));
+              }
+              continue;
+            }
+            if (std::optional<ExprPtr> Copy =
+                    evmCopyEscapeExpr(*Call)) {
+              Out.push_back(addPayload(
+                  Payloads,
+                  makeStmt(ExpressionStatement{std::move(*Copy)})));
+              continue;
+            }
+          }
           if (std::optional<Statement> Destroy = formatSelfDestruct(*Call)) {
             Out.push_back(addPayload(Payloads, std::move(*Destroy)));
             continue;
@@ -1436,12 +2252,27 @@ Block readBody(const llvm::Function &F,
           }
           // Side-effect-only helper calls (void result, or a result nobody
           // reads) still have to be emitted as a statement.
-          if (std::optional<ExprPtr> HelperCall = renderedHelperCallExpr(*Call);
-              HelperCall.has_value() &&
-              (Call->getType()->isVoidTy() || Call->use_empty())) {
-            Out.push_back(addPayload(
-                Payloads, makeStmt(ExpressionStatement{std::move(*HelperCall)})));
-            continue;
+          {
+            auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+            auto SavedAllocBases = currentContext().AllocBases;
+            const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+            auto SavedAllocState = saveAllocLocalState();
+            if (std::optional<ExprPtr> HelperCall =
+                    renderedHelperCallExpr(*Call);
+                HelperCall.has_value() &&
+                (Call->getType()->isVoidTy() || Call->use_empty())) {
+              Out.push_back(addPayload(
+                  Payloads,
+                  makeStmt(ExpressionStatement{std::move(*HelperCall)})));
+              continue;
+            }
+            // The call was only a preview (its result is consumed elsewhere,
+            // e.g. as a high-level revert length): discard allocation locals
+            // and intrinsic uses it reserved.
+            restoreAllocLocalState(std::move(SavedAllocState));
+            currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+            currentContext().AllocBases = std::move(SavedAllocBases);
+            currentContext().NextAllocBase = SavedNextAllocBase;
           }
           // A non-void external call whose only user is a dropped store (any
           // store outside the demoted-slot map) must still execute once.
@@ -1545,15 +2376,54 @@ Block readBody(const llvm::Function &F,
     const MaterializedValueMap &MaterializedValues;
     const PhiValueNameMap &PhiValueNames;
     const StructReturnValueMap &StructReturns;
+    const std::set<const llvm::StoreInst *> &ConsumedStoreSet;
+    const EscapedMemoryInfo &EscapedMemory;
     // Structural keys for the payloads this function rendered, handed to the
     // CFG so the deoptimization passes can match copies by structure.
     structuring::StructuralKeyCache StructKeys;
     std::map<std::size_t, std::size_t> PayloadKeys;
   };
 
+  // Discovery pass: render every block's statements and branch conditions into
+  // throwaway payloads so allocBaseForPointer discovers exactly the calloc /
+  // calloc_unbounded allocations the final body references.  Transient
+  // intrinsic/alloc-base state is rolled back, while the mem_N local mapping
+  // persists for the final render (its declarations are hoisted atomically).
+  {
+    std::vector<Payload> DiscoveryPayloads;
+    std::unordered_map<const llvm::Value *, ExprPtr> DiscoveryCache;
+    ActiveValueExprCacheScope DiscoveryScope(&DiscoveryCache);
+    auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+    auto SavedAllocBases = currentContext().AllocBases;
+    const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+    SolidityPayloadProvider DiscoveryProvider(
+        DiscoveryPayloads, F.getEntryBlock(), HoistedNames,
+        MaterializedValues, PhiValueNames, StructReturns,
+        ConsumedHighLevelStores, EscapedMemory);
+    for (const llvm::BasicBlock &BB : F) {
+      if (!DT.isReachableFromEntry(&BB)) {
+        continue;
+      }
+      std::vector<PayloadRef> DummyStatements;
+      DiscoveryProvider.collectStatements(BB, DummyStatements);
+      const llvm::Instruction *Term = BB.getTerminator();
+      if (const auto *Br = llvm::dyn_cast_or_null<llvm::BranchInst>(Term);
+          Br != nullptr && Br->isConditional()) {
+        (void)DiscoveryProvider.getCondition(*Br->getCondition(), "cond");
+      } else if (const auto *Sw =
+                     llvm::dyn_cast_or_null<llvm::SwitchInst>(Term)) {
+        (void)DiscoveryProvider.getCondition(*Sw->getCondition(), "switch");
+      }
+    }
+    currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+    currentContext().AllocBases = std::move(SavedAllocBases);
+    currentContext().NextAllocBase = SavedNextAllocBase;
+  }
+  currentContext().IntrinsicUses = FunctionIntrinsicUsesBefore;
   SolidityPayloadProvider Provider(Payloads, F.getEntryBlock(), HoistedNames,
                                    MaterializedValues, PhiValueNames,
-                                   StructReturns);
+                                   StructReturns, ConsumedHighLevelStores,
+                                   EscapedMemory);
   StructuredCFG Cfg = LLVMFunctionCFGBuilder::build(F, Provider);
   std::map<VVarId, std::string> DephicationVVarNames;
   for (const structuring::DephicationVVar &VVar : Cfg.dephicationVVars()) {
@@ -1631,9 +2501,9 @@ Block readBody(const llvm::Function &F,
         [](const auto &Node) -> bool {
           using T = std::decay_t<decltype(Node)>;
           if constexpr (std::is_same_v<T, Expression>) {
-            return payloadExpressionHasSideEffect(Node);
+            return payloadExpressionHasObservableSideEffect(Node);
           } else {
-            return payloadStatementHasSideEffect(Node);
+            return payloadStatementHasObservableSideEffect(Node);
           }
         },
         Payload);
@@ -1663,6 +2533,9 @@ Block readBody(const llvm::Function &F,
     dumpStructuredTree(Tree, Tree.root(), 0);
   }
   Block Result = renderStructuredBody(Tree, Payloads);
+  if (!AllocLocalNames.empty() && HoistedNames.size() >= 4) {
+    narrowBranchLocalScopes(Result, HoistedNames);
+  }
 
   if (Payloads.empty()) {
     return Result;
