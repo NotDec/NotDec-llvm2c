@@ -305,6 +305,10 @@ ExprPtr makeZeroCompareExpr(const llvm::Value &V, llvm::StringRef Operator);
 std::vector<ExprPtr> callArgExprs(const llvm::CallBase &Call);
 std::optional<llvm::APInt> evalConstantWord(const llvm::Value *V,
                                             unsigned Depth = 0);
+bool isLowBitMaskValue(const llvm::APInt &Mask, unsigned &Width);
+std::optional<unsigned> unsignedExprBitWidth(const ExprPtr &Expr);
+std::optional<ExprPtr>
+foldRedundantLowBitMaskExpr(ExprPtr Value, const llvm::APInt &Mask);
 bool exprContainsRole(const ExprPtr &Expr, ArithExprRole Role);
 void wrapUncheckedStatements(Block &Body);
 bool needsSignedWidthBridge(const ExprPtr &Expr, llvm::StringRef TargetType);

@@ -142,6 +142,204 @@ bool rendersAsContainerStateVariable(const ExprPtr &Expr) {
   return false;
 }
 
+namespace {
+
+std::optional<std::uint64_t>
+storageSlotNumberForValue(const llvm::Value &V) {
+  const auto *Slot = llvm::dyn_cast<llvm::ConstantInt>(&V);
+  if (Slot == nullptr || Slot->getValue().getActiveBits() > 64) {
+    return std::nullopt;
+  }
+  return Slot->getZExtValue();
+}
+
+std::optional<std::uint64_t>
+storageSlotNumberForRef(const llvm::Value &V) {
+  if (std::optional<std::uint64_t> N = storageSlotNumberForValue(V)) {
+    return N;
+  }
+  const auto *Call = llvm::dyn_cast<llvm::CallBase>(&V);
+  if (Call != nullptr && Call->getCalledFunction() != nullptr &&
+      Call->getCalledFunction()->getName() == "evm.storage.slot" &&
+      Call->arg_size() >= 1) {
+    return storageSlotNumberForValue(*Call->getArgOperand(0));
+  }
+  return std::nullopt;
+}
+
+ExprPtr makeTypedStorageReadExpr(const std::string &Name,
+                                 const std::string &Type) {
+  if (Type == "address") {
+    return makeExpr(CallExpr{
+        makeExpr(IdentifierExpr{"uint256"}),
+        {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
+                           {makeExpr(IdentifierExpr{Name})}, {}})},
+        {}});
+  }
+  if (Type == "bool") {
+    return makeExpr(IdentifierExpr{Name});
+  }
+  return makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint256"}),
+                           {makeExpr(IdentifierExpr{Name})}, {}});
+}
+
+ExprPtr castValueToWordExpr(ExprPtr Expr) {
+  if (isBoolValuedExpr(Expr)) {
+    return makeExpr(ConditionalExpr{std::move(Expr),
+                                    makeExpr(LiteralExpr{"1", ""}),
+                                    makeExpr(LiteralExpr{"0", ""})});
+  }
+  return wordCastAddressExpr(std::move(Expr));
+}
+
+ExprPtr toAddressStoreExpr(ExprPtr Expr) {
+  if (isAddressValuedExpr(Expr)) {
+    if (isAddressPayableValuedExpr(Expr)) {
+      return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
+                               {std::move(Expr)}, {}});
+    }
+    return Expr;
+  }
+  Expr = castValueToWordExpr(std::move(Expr));
+  return makeExpr(CallExpr{
+      makeExpr(IdentifierExpr{"address"}),
+      {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
+                         {std::move(Expr)}, {}})},
+      {}});
+}
+
+ExprPtr toBoolStoreExpr(ExprPtr Expr, const llvm::Value *Operand) {
+  if (Operand != nullptr) {
+    if (std::optional<llvm::APInt> C = constantIntValue(Operand)) {
+      if (C->isZero()) {
+        return makeExpr(LiteralExpr{"false", ""});
+      }
+      if (C->isOne()) {
+        return makeExpr(LiteralExpr{"true", ""});
+      }
+    }
+  }
+  if (isBoolValuedExpr(Expr)) {
+    return Expr;
+  }
+  Expr = castValueToWordExpr(std::move(Expr));
+  return makeBinaryExpr(std::move(Expr), "!=",
+                        makeExpr(LiteralExpr{"0", ""}), 3);
+}
+
+ExprPtr toUnsignedStoreExpr(ExprPtr Expr, llvm::StringRef Type) {
+  Expr = castValueToWordExpr(std::move(Expr));
+  return makeExpr(CallExpr{makeExpr(IdentifierExpr{Type.str()}),
+                           {std::move(Expr)}, {}});
+}
+
+bool getBitwiseOperandsStorage(const llvm::Value *V,
+                               llvm::Instruction::BinaryOps Op,
+                               llvm::StringRef EvmName,
+                               const llvm::Value *&A,
+                               const llvm::Value *&B) {
+  if (const auto *Bin = llvm::dyn_cast_or_null<llvm::BinaryOperator>(V)) {
+    if (Bin->getOpcode() == Op) {
+      A = Bin->getOperand(0);
+      B = Bin->getOperand(1);
+      return true;
+    }
+    return false;
+  }
+  const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(V);
+  if (Call == nullptr || Call->getCalledFunction() == nullptr ||
+      Call->getCalledFunction()->getName() != EvmName) {
+    return false;
+  }
+  if (Call->arg_size() == 2) {
+    A = Call->getArgOperand(0);
+    B = Call->getArgOperand(1);
+    return true;
+  }
+  if (Call->arg_size() >= 3 &&
+      Call->getArgOperand(0)->getType()->isPointerTy()) {
+    A = Call->getArgOperand(1);
+    B = Call->getArgOperand(2);
+    return true;
+  }
+  return false;
+}
+
+bool isHighClearMaskValueStorage(const llvm::Value *V, unsigned LowBits) {
+  std::optional<llvm::APInt> C = evalConstantWord(V);
+  if (!C.has_value() || LowBits == 0 || LowBits > C->getBitWidth()) {
+    return false;
+  }
+  llvm::APInt Low = llvm::APInt::getLowBitsSet(C->getBitWidth(), LowBits);
+  return (*C & Low).isZero();
+}
+
+bool isStorageLoadForSlotValue(const llvm::Value *V, std::uint64_t Slot) {
+  const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(V);
+  if (Call == nullptr || Call->getCalledFunction() == nullptr ||
+      Call->getCalledFunction()->getName() != "evm.storage.load" ||
+      Call->arg_size() < 1) {
+    return false;
+  }
+  std::optional<std::uint64_t> S =
+      storageSlotNumberForRef(*Call->getArgOperand(0));
+  return S.has_value() && *S == Slot;
+}
+
+bool isHighClearPartFromSlotStorage(const llvm::Value *V,
+                                    std::uint64_t Slot) {
+  const llvm::Value *A = nullptr;
+  const llvm::Value *B = nullptr;
+  if (!getBitwiseOperandsStorage(V, llvm::Instruction::And, "evm_and", A, B)) {
+    return false;
+  }
+  const bool MaskA = isHighClearMaskValueStorage(A, 160);
+  const bool MaskB = isHighClearMaskValueStorage(B, 160);
+  if (!MaskA && !MaskB) {
+    return false;
+  }
+  const llvm::Value *Other = MaskA ? B : A;
+  return isStorageLoadForSlotValue(Other, Slot);
+}
+
+struct AddressRmwWrite {
+  bool Matched = false;
+  bool WritesZero = false;
+  const llvm::Value *NewValue = nullptr;
+};
+
+AddressRmwWrite matchAddressRmwWrite(const llvm::Value *Stored,
+                                     std::uint64_t Slot) {
+  AddressRmwWrite Result;
+  const llvm::Value *A = nullptr;
+  const llvm::Value *B = nullptr;
+  if (getBitwiseOperandsStorage(Stored, llvm::Instruction::And, "evm_and", A,
+                                B)) {
+    if (isHighClearMaskValueStorage(A, 160) ||
+        isHighClearMaskValueStorage(B, 160)) {
+      Result.Matched = true;
+      Result.WritesZero = true;
+    }
+    return Result;
+  }
+  if (getBitwiseOperandsStorage(Stored, llvm::Instruction::Or, "evm_or", A,
+                                B)) {
+    if (isHighClearPartFromSlotStorage(A, Slot)) {
+      Result.Matched = true;
+      Result.NewValue = B;
+      return Result;
+    }
+    if (isHighClearPartFromSlotStorage(B, Slot)) {
+      Result.Matched = true;
+      Result.NewValue = A;
+      return Result;
+    }
+  }
+  return Result;
+}
+
+} // namespace
+
 
 std::optional<ExprPtr> storageSlotAddressExpr(const llvm::Value &V) {
   const auto *Call = llvm::dyn_cast<llvm::CallBase>(&V);
@@ -298,8 +496,12 @@ ExprPtr makePackedLoadExpr(ExprPtr Load, PackedBitRange Range) {
   }
   if (Range.Width < 256) {
     llvm::APInt Mask = llvm::APInt::getLowBitsSet(256, Range.Width);
-    Load = makeBinaryExpr(std::move(Load), "&",
-                          makeExpr(LiteralExpr{formatInteger(Mask), ""}), 7);
+    if (auto Folded = foldRedundantLowBitMaskExpr(Load, Mask)) {
+      Load = std::move(*Folded);
+    } else {
+      Load = makeBinaryExpr(std::move(Load), "&",
+                            makeExpr(LiteralExpr{formatInteger(Mask), ""}), 7);
+    }
   }
   return Load;
 }
@@ -341,6 +543,51 @@ std::optional<ExprPtr> storageHelperExpr(const llvm::CallBase &Call) {
   if ((Name == "evm.storage.load" || Name == "evm.storage.packed.load" ||
        Name == "evm.storage.field") &&
       Call.arg_size() >= 1) {
+    std::optional<std::uint64_t> ScalarSlot =
+        storageSlotNumberForRef(*Call.getArgOperand(0));
+    const StorageSlotLayout *Layout =
+        ScalarSlot.has_value() ? storageSlotLayoutFor(*ScalarSlot) : nullptr;
+    if (Name == "evm.storage.load" && Layout != nullptr && Layout->Active) {
+      if (!Layout->Split) {
+        return makeTypedStorageReadExpr(Layout->SingleName,
+                                        Layout->SingleType);
+      }
+      if (std::optional<ExprPtr> Load =
+              makeEvmSloadExpr(*Call.getArgOperand(0))) {
+        return *Load;
+      }
+    }
+    if (Name == "evm.storage.packed.load" && Layout != nullptr &&
+        Layout->Active) {
+      std::optional<PackedBitRange> Range = parsePackedBitRange(Call);
+      if (!Range.has_value()) {
+        if (std::optional<ExprPtr> Load =
+                makeEvmSloadExpr(*Call.getArgOperand(0))) {
+          return *Load;
+        }
+        return std::nullopt;
+      }
+      if (!Layout->Split) {
+        if (!Layout->Fields.empty() &&
+            Layout->Fields[0].Offset == Range->Offset &&
+            Layout->Fields[0].Width == Range->Width) {
+          return makeTypedStorageReadExpr(Layout->SingleName,
+                                          Layout->SingleType);
+        }
+      } else {
+        for (const StorageFieldLayout &Field : Layout->Fields) {
+          if (Field.Offset == Range->Offset &&
+              Field.Width == Range->Width) {
+            return makeTypedStorageReadExpr(Field.Name, Field.Type);
+          }
+        }
+      }
+      if (std::optional<ExprPtr> Load =
+              makeEvmSloadExpr(*Call.getArgOperand(0))) {
+        return makePackedLoadExpr(*Load, *Range);
+      }
+      return std::nullopt;
+    }
     std::optional<ExprPtr> Base = storageRefExpr(*Call.getArgOperand(0));
     StorageContainerShape Shape =
         storageContainerShapeForRef(*Call.getArgOperand(0));
@@ -441,7 +688,7 @@ std::optional<ExprPtr> storageHelperExpr(const llvm::CallBase &Call) {
     // array keyed, so an address-valued index (msg.sender / an address ABI
     // parameter) needs the explicit uint256(uint160(...)) conversion.
     return makeExpr(IndexAccessExpr{
-        *Base, wordCastAddressExpr(valueExpr(*Call.getArgOperand(1)))});
+        *Base, castValueToWordExpr(valueExpr(*Call.getArgOperand(1)))});
   }
 
   if (Name == "evm.storage.dynamic_array.elem" ||
@@ -457,7 +704,7 @@ std::optional<ExprPtr> storageHelperExpr(const llvm::CallBase &Call) {
       return std::nullopt;
     }
     return makeExpr(IndexAccessExpr{
-        *Base, wordCastAddressExpr(valueExpr(*Call.getArgOperand(1)))});
+        *Base, castValueToWordExpr(valueExpr(*Call.getArgOperand(1)))});
   }
 
   if (Name == "evm.storage.dynamic_array.length.load" &&
@@ -567,6 +814,48 @@ formatPackedStorageStore(const llvm::CallBase &Call) {
   if (!Range.has_value()) {
     return std::nullopt;
   }
+
+  // Audited scalar slot with recovered single-field / split layout.
+  const StorageSlotLayout *ActiveLayout = nullptr;
+  if (std::optional<std::uint64_t> PackedSlot =
+          storageSlotNumberForRef(*Call.getArgOperand(0))) {
+    ActiveLayout = storageSlotLayoutFor(*PackedSlot);
+  }
+  if (ActiveLayout != nullptr && ActiveLayout->Active) {
+    std::string FieldName;
+    std::string FieldType;
+    if (!ActiveLayout->Split) {
+      FieldName = ActiveLayout->SingleName;
+      FieldType = ActiveLayout->SingleType;
+    } else {
+      for (const StorageFieldLayout &Field : ActiveLayout->Fields) {
+        if (Field.Offset == Range->Offset && Field.Width == Range->Width) {
+          FieldName = Field.Name;
+          FieldType = Field.Type;
+          break;
+        }
+      }
+    }
+    if (!FieldName.empty()) {
+      ExprPtr RawValue = valueExpr(*Call.getArgOperand(3));
+      if (containsUnresolvedValue(RawValue) ||
+          containsBareDynamicValue(RawValue)) {
+        return std::nullopt;
+      }
+      ExprPtr StoreValue;
+      if (FieldType == "address") {
+        StoreValue = toAddressStoreExpr(std::move(RawValue));
+      } else if (FieldType == "bool") {
+        StoreValue =
+            toBoolStoreExpr(std::move(RawValue), Call.getArgOperand(3));
+      } else {
+        StoreValue = toUnsignedStoreExpr(std::move(RawValue), FieldType);
+      }
+      return makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+          makeExpr(IdentifierExpr{FieldName}), "=", std::move(StoreValue)})});
+    }
+  }
+
   ExprPtr Value = wordOperandExpr(valueExpr(*Call.getArgOperand(3)),
                                   *Call.getArgOperand(3));
   if (containsUnresolvedValue(Value) || containsBareDynamicValue(Value)) {
@@ -578,9 +867,13 @@ formatPackedStorageStore(const llvm::CallBase &Call) {
   auto BuildShiftedValue = [&]() -> ExprPtr {
     ExprPtr Shifted = Value;
     if (Range->Width < 256) {
-      Shifted = makeBinaryExpr(
-          std::move(Shifted), "&",
-          makeExpr(LiteralExpr{formatInteger(WidthMask), ""}), 7);
+      if (auto Folded = foldRedundantLowBitMaskExpr(Shifted, WidthMask)) {
+        Shifted = std::move(*Folded);
+      } else {
+        Shifted = makeBinaryExpr(
+            std::move(Shifted), "&",
+            makeExpr(LiteralExpr{formatInteger(WidthMask), ""}), 7);
+      }
     }
     if (Range->Offset > 0) {
       Shifted = makeBinaryExpr(
@@ -602,13 +895,15 @@ formatPackedStorageStore(const llvm::CallBase &Call) {
   };
 
   // Scalar slot: named state variable directly.
-  if (const StorageSlotInfo *Info =
-          storageSlotInfoForRef(*Call.getArgOperand(0));
-      Info != nullptr && !Info->IsMapping && !Info->IsArray) {
-    ExprPtr Left = makeExpr(IdentifierExpr{Info->Name});
-    ExprPtr Right = BuildUpdatedSlot(Left);
-    return makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
-        std::move(Left), "=", std::move(Right)})});
+  if (ActiveLayout == nullptr || !ActiveLayout->Active) {
+    if (const StorageSlotInfo *Info =
+            storageSlotInfoForRef(*Call.getArgOperand(0));
+        Info != nullptr && !Info->IsMapping && !Info->IsArray) {
+      ExprPtr Left = makeExpr(IdentifierExpr{Info->Name});
+      ExprPtr Right = BuildUpdatedSlot(Left);
+      return makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+          std::move(Left), "=", std::move(Right)})});
+    }
   }
 
   // Mapping/array element: keep the indexed Solidity lvalue.
@@ -658,6 +953,74 @@ formatStorageStore(const llvm::CallBase &Call) {
     return std::nullopt;
   }
 
+  // Audited scalar slot with a recovered layout.  Split layouts are audited
+  // to have no plain whole-word accesses; single-field layouts render directly
+  // through the narrowed state variable.
+  const StorageSlotLayout *ActiveLayout = nullptr;
+  std::optional<std::uint64_t> ActiveSlot;
+  if (Name == "evm.storage.store") {
+    ActiveSlot = storageSlotNumberForRef(*Call.getArgOperand(0));
+    if (ActiveSlot.has_value()) {
+      ActiveLayout = storageSlotLayoutFor(*ActiveSlot);
+    }
+  }
+  if (ActiveLayout != nullptr && ActiveLayout->Active) {
+    if (!ActiveLayout->Split) {
+      const llvm::Value *StoredValue = Call.getArgOperand(1);
+      if (ActiveLayout->SingleType == "address") {
+        ExprPtr StoredExpr;
+        AddressRmwWrite Rmw = matchAddressRmwWrite(StoredValue, *ActiveSlot);
+        if (Rmw.Matched && Rmw.WritesZero) {
+          StoredExpr = makeExpr(LiteralExpr{"0", ""});
+        } else if (Rmw.Matched && Rmw.NewValue != nullptr) {
+          StoredExpr = valueExpr(*Rmw.NewValue);
+        } else {
+          StoredExpr = valueExpr(*StoredValue);
+        }
+        ExprPtr Value = toAddressStoreExpr(std::move(StoredExpr));
+        if (containsUnresolvedValue(Value)) {
+          return std::nullopt;
+        }
+        return makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+            makeExpr(IdentifierExpr{ActiveLayout->SingleName}), "=",
+            std::move(Value)})});
+      }
+      if (ActiveLayout->SingleType == "bool") {
+        ExprPtr Value =
+            toBoolStoreExpr(valueExpr(*StoredValue), StoredValue);
+        if (containsUnresolvedValue(Value)) {
+          return std::nullopt;
+        }
+        return makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+            makeExpr(IdentifierExpr{ActiveLayout->SingleName}), "=",
+            std::move(Value)})});
+      }
+      ExprPtr Value = toUnsignedStoreExpr(valueExpr(*StoredValue),
+                                          ActiveLayout->SingleType);
+      if (containsUnresolvedValue(Value)) {
+        return std::nullopt;
+      }
+      return makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+          makeExpr(IdentifierExpr{ActiveLayout->SingleName}), "=",
+          std::move(Value)})});
+    }
+    // Defensive raw escape for a split slot hit by a plain store.
+    std::optional<ExprPtr> Addr =
+        storageSlotAddressExpr(*Call.getArgOperand(0));
+    if (!Addr.has_value()) {
+      return std::nullopt;
+    }
+    ExprPtr Value = wordOperandExpr(valueExpr(*Call.getArgOperand(1)),
+                                    *Call.getArgOperand(1));
+    if (containsUnresolvedValue(Value) || containsBareDynamicValue(Value)) {
+      return std::nullopt;
+    }
+    recordIntrinsicUse("__evm_sstore");
+    return makeStmt(ExpressionStatement{makeExpr(CallExpr{
+        makeExpr(IdentifierExpr{"__evm_sstore"}),
+        {std::move(*Addr), std::move(Value)}, {}})});
+  }
+
   const StorageSlotInfo *Info =
       Name == "evm_sstore" ? storageSlotInfoForValue(*Call.getArgOperand(0))
                            : storageSlotInfoForRef(*Call.getArgOperand(0));
@@ -693,7 +1056,7 @@ formatStorageStore(const llvm::CallBase &Call) {
 
   // Address-valued right-hand sides need the uint256(uint160(...)) conversion;
   // recovered state variables are word typed.
-  ExprPtr Value = wordCastAddressExpr(valueExpr(*Call.getArgOperand(1)));
+  ExprPtr Value = castValueToWordExpr(valueExpr(*Call.getArgOperand(1)));
   if (containsUnresolvedValue(Value)) {
     return std::nullopt;
   }

@@ -1,6 +1,7 @@
 #ifndef NOTDEC_BACKENDS_SOLIDITY_BODY_BODYBUILDERCONTEXT_H
 #define NOTDEC_BACKENDS_SOLIDITY_BODY_BODYBUILDERCONTEXT_H
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -56,6 +57,38 @@ using DemotedValueMap = std::map<const llvm::Value *, std::string>;
 // uint256 local so the struct can cross merge points.
 using DemotedStructValueMap =
     std::map<const llvm::Value *, std::vector<std::string>>;
+
+// State-variable layout recovered by Reader's conservative storage audit.
+// BodyStorage uses this side table to render typed reads/writes for upgraded
+// scalar slots and split packed slots without changing StorageInfo.h.
+struct StorageFieldLayout {
+  unsigned Offset = 0;   // bit offset inside the original storage slot
+  unsigned Width = 256;  // bit width of the field
+  std::string Name;      // generated Solidity state-variable name
+  std::string Type;      // "address", "bool", "uint8", ...
+};
+
+struct StorageSlotLayout {
+  bool Active = false;
+  bool Split = false;
+  std::string SingleName;
+  std::string SingleType;
+  // Real fields sorted by Offset; padding declarations stay in Reader only.
+  std::vector<StorageFieldLayout> Fields;
+};
+
+using StorageSlotLayoutMap = std::map<std::uint64_t, StorageSlotLayout>;
+
+inline StorageSlotLayoutMap &storageSlotLayouts() {
+  thread_local StorageSlotLayoutMap Layouts;
+  return Layouts;
+}
+
+inline const StorageSlotLayout *storageSlotLayoutFor(std::uint64_t Slot) {
+  const StorageSlotLayoutMap &Layouts = storageSlotLayouts();
+  auto It = Layouts.find(Slot);
+  return It == Layouts.end() ? nullptr : &It->second;
+}
 
 // Arithmetic nodes whose checked/unchecked provenance is known from the
 // CheckedBoundsPass semantic markers or from native EVM wrapping semantics.

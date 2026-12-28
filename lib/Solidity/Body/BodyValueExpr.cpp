@@ -125,13 +125,22 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
       unsigned DstBits = Trunc->getType()->getIntegerBitWidth();
       ExprPtr WordSrc = wordOperandExpr(std::move(Src), *Trunc->getOperand(0));
       if (DstBits == 1) {
-        ExprPtr Masked = makeBinaryExpr(std::move(WordSrc), "&",
-                                        makeExpr(LiteralExpr{"1", ""}), 7);
+        llvm::APInt OneMask = llvm::APInt::getLowBitsSet(256, 1);
+        ExprPtr Masked;
+        if (auto Folded = foldRedundantLowBitMaskExpr(WordSrc, OneMask)) {
+          Masked = std::move(*Folded);
+        } else {
+          Masked = makeBinaryExpr(std::move(WordSrc), "&",
+                                  makeExpr(LiteralExpr{"1", ""}), 7);
+        }
         return makeBinaryExpr(std::move(Masked), "!=",
                               makeExpr(LiteralExpr{"0", ""}), 3);
       }
       if (DstBits > 1 && DstBits < 256) {
         llvm::APInt Mask = llvm::APInt::getLowBitsSet(256, DstBits);
+        if (auto Folded = foldRedundantLowBitMaskExpr(WordSrc, Mask)) {
+          return *Folded;
+        }
         return makeBinaryExpr(std::move(WordSrc), "&",
                               makeExpr(LiteralExpr{formatInteger(Mask), ""}), 7);
       }
@@ -298,6 +307,37 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
       bool AllowSigned = Op->getOpcode() == llvm::Instruction::SDiv ||
                          Op->getOpcode() == llvm::Instruction::SRem ||
                          Op->getOpcode() == llvm::Instruction::AShr;
+      if (Op->getOpcode() == llvm::Instruction::And) {
+        const llvm::Value *L = Op->getOperand(0);
+        const llvm::Value *R = Op->getOperand(1);
+        std::optional<llvm::APInt> LC = evalConstantWord(L);
+        std::optional<llvm::APInt> RC = evalConstantWord(R);
+        const llvm::Value *ValueOp = nullptr;
+        const llvm::APInt *Mask = nullptr;
+        if (RC.has_value() && !LC.has_value()) {
+          ValueOp = L;
+          Mask = &*RC;
+        } else if (LC.has_value() && !RC.has_value()) {
+          ValueOp = R;
+          Mask = &*LC;
+        }
+        if (ValueOp != nullptr && Mask != nullptr) {
+          unsigned MaskBits = 0;
+          if (isLowBitMaskValue(*Mask, MaskBits)) {
+            ExprPtr Left =
+                wordOperandExpr(valueExpr(*L), *L, /*AllowSigned=*/false);
+            ExprPtr Right =
+                wordOperandExpr(valueExpr(*R), *R, /*AllowSigned=*/false);
+            ExprPtr Val = LC.has_value() ? Right : Left;
+            if (auto Folded = foldRedundantLowBitMaskExpr(Val, *Mask)) {
+              return *Folded;
+            }
+            // Preserve the original operand order: reordering a non-redundant
+            // mask around a large expression can deepen solc's Yul stack.
+            return makeBinaryExpr(std::move(Left), "&", std::move(Right), 7);
+          }
+        }
+      }
       ExprPtr Result = makeBinaryExpr(
           wordOperandExpr(valueExpr(*Op->getOperand(0)), *Op->getOperand(0),
                           AllowSigned),
@@ -474,16 +514,24 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
       }
       if (std::optional<llvm::StringRef> Builtin =
               evmTernaryBuiltinName(Callee->getName())) {
+        std::vector<ExprPtr> Args;
+        Args.reserve(Call->arg_size());
+        for (unsigned I = 0; I < Call->arg_size(); ++I) {
+          const llvm::Value *Arg = Call->getArgOperand(I);
+          Args.push_back(wordOperandExpr(valueExpr(*Arg), *Arg));
+        }
         return makeExpr(CallExpr{makeExpr(IdentifierExpr{Builtin->str()}),
-                                 callArgExprs(*Call), {}});
+                                 std::move(Args), {}});
       }
     }
     if (Callee != nullptr && Call->arg_size() == 2) {
       if (Callee->getName() == "evm_balance") {
         // evm_balance(env, addr) -> address(uint160(addr)).balance
+        ExprPtr BalanceArg = wordOperandExpr(
+            valueExpr(*Call->getArgOperand(1)), *Call->getArgOperand(1));
         ExprPtr Address =
             makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
-                              {valueExpr(*Call->getArgOperand(1))}, {}});
+                              {std::move(BalanceArg)}, {}});
         Address = makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
                                     {std::move(Address)}, {}});
         return makeExpr(MemberAccessExpr{std::move(Address), "balance"});
@@ -496,8 +544,18 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
           // be applied to a word operand directly.  Route through the
           // same-size signed type; the narrow cast still truncates and
           // sign-extends, which is exactly evm_signextend's semantics.
-          ExprPtr Operand =
-              wordCastAddressExpr(valueExpr(*Call->getArgOperand(1)));
+          ExprPtr RawOperand = valueExpr(*Call->getArgOperand(1));
+          const bool WasBool = isBoolValuedExpr(RawOperand);
+          ExprPtr Operand = wordOperandExpr(
+              std::move(RawOperand), *Call->getArgOperand(1),
+              /*AllowSigned=*/false);
+          if (WasBool) {
+            // wordOperandExpr() lowers a bool to a uint8-typed 0/1
+            // conditional; widen it so the signed-width bridge below is a
+            // legal int256(uint256(...)) conversion.
+            Operand = makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint256"}),
+                                        {std::move(Operand)}, {}});
+          }
           if (needsSignedWidthBridge(Operand, *Type)) {
             Operand = makeExpr(CallExpr{makeExpr(IdentifierExpr{"int256"}),
                                         {std::move(Operand)}, {}});

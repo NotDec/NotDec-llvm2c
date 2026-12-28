@@ -2204,11 +2204,1388 @@ void inferFunctionStateMutability(Contract &Result) {
   }
 }
 
+// --- Conservative scalar storage-slot type / packed-field recovery ----------
+//
+// A scalar storage slot is only rewritten when every reference to its slot in
+// the rewritten IR was audited: any raw evm_sload/evm_sstore, any use of
+// evm.storage.slot(N) other than the direct base of a known storage access
+// (mapping/array base, field, helper argument, stored value, ...), any unknown
+// packed range, or any mixed plain/packed access is treated as an escape and
+// leaves the state variable untouched.
+
+bool isKnownAbiTypeName(llvm::StringRef Type) {
+  if (Type == "address" || Type == "bool" || Type == "string" ||
+      Type == "bytes") {
+    return true;
+  }
+  if (Type.consume_front("uint") || Type.consume_front("int")) {
+    return Type.empty() ||
+           llvm::all_of(Type, [](char C) { return std::isdigit(C); });
+  }
+  if (Type.consume_front("bytes")) {
+    return !Type.empty() &&
+           llvm::all_of(Type, [](char C) { return std::isdigit(C); });
+  }
+  return false;
+}
+
+std::string sanitizeIdentifierLocal(llvm::StringRef Name) {
+  std::string Result;
+  Result.reserve(Name.size());
+  for (char C : Name) {
+    unsigned char UC = static_cast<unsigned char>(C);
+    Result.push_back(std::isalnum(UC) || C == '_' ? C : '_');
+  }
+  if (Result.empty()) {
+    return "public_unknown";
+  }
+  if (std::isdigit(static_cast<unsigned char>(Result.front()))) {
+    Result.insert(Result.begin(), '_');
+  }
+  return Result;
+}
+
+std::vector<std::string> abiParamTypesForFunction(const llvm::Function &F) {
+  llvm::StringRef Name = F.getName();
+  if (!Name.starts_with("public_")) {
+    return {};
+  }
+  Name.consume_front("public_");
+  std::size_t SuffixPos = Name.rfind("__0x");
+  if (SuffixPos != llvm::StringRef::npos) {
+    Name = Name.take_front(SuffixPos);
+  }
+  while (Name.ends_with("_")) {
+    Name = Name.drop_back();
+  }
+  while (Name.starts_with("_")) {
+    Name = Name.drop_front();
+  }
+  std::vector<std::string> Result;
+  if (Name.empty() || Name.starts_with("0x")) {
+    return Result;
+  }
+  llvm::SmallVector<llvm::StringRef, 4> Parts;
+  Name.split(Parts, '_', -1, false);
+  std::size_t ParamStart = Parts.size();
+  while (ParamStart > 0 && isKnownAbiTypeName(Parts[ParamStart - 1])) {
+    --ParamStart;
+  }
+  for (std::size_t I = ParamStart; I < Parts.size(); ++I) {
+    if (isKnownAbiTypeName(Parts[I])) {
+      Result.push_back(Parts[I].str());
+    }
+  }
+  return Result;
+}
+
+std::string functionDisplayNameLocal(const llvm::Function &F) {
+  llvm::StringRef Name = F.getName();
+  if (Name.starts_with("public_")) {
+    llvm::StringRef Base = Name.drop_front(7);
+    std::size_t SuffixPos = Base.rfind("__0x");
+    if (SuffixPos != llvm::StringRef::npos) {
+      Base = Base.take_front(SuffixPos);
+    }
+    while (Base.ends_with("_")) {
+      Base = Base.drop_back();
+    }
+    while (Base.starts_with("_")) {
+      Base = Base.drop_front();
+    }
+    if (Base.empty()) {
+      return "public_unknown";
+    }
+    if (Base.starts_with("0x")) {
+      llvm::StringRef Selector = Base.split('_').first;
+      return ("public_" + Selector).str();
+    }
+    llvm::SmallVector<llvm::StringRef, 4> Parts;
+    Base.split(Parts, '_', -1, false);
+    std::size_t ParamStart = Parts.size();
+    while (ParamStart > 0 && isKnownAbiTypeName(Parts[ParamStart - 1])) {
+      --ParamStart;
+    }
+    std::string Result;
+    for (std::size_t I = 0; I < ParamStart; ++I) {
+      if (I != 0) {
+        Result += "_";
+      }
+      Result += Parts[I].str();
+    }
+    return Result.empty() ? "public_unknown" : Result;
+  }
+  return sanitizeIdentifierLocal(Name);
+}
+
+llvm::StringRef callNameOf(const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  return Callee == nullptr ? llvm::StringRef() : Callee->getName();
+}
+
+std::optional<uint64_t> constantSlotInt(const llvm::Value *V) {
+  if (V == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    if (CI->getValue().getActiveBits() <= 64) {
+      return CI->getZExtValue();
+    }
+  }
+  if (std::optional<llvm::APInt> C = detail::evalConstantWord(V)) {
+    if (C->getActiveBits() <= 64) {
+      return C->getZExtValue();
+    }
+  }
+  return std::nullopt;
+}
+
+bool isStorageSlotCall(const llvm::Value *V, uint64_t &Slot) {
+  const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(V);
+  if (Call == nullptr || callNameOf(*Call) != "evm.storage.slot" ||
+      Call->arg_size() < 1) {
+    return false;
+  }
+  std::optional<uint64_t> S = constantSlotInt(Call->getArgOperand(0));
+  if (!S.has_value()) {
+    return false;
+  }
+  Slot = *S;
+  return true;
+}
+
+std::optional<uint64_t> directSlotRef(const llvm::Value *V) {
+  if (V == nullptr) {
+    return std::nullopt;
+  }
+  uint64_t Slot = 0;
+  if (isStorageSlotCall(V, Slot)) {
+    return Slot;
+  }
+  return constantSlotInt(V);
+}
+
+std::optional<unsigned> calldataIndexOf(const llvm::Instruction &I) {
+  std::optional<std::string> Text =
+      BodyBuilder::getStringMetadata(I, "notdec.solidity.calldata.index");
+  if (!Text.has_value()) {
+    return std::nullopt;
+  }
+  return detail::parseUnsignedDecimal(*Text);
+}
+
+bool isAddressAbiValue(const llvm::Value *V, const llvm::Function *Fn,
+                       const std::vector<std::string> &ParamTypes) {
+  if (V == nullptr) {
+    return false;
+  }
+  if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(V)) {
+    if (Fn != nullptr && Arg->getParent() == Fn && Arg->getArgNo() >= 4) {
+      unsigned Index = Arg->getArgNo() - 4;
+      return Index < ParamTypes.size() && ParamTypes[Index] == "address";
+    }
+    return false;
+  }
+  if (const auto *Inst = llvm::dyn_cast<llvm::Instruction>(V)) {
+    if (std::optional<unsigned> Index = calldataIndexOf(*Inst)) {
+      return *Index < ParamTypes.size() && ParamTypes[*Index] == "address";
+    }
+  }
+  return false;
+}
+
+bool isBoolAbiValue(const llvm::Value *V, const llvm::Function *Fn,
+                    const std::vector<std::string> &ParamTypes) {
+  if (V == nullptr) {
+    return false;
+  }
+  if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(V)) {
+    if (Fn != nullptr && Arg->getParent() == Fn && Arg->getArgNo() >= 4) {
+      unsigned Index = Arg->getArgNo() - 4;
+      return Index < ParamTypes.size() && ParamTypes[Index] == "bool";
+    }
+    return false;
+  }
+  if (const auto *Inst = llvm::dyn_cast<llvm::Instruction>(V)) {
+    if (std::optional<unsigned> Index = calldataIndexOf(*Inst)) {
+      return *Index < ParamTypes.size() && ParamTypes[*Index] == "bool";
+    }
+  }
+  return false;
+}
+
+bool isBoolAbiValueFor(const llvm::Value *V) {
+  const llvm::Function *Fn = nullptr;
+  if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(V)) {
+    Fn = Arg->getParent();
+  } else if (const auto *Inst = llvm::dyn_cast<llvm::Instruction>(V)) {
+    Fn = Inst->getFunction();
+  }
+  if (Fn == nullptr) {
+    return false;
+  }
+  const std::vector<std::string> ParamTypes = abiParamTypesForFunction(*Fn);
+  return isBoolAbiValue(V, Fn, ParamTypes);
+}
+
+bool isLowMaskConst(const llvm::Value *V, unsigned MaxBits,
+                    unsigned &MaskBits) {
+  std::optional<llvm::APInt> C = detail::evalConstantWord(V);
+  if (!C.has_value()) {
+    return false;
+  }
+  unsigned Width = 0;
+  if (!detail::isLowBitMaskValue(*C, Width) || Width > MaxBits) {
+    return false;
+  }
+  MaskBits = Width;
+  return true;
+}
+
+bool isHighClearMaskValue(const llvm::Value *V, unsigned LowBits) {
+  std::optional<llvm::APInt> C = detail::evalConstantWord(V);
+  if (!C.has_value() || LowBits == 0 || LowBits > C->getBitWidth()) {
+    return false;
+  }
+  llvm::APInt Low = llvm::APInt::getLowBitsSet(C->getBitWidth(), LowBits);
+  return (*C & Low).isZero();
+}
+
+bool getBitwiseOperands(const llvm::Value *V,
+                        llvm::Instruction::BinaryOps Op,
+                        llvm::StringRef EvmName, const llvm::Value *&A,
+                        const llvm::Value *&B) {
+  if (const auto *Bin = llvm::dyn_cast_or_null<llvm::BinaryOperator>(V)) {
+    if (Bin->getOpcode() == Op) {
+      A = Bin->getOperand(0);
+      B = Bin->getOperand(1);
+      return true;
+    }
+    return false;
+  }
+  const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(V);
+  if (Call == nullptr || callNameOf(*Call) != EvmName) {
+    return false;
+  }
+  if (Call->arg_size() == 2) {
+    A = Call->getArgOperand(0);
+    B = Call->getArgOperand(1);
+    return true;
+  }
+  if (Call->arg_size() >= 3 &&
+      Call->getArgOperand(0)->getType()->isPointerTy()) {
+    A = Call->getArgOperand(1);
+    B = Call->getArgOperand(2);
+    return true;
+  }
+  return false;
+}
+
+bool isStorageLoadForSlot(const llvm::Value *V, uint64_t Slot) {
+  const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(V);
+  if (Call == nullptr || callNameOf(*Call) != "evm.storage.load" ||
+      Call->arg_size() < 1) {
+    return false;
+  }
+  std::optional<uint64_t> S = directSlotRef(Call->getArgOperand(0));
+  return S.has_value() && *S == Slot;
+}
+
+bool isSafe160Value(const llvm::Value *V, uint64_t Slot,
+                    const llvm::Function *Fn,
+                    const std::vector<std::string> &ParamTypes,
+                    unsigned Depth);
+
+struct AddressStoreMatch {
+  bool Recognized = false;
+  bool WritesZero = false;
+  const llvm::Value *NewValue = nullptr;
+};
+
+bool isHighClearResult160(const llvm::Value *V) {
+  const llvm::Value *A = nullptr;
+  const llvm::Value *B = nullptr;
+  if (!getBitwiseOperands(V, llvm::Instruction::And, "evm_and", A, B)) {
+    return false;
+  }
+  return isHighClearMaskValue(A, 160) || isHighClearMaskValue(B, 160);
+}
+
+bool isHighClearPartFromSlot(const llvm::Value *V, uint64_t Slot) {
+  const llvm::Value *A = nullptr;
+  const llvm::Value *B = nullptr;
+  if (!getBitwiseOperands(V, llvm::Instruction::And, "evm_and", A, B)) {
+    return false;
+  }
+  const bool MaskA = isHighClearMaskValue(A, 160);
+  const bool MaskB = isHighClearMaskValue(B, 160);
+  if (!MaskA && !MaskB) {
+    return false;
+  }
+  const llvm::Value *Other = MaskA ? B : A;
+  return isStorageLoadForSlot(Other, Slot);
+}
+
+bool isSafe160Value(const llvm::Value *V, uint64_t Slot,
+                    const llvm::Function *Fn,
+                    const std::vector<std::string> &ParamTypes,
+                    unsigned Depth) {
+  if (V == nullptr || Depth > 32) {
+    return false;
+  }
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    return CI->getValue().getActiveBits() <= 160;
+  }
+  if (llvm::isa<llvm::Argument>(V)) {
+    return isAddressAbiValue(V, Fn, ParamTypes);
+  }
+  if (const auto *Inst = llvm::dyn_cast<llvm::Instruction>(V)) {
+    if (isAddressAbiValue(Inst, Fn, ParamTypes)) {
+      return true;
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    llvm::StringRef Name = callNameOf(*Call);
+    if (Name == "evm_caller" || Name == "evm_origin" ||
+        Name == "evm_address" || Name == "evm_coinbase") {
+      return true;
+    }
+    const llvm::Value *A = nullptr;
+    const llvm::Value *B = nullptr;
+    if (getBitwiseOperands(V, llvm::Instruction::And, "evm_and", A, B)) {
+      unsigned MaskBits = 0;
+      if (isLowMaskConst(A, 160, MaskBits) ||
+          isLowMaskConst(B, 160, MaskBits)) {
+        return true;
+      }
+      return isSafe160Value(A, Slot, Fn, ParamTypes, Depth + 1) &&
+             isSafe160Value(B, Slot, Fn, ParamTypes, Depth + 1);
+    }
+    if (getBitwiseOperands(V, llvm::Instruction::Or, "evm_or", A, B) ||
+        getBitwiseOperands(V, llvm::Instruction::Xor, "evm_xor", A, B)) {
+      return isSafe160Value(A, Slot, Fn, ParamTypes, Depth + 1) &&
+             isSafe160Value(B, Slot, Fn, ParamTypes, Depth + 1);
+    }
+    return false;
+  }
+  if (const auto *Bin = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (Bin->getOpcode() == llvm::Instruction::And) {
+      unsigned MaskBits = 0;
+      if (isLowMaskConst(Bin->getOperand(0), 160, MaskBits) ||
+          isLowMaskConst(Bin->getOperand(1), 160, MaskBits)) {
+        return true;
+      }
+      return isSafe160Value(Bin->getOperand(0), Slot, Fn, ParamTypes,
+                            Depth + 1) &&
+             isSafe160Value(Bin->getOperand(1), Slot, Fn, ParamTypes,
+                            Depth + 1);
+    }
+    if (Bin->getOpcode() == llvm::Instruction::Or ||
+        Bin->getOpcode() == llvm::Instruction::Xor) {
+      return isSafe160Value(Bin->getOperand(0), Slot, Fn, ParamTypes,
+                            Depth + 1) &&
+             isSafe160Value(Bin->getOperand(1), Slot, Fn, ParamTypes,
+                            Depth + 1);
+    }
+    return false;
+  }
+  if (const auto *Sel = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    return isSafe160Value(Sel->getTrueValue(), Slot, Fn, ParamTypes,
+                          Depth + 1) &&
+           isSafe160Value(Sel->getFalseValue(), Slot, Fn, ParamTypes,
+                          Depth + 1);
+  }
+  if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    bool SawIncoming = false;
+    for (const llvm::Value *Incoming : Phi->incoming_values()) {
+      if (Incoming == V) {
+        continue;
+      }
+      SawIncoming = true;
+      if (!isSafe160Value(Incoming, Slot, Fn, ParamTypes, Depth + 1)) {
+        return false;
+      }
+    }
+    return SawIncoming;
+  }
+  if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(V)) {
+    return isSafe160Value(Freeze->getOperand(0), Slot, Fn, ParamTypes,
+                          Depth + 1);
+  }
+  if (const auto *ZExt = llvm::dyn_cast<llvm::ZExtInst>(V)) {
+    if (const auto *SrcTy =
+            llvm::dyn_cast<llvm::IntegerType>(ZExt->getSrcTy())) {
+      return SrcTy->getBitWidth() <= 160;
+    }
+  }
+  return false;
+}
+
+AddressStoreMatch classifyAddressStoreValue(
+    const llvm::Value *V, uint64_t Slot, const llvm::Function *Fn,
+    const std::vector<std::string> &ParamTypes, unsigned Depth) {
+  AddressStoreMatch Result;
+  if (V == nullptr || Depth > 32) {
+    return Result;
+  }
+  if (isSafe160Value(V, Slot, Fn, ParamTypes, Depth)) {
+    Result.Recognized = true;
+    Result.NewValue = V;
+    return Result;
+  }
+  const llvm::Value *A = nullptr;
+  const llvm::Value *B = nullptr;
+  if (getBitwiseOperands(V, llvm::Instruction::And, "evm_and", A, B)) {
+    if (isHighClearMaskValue(A, 160) || isHighClearMaskValue(B, 160)) {
+      Result.Recognized = true;
+      Result.WritesZero = true;
+      return Result;
+    }
+    unsigned MaskBits = 0;
+    if (isLowMaskConst(A, 160, MaskBits) ||
+        isLowMaskConst(B, 160, MaskBits)) {
+      Result.Recognized = true;
+      Result.NewValue = V;
+      return Result;
+    }
+    return Result;
+  }
+  if (getBitwiseOperands(V, llvm::Instruction::Or, "evm_or", A, B)) {
+    if (isHighClearPartFromSlot(A, Slot)) {
+      if (isSafe160Value(B, Slot, Fn, ParamTypes, Depth + 1)) {
+        Result.Recognized = true;
+        Result.NewValue = B;
+      }
+      return Result;
+    }
+    if (isHighClearPartFromSlot(B, Slot)) {
+      if (isSafe160Value(A, Slot, Fn, ParamTypes, Depth + 1)) {
+        Result.Recognized = true;
+        Result.NewValue = A;
+      }
+      return Result;
+    }
+    if (isHighClearResult160(A) &&
+        isSafe160Value(B, Slot, Fn, ParamTypes, Depth + 1)) {
+      Result.Recognized = true;
+      Result.NewValue = B;
+      return Result;
+    }
+    if (isHighClearResult160(B) &&
+        isSafe160Value(A, Slot, Fn, ParamTypes, Depth + 1)) {
+      Result.Recognized = true;
+      Result.NewValue = A;
+    }
+    return Result;
+  }
+  return Result;
+}
+
+bool highClearAndUsedOnlyForSlotStore(const llvm::Value *AndVal,
+                                      uint64_t Slot, const llvm::Function *Fn,
+                                      const std::vector<std::string> &ParamTypes) {
+  for (const llvm::User *User : AndVal->users()) {
+    if (const auto *Store = llvm::dyn_cast<llvm::CallBase>(User)) {
+      if (callNameOf(*Store) == "evm.storage.store" &&
+          Store->arg_size() >= 2 && Store->getArgOperand(1) == AndVal) {
+        std::optional<uint64_t> S =
+            directSlotRef(Store->getArgOperand(0));
+        if (S.has_value() && *S == Slot) {
+          continue;
+        }
+      }
+      return false;
+    }
+    const llvm::Value *UV = User;
+    const llvm::Value *A = nullptr;
+    const llvm::Value *B = nullptr;
+    if (getBitwiseOperands(UV, llvm::Instruction::Or, "evm_or", A, B)) {
+      const llvm::Value *Other = A == AndVal ? B : A;
+      if (!isSafe160Value(Other, Slot, Fn, ParamTypes, 0)) {
+        return false;
+      }
+      for (const llvm::User *OrUser : UV->users()) {
+        const auto *Store = llvm::dyn_cast<llvm::CallBase>(OrUser);
+        if (Store == nullptr || callNameOf(*Store) != "evm.storage.store" ||
+            Store->arg_size() < 2 || Store->getArgOperand(1) != UV) {
+          return false;
+        }
+        std::optional<uint64_t> S =
+            directSlotRef(Store->getArgOperand(0));
+        if (!S.has_value() || *S != Slot) {
+          return false;
+        }
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool addressLoadOnlyTruncated(const llvm::CallBase &Load, uint64_t Slot) {
+  const llvm::Function *Fn = Load.getFunction();
+  const std::vector<std::string> ParamTypes =
+      Fn == nullptr ? std::vector<std::string>()
+                    : abiParamTypesForFunction(*Fn);
+  std::vector<const llvm::Value *> Work;
+  std::set<const llvm::Value *> Seen;
+  Work.push_back(&Load);
+  while (!Work.empty()) {
+    const llvm::Value *V = Work.back();
+    Work.pop_back();
+    if (!Seen.insert(V).second) {
+      continue;
+    }
+    for (const llvm::Use &U : V->uses()) {
+      const llvm::User *User = U.getUser();
+      const auto *Inst = llvm::dyn_cast<llvm::Instruction>(User);
+      if (Inst == nullptr) {
+        return false;
+      }
+      if (const auto *Bin = llvm::dyn_cast<llvm::BinaryOperator>(Inst)) {
+        if (Bin->getOpcode() == llvm::Instruction::And) {
+          const llvm::Value *Other = Bin->getOperand(0) == V
+                                         ? Bin->getOperand(1)
+                                         : Bin->getOperand(0);
+          unsigned MaskBits = 0;
+          if (isLowMaskConst(Other, 160, MaskBits)) {
+            continue;
+          }
+          if (isHighClearMaskValue(Other, 160)) {
+            if (highClearAndUsedOnlyForSlotStore(Bin, Slot, Fn, ParamTypes)) {
+              continue;
+            }
+            return false;
+          }
+          Work.push_back(Bin);
+          continue;
+        }
+        if (Bin->getOpcode() == llvm::Instruction::Shl) {
+          // Only the shifted value (op0) passes through; a shift amount
+          // (op1) use of the loaded word is not a truncation of the load.
+          if (U.getOperandNo() != 0) {
+            return false;
+          }
+          Work.push_back(Bin);
+          continue;
+        }
+        if (Bin->getOpcode() == llvm::Instruction::Xor ||
+            Bin->getOpcode() == llvm::Instruction::Or) {
+          Work.push_back(Bin);
+          continue;
+        }
+        return false;
+      }
+      if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(Inst)) {
+        llvm::StringRef Name = callNameOf(*Call);
+        const llvm::Value *A = nullptr;
+        const llvm::Value *B = nullptr;
+        if (getBitwiseOperands(Inst, llvm::Instruction::And, "evm_and", A, B)) {
+          const llvm::Value *Other = A == V ? B : A;
+          unsigned MaskBits = 0;
+          if (isLowMaskConst(Other, 160, MaskBits)) {
+            continue;
+          }
+          if (isHighClearMaskValue(Other, 160)) {
+            if (highClearAndUsedOnlyForSlotStore(Inst, Slot, Fn, ParamTypes)) {
+              continue;
+            }
+            return false;
+          }
+          Work.push_back(Inst);
+          continue;
+        }
+        if (Name == "evm_shl") {
+          if (Call->arg_size() < 2) {
+            return false;
+          }
+          const unsigned ValueOperandIndex =
+              (Call->arg_size() >= 3 &&
+               Call->getArgOperand(0)->getType()->isPointerTy())
+                  ? 2u
+                  : 1u;
+          if (U.getOperandNo() != ValueOperandIndex) {
+            return false;
+          }
+          Work.push_back(Inst);
+          continue;
+        }
+        if (Name == "evm_or" || Name == "evm_xor") {
+          Work.push_back(Inst);
+          continue;
+        }
+        return false;
+      }
+      if (llvm::isa<llvm::PHINode>(Inst) ||
+          llvm::isa<llvm::FreezeInst>(Inst)) {
+        Work.push_back(Inst);
+        continue;
+      }
+      if (const auto *Sel = llvm::dyn_cast<llvm::SelectInst>(Inst)) {
+        if (U.getOperandNo() == 0) {
+          return false;
+        }
+        Work.push_back(Sel);
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+bool isBoolValuedIrValue(const llvm::Value *V, unsigned Depth) {
+  if (V == nullptr || Depth > 32) {
+    return false;
+  }
+  if (V->getType()->isIntegerTy(1)) {
+    return true;
+  }
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    return CI->getValue().isZero() || CI->getValue().isOne();
+  }
+  if (isBoolAbiValueFor(V)) {
+    return true;
+  }
+  if (llvm::isa<llvm::ICmpInst>(V)) {
+    return true;
+  }
+  if (const auto *ZExt = llvm::dyn_cast<llvm::ZExtInst>(V)) {
+    return isBoolValuedIrValue(ZExt->getOperand(0), Depth + 1);
+  }
+  if (const auto *Trunc = llvm::dyn_cast<llvm::TruncInst>(V)) {
+    return Trunc->getType()->isIntegerTy(1);
+  }
+  if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(V)) {
+    return isBoolValuedIrValue(Freeze->getOperand(0), Depth + 1);
+  }
+  if (const auto *Sel = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    return isBoolValuedIrValue(Sel->getTrueValue(), Depth + 1) &&
+           isBoolValuedIrValue(Sel->getFalseValue(), Depth + 1);
+  }
+  if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    bool SawNonSelf = false;
+    for (const llvm::Value *Incoming : Phi->incoming_values()) {
+      if (Incoming == V) {
+        continue;
+      }
+      SawNonSelf = true;
+      if (!isBoolValuedIrValue(Incoming, Depth + 1)) {
+        return false;
+      }
+    }
+    return SawNonSelf;
+  }
+  if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(V)) {
+    const llvm::Value *Ptr = Load->getPointerOperand()->stripPointerCasts();
+    if (const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Ptr)) {
+      // demoteSSA lowers booleans crossing merges into an i256 stack slot;
+      // treat a reload as bool-valued when every store to that slot is.
+      bool SawStore = false;
+      for (const llvm::User *User : Alloca->users()) {
+        const auto *Store = llvm::dyn_cast<llvm::StoreInst>(User);
+        if (Store == nullptr ||
+            Store->getPointerOperand()->stripPointerCasts() != Alloca) {
+          continue;
+        }
+        SawStore = true;
+        if (!isBoolValuedIrValue(Store->getValueOperand(), Depth + 1)) {
+          return false;
+        }
+      }
+      return SawStore;
+    }
+    return false;
+  }
+  if (const auto *Bin = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (Bin->getOpcode() == llvm::Instruction::And) {
+      unsigned MaskBits = 0;
+      if (isLowMaskConst(Bin->getOperand(0), 1, MaskBits) ||
+          isLowMaskConst(Bin->getOperand(1), 1, MaskBits)) {
+        return true;
+      }
+      return isBoolValuedIrValue(Bin->getOperand(0), Depth + 1) &&
+             isBoolValuedIrValue(Bin->getOperand(1), Depth + 1);
+    }
+    if (Bin->getOpcode() == llvm::Instruction::Or ||
+        Bin->getOpcode() == llvm::Instruction::Xor) {
+      return isBoolValuedIrValue(Bin->getOperand(0), Depth + 1) &&
+             isBoolValuedIrValue(Bin->getOperand(1), Depth + 1);
+    }
+    return false;
+  }
+  const llvm::Value *A = nullptr;
+  const llvm::Value *B = nullptr;
+  if (getBitwiseOperands(V, llvm::Instruction::And, "evm_and", A, B)) {
+    unsigned MaskBits = 0;
+    if (isLowMaskConst(A, 1, MaskBits) || isLowMaskConst(B, 1, MaskBits)) {
+      return true;
+    }
+    return isBoolValuedIrValue(A, Depth + 1) &&
+           isBoolValuedIrValue(B, Depth + 1);
+  }
+  if (getBitwiseOperands(V, llvm::Instruction::Or, "evm_or", A, B) ||
+      getBitwiseOperands(V, llvm::Instruction::Xor, "evm_xor", A, B)) {
+    return isBoolValuedIrValue(A, Depth + 1) &&
+           isBoolValuedIrValue(B, Depth + 1);
+  }
+  return false;
+}
+
+bool valueUsedAsBoolOnly(const llvm::Value &V) {
+  for (const llvm::User *User : V.users()) {
+    if (llvm::isa<llvm::ICmpInst>(User)) {
+      continue;
+    }
+    if (const auto *Trunc = llvm::dyn_cast<llvm::TruncInst>(User)) {
+      if (Trunc->getType()->isIntegerTy(1)) {
+        continue;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+bool loadResultUsedAsBoolOnly(const llvm::CallBase &Load) {
+  return valueUsedAsBoolOnly(Load);
+}
+
+// A full-word evm.storage.load has no extracted field width.  Treating it as
+// a bool is only sound when an explicit low-bit mask (width <= MaxBits) feeds
+// the boolean judgment; a bare ICmp on the unmasked word compares/reads the
+// whole slot word (including padding/high bits) as if it were a bool.
+bool fullWordLoadMaskedToLowBitsForBool(const llvm::CallBase &Load,
+                                        unsigned MaxBits) {
+  bool SawBoolUse = false;
+  for (const llvm::User *User : Load.users()) {
+    const auto *Inst = llvm::dyn_cast<llvm::Instruction>(User);
+    if (Inst == nullptr) {
+      return false;
+    }
+    const llvm::Value *A = nullptr;
+    const llvm::Value *B = nullptr;
+    if (!getBitwiseOperands(Inst, llvm::Instruction::And, "evm_and", A, B)) {
+      return false;
+    }
+    const llvm::Value *Other = A == &Load ? B : A;
+    unsigned MaskBits = 0;
+    if (!isLowMaskConst(Other, MaxBits, MaskBits)) {
+      return false;
+    }
+    if (!valueUsedAsBoolOnly(*Inst)) {
+      return false;
+    }
+    SawBoolUse = true;
+  }
+  return SawBoolUse;
+}
+
+struct ScalarSlotAccess {
+  bool HasEscape = false;
+  std::vector<const llvm::CallBase *> Loads;
+  std::vector<const llvm::CallBase *> Stores;
+  std::vector<const llvm::CallBase *> PackedLoads;
+  std::vector<const llvm::CallBase *> PackedStores;
+};
+
+bool isHashedStorageSlotRef(const llvm::Value *V, unsigned Depth);
+
+// A non-constant storage slot expression is safe only when it is provably
+// keccak-derived (or a fixed constant base plus a fixed field offset):
+// keccak hashes are cryptographically disjoint from the small constant slots
+// 0..1024 that scalar recovery rewrites.  A dynamic expression such as
+// add(const, idx), select, PHI or a function argument can alias those slots
+// and must force every scalar slot to escape.
+bool isHashedStorageSlotRef(const llvm::Value *V, unsigned Depth) {
+  if (V == nullptr || Depth > 32) {
+    return false;
+  }
+  if (directSlotRef(V).has_value()) {
+    return false;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    llvm::StringRef Name = callNameOf(*Call);
+    if (Name == "evm_sha3" || Name == "evm.storage.map.value" ||
+        Name == "evm.storage.dynamic_array.elem") {
+      return true;
+    }
+    if ((Name == "evm.storage.bytes.long_elem.load" ||
+         Name == "evm.storage.bytes.long_elem.store") &&
+        Call->arg_size() >= 1) {
+      return isHashedStorageSlotRef(Call->getArgOperand(0), Depth + 1) ||
+             directSlotRef(Call->getArgOperand(0)).has_value();
+    }
+    if (Name == "evm.storage.field" && Call->arg_size() >= 2 &&
+        detail::evalConstantWord(Call->getArgOperand(1)).has_value()) {
+      return isHashedStorageSlotRef(Call->getArgOperand(0), Depth + 1) ||
+             directSlotRef(Call->getArgOperand(0)).has_value();
+    }
+    return false;
+  }
+  if (const auto *Bin = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (Bin->getOpcode() == llvm::Instruction::Add ||
+        Bin->getOpcode() == llvm::Instruction::Sub ||
+        Bin->getOpcode() == llvm::Instruction::Or ||
+        Bin->getOpcode() == llvm::Instruction::Xor ||
+        Bin->getOpcode() == llvm::Instruction::And) {
+      const llvm::Value *L = Bin->getOperand(0);
+      const llvm::Value *R = Bin->getOperand(1);
+      const bool LH = isHashedStorageSlotRef(L, Depth + 1);
+      const bool RH = isHashedStorageSlotRef(R, Depth + 1);
+      const bool LC = detail::evalConstantWord(L).has_value();
+      const bool RC = detail::evalConstantWord(R).has_value();
+      return (LH && RC) || (RH && LC);
+    }
+    return false;
+  }
+  if (const auto *Sel = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    return isHashedStorageSlotRef(Sel->getTrueValue(), Depth + 1) &&
+           isHashedStorageSlotRef(Sel->getFalseValue(), Depth + 1);
+  }
+  if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    bool SawIncoming = false;
+    for (const llvm::Value *Incoming : Phi->incoming_values()) {
+      if (Incoming == V) {
+        continue;
+      }
+      SawIncoming = true;
+      if (!isHashedStorageSlotRef(Incoming, Depth + 1)) {
+        return false;
+      }
+    }
+    return SawIncoming;
+  }
+  if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(V)) {
+    return isHashedStorageSlotRef(Freeze->getOperand(0), Depth + 1);
+  }
+  return false;
+}
+
+bool isSafeStorageSlotRef(const llvm::Value *V) {
+  if (V == nullptr) {
+    return false;
+  }
+  return directSlotRef(V).has_value() || isHashedStorageSlotRef(V, 0);
+}
+
+void collectScalarSlotAccesses(const llvm::Module &M,
+                               std::map<uint64_t, ScalarSlotAccess> &Accesses) {
+  bool ModuleWideEscape = false;
+  for (const llvm::Function &F : M) {
+    if (F.isDeclaration()) {
+      continue;
+    }
+    std::unordered_map<const llvm::Value *, uint64_t> SlotRefs;
+    for (const llvm::BasicBlock &BB : F) {
+      for (const llvm::Instruction &I : BB) {
+        const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+        if (Call == nullptr) {
+          continue;
+        }
+        uint64_t RefSlot = 0;
+        if (isStorageSlotCall(Call, RefSlot)) {
+          SlotRefs.emplace(Call, RefSlot);
+        }
+        llvm::StringRef Name = callNameOf(*Call);
+        if (Name == "evm.storage.load" && Call->arg_size() >= 1) {
+          if (std::optional<uint64_t> S = directSlotRef(Call->getArgOperand(0))) {
+            Accesses[*S].Loads.push_back(Call);
+          } else if (!isSafeStorageSlotRef(Call->getArgOperand(0))) {
+            ModuleWideEscape = true;
+          }
+        } else if (Name == "evm.storage.store" && Call->arg_size() >= 2) {
+          if (std::optional<uint64_t> S = directSlotRef(Call->getArgOperand(0))) {
+            Accesses[*S].Stores.push_back(Call);
+          } else if (!isSafeStorageSlotRef(Call->getArgOperand(0))) {
+            ModuleWideEscape = true;
+          }
+        } else if (Name == "evm.storage.packed.load" && Call->arg_size() >= 3) {
+          if (std::optional<uint64_t> S = directSlotRef(Call->getArgOperand(0))) {
+            Accesses[*S].PackedLoads.push_back(Call);
+          } else if (!isSafeStorageSlotRef(Call->getArgOperand(0))) {
+            ModuleWideEscape = true;
+          }
+        } else if (Name == "evm.storage.packed.store" &&
+                   Call->arg_size() >= 4) {
+          if (std::optional<uint64_t> S = directSlotRef(Call->getArgOperand(0))) {
+            Accesses[*S].PackedStores.push_back(Call);
+          } else if (!isSafeStorageSlotRef(Call->getArgOperand(0))) {
+            ModuleWideEscape = true;
+          }
+        } else if ((Name == "evm_sload" || Name == "evm_sstore") &&
+                   Call->arg_size() >= 1) {
+          if (std::optional<uint64_t> S = directSlotRef(Call->getArgOperand(0))) {
+            Accesses[*S].HasEscape = true;
+          } else if (!isSafeStorageSlotRef(Call->getArgOperand(0))) {
+            ModuleWideEscape = true;
+          }
+        }
+      }
+    }
+    for (const llvm::BasicBlock &BB : F) {
+      for (const llvm::Instruction &I : BB) {
+        for (const llvm::Use &U : I.operands()) {
+          const llvm::Value *Op = U.get();
+          auto It = SlotRefs.find(Op);
+          if (It == SlotRefs.end()) {
+            continue;
+          }
+          uint64_t Slot = It->second;
+          bool Recognized = false;
+          if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            if (Call->arg_size() >= 1 && Call->getArgOperand(0) == Op &&
+                Call->getArgOperandNo(&U) == 0) {
+              llvm::StringRef Name = callNameOf(*Call);
+              if (Name == "evm.storage.load" ||
+                  Name == "evm.storage.store" ||
+                  Name == "evm.storage.packed.load" ||
+                  Name == "evm.storage.packed.store") {
+                Recognized = true;
+              }
+            }
+          }
+          if (!Recognized) {
+            Accesses[Slot].HasEscape = true;
+          }
+        }
+      }
+    }
+  }
+  if (ModuleWideEscape) {
+    for (auto &Entry : Accesses) {
+      Entry.second.HasEscape = true;
+    }
+  }
+}
+
+struct SlotDeclEntry {
+  bool IsField = false;
+  bool IsPadding = false;
+  unsigned Offset = 0;
+  unsigned Width = 0;
+  std::string Name;
+  std::string Type;
+};
+
+struct ScalarSlotRecovery {
+  bool Changed = false;
+  bool Split = false;
+  detail::StorageSlotLayout Layout;
+  std::vector<SlotDeclEntry> Decls;
+};
+
+std::string uniqueDeclName(std::set<std::string> &Used,
+                           const std::string &Base) {
+  std::string Name = Base;
+  unsigned Suffix = 1;
+  while (Used.count(Name) != 0) {
+    Name = Base + "_" + std::to_string(Suffix++);
+  }
+  Used.insert(Name);
+  return Name;
+}
+
+std::optional<ScalarSlotRecovery> analyzeScalarSlot(
+    uint64_t Slot, const std::string &OriginalName,
+    const std::string &OriginalType, const ScalarSlotAccess &Access,
+    std::set<std::string> &UsedNames) {
+  if (Access.HasEscape || OriginalType != "uint256") {
+    return std::nullopt;
+  }
+  const bool HasPacked =
+      !Access.PackedLoads.empty() || !Access.PackedStores.empty();
+  const bool HasPlain = !Access.Loads.empty() || !Access.Stores.empty();
+  if (!HasPacked && !HasPlain) {
+    return std::nullopt;
+  }
+  auto MakePad = [&](unsigned StartBit, unsigned PadBits) {
+    SlotDeclEntry D;
+    D.IsPadding = true;
+    D.Offset = StartBit;
+    D.Width = PadBits;
+    D.Type = "uint" + std::to_string(PadBits);
+    const std::string Base = "_pad_slot_" + std::to_string(Slot) + "_" +
+                             std::to_string(StartBit);
+    D.Name = uniqueDeclName(UsedNames, Base);
+    return D;
+  };
+  if (HasPacked) {
+    struct PackedAccess {
+      const llvm::CallBase *Call = nullptr;
+      bool IsStore = false;
+      unsigned Offset = 0;
+      unsigned Width = 0;
+    };
+    std::vector<PackedAccess> Packed;
+    for (const llvm::CallBase *C : Access.PackedLoads) {
+      std::optional<detail::PackedBitRange> Range =
+          detail::parsePackedBitRange(*C);
+      if (!Range.has_value()) {
+        return std::nullopt;
+      }
+      Packed.push_back({C, false, Range->Offset, Range->Width});
+    }
+    for (const llvm::CallBase *C : Access.PackedStores) {
+      std::optional<detail::PackedBitRange> Range =
+          detail::parsePackedBitRange(*C);
+      if (!Range.has_value()) {
+        return std::nullopt;
+      }
+      Packed.push_back({C, true, Range->Offset, Range->Width});
+    }
+    std::vector<std::pair<unsigned, unsigned>> Ranges;
+    for (const PackedAccess &P : Packed) {
+      Ranges.push_back({P.Offset, P.Width});
+    }
+    std::sort(Ranges.begin(), Ranges.end());
+    Ranges.erase(std::unique(Ranges.begin(), Ranges.end()), Ranges.end());
+    for (std::size_t I = 1; I < Ranges.size(); ++I) {
+      if (Ranges[I - 1].first + Ranges[I - 1].second > Ranges[I].first) {
+        return std::nullopt;
+      }
+    }
+    auto BoolOnlyForRange = [&](unsigned Off, unsigned Width) {
+      for (const PackedAccess &P : Packed) {
+        if (P.Offset != Off || P.Width != Width) {
+          continue;
+        }
+        if (!P.IsStore) {
+          if (!loadResultUsedAsBoolOnly(*P.Call)) {
+            if (std::getenv("NOTDEC_STORAGE_DEBUG") != nullptr) {
+              llvm::errs() << "[storage-debug] slot " << Slot
+                           << " packed load not bool-only: "
+                           << *P.Call << "\n";
+            }
+            return false;
+          }
+        } else {
+          if (P.Call->arg_size() < 4 ||
+              !isBoolValuedIrValue(P.Call->getArgOperand(3), 0)) {
+            if (std::getenv("NOTDEC_STORAGE_DEBUG") != nullptr) {
+              llvm::errs() << "[storage-debug] slot " << Slot
+                           << " packed store value not bool: "
+                           << *P.Call << "\n";
+            }
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    if (Ranges.size() == 1 && Ranges[0].first == 0) {
+      unsigned Width = Ranges[0].second;
+      std::string Type;
+      if (Width == 160) {
+        if (HasPlain) {
+          for (const llvm::CallBase *Load : Access.Loads) {
+            if (!addressLoadOnlyTruncated(*Load, Slot)) {
+              return std::nullopt;
+            }
+          }
+          for (const llvm::CallBase *Store : Access.Stores) {
+            const llvm::Function *Fn = Store->getFunction();
+            const std::vector<std::string> ParamTypes =
+                Fn == nullptr ? std::vector<std::string>()
+                              : abiParamTypesForFunction(*Fn);
+            AddressStoreMatch Match = classifyAddressStoreValue(
+                Store->getArgOperand(1), Slot, Fn, ParamTypes, 0);
+            if (!Match.Recognized) {
+              return std::nullopt;
+            }
+          }
+        }
+        Type = "address";
+      } else if (Width == 8) {
+        const bool PackedBool = BoolOnlyForRange(0, 8);
+        bool PlainBool = true;
+        for (const llvm::CallBase *Load : Access.Loads) {
+          if (!fullWordLoadMaskedToLowBitsForBool(*Load, 8)) {
+            PlainBool = false;
+            break;
+          }
+        }
+        if (PlainBool) {
+          for (const llvm::CallBase *Store : Access.Stores) {
+            if (Store->arg_size() < 2 ||
+                !isBoolValuedIrValue(Store->getArgOperand(1), 0)) {
+              PlainBool = false;
+              break;
+            }
+          }
+        }
+        if (HasPlain && !(PackedBool && PlainBool)) {
+          return std::nullopt;
+        }
+        Type = PackedBool ? "bool" : "uint8";
+      } else if (Width == 1) {
+        bool PlainBool = true;
+        for (const llvm::CallBase *Load : Access.Loads) {
+          if (!fullWordLoadMaskedToLowBitsForBool(*Load, 1)) {
+            PlainBool = false;
+            break;
+          }
+        }
+        if (PlainBool) {
+          for (const llvm::CallBase *Store : Access.Stores) {
+            if (Store->arg_size() < 2 ||
+                !isBoolValuedIrValue(Store->getArgOperand(1), 0)) {
+              PlainBool = false;
+              break;
+            }
+          }
+        }
+        if (!BoolOnlyForRange(0, 1) || !PlainBool) {
+          return std::nullopt;
+        }
+        Type = "bool";
+      } else if (Width % 8 == 0 && Width >= 16 && Width <= 248) {
+        if (HasPlain) {
+          return std::nullopt;
+        }
+        Type = "uint" + std::to_string(Width);
+      } else {
+        return std::nullopt;
+      }
+      ScalarSlotRecovery Rec;
+      Rec.Changed = true;
+      Rec.Split = false;
+      Rec.Layout.Active = true;
+      Rec.Layout.Split = false;
+      Rec.Layout.SingleName = OriginalName;
+      Rec.Layout.SingleType = Type;
+      Rec.Layout.Fields.push_back(
+          detail::StorageFieldLayout{0, Width, OriginalName, Type});
+      SlotDeclEntry Field;
+      Field.IsField = true;
+      Field.Offset = 0;
+      Field.Width = Width;
+      Field.Name = OriginalName;
+      Field.Type = Type;
+      Rec.Decls.push_back(Field);
+      const unsigned Occupied = Type == "bool" ? 8 : Width;
+      if (Occupied < 256) {
+        Rec.Decls.push_back(MakePad(Occupied, 256 - Occupied));
+      }
+      return Rec;
+    }
+    if (Ranges.empty()) {
+      return std::nullopt;
+    }
+    if (HasPlain) {
+      return std::nullopt;
+    }
+    for (const auto &Range : Ranges) {
+      if (Range.first % 8 != 0 || Range.second % 8 != 0 ||
+          Range.second < 8 || Range.second > 248 ||
+          Range.first + Range.second > 256) {
+        return std::nullopt;
+      }
+    }
+    ScalarSlotRecovery Rec;
+    Rec.Changed = true;
+    Rec.Split = true;
+    Rec.Layout.Active = true;
+    Rec.Layout.Split = true;
+    unsigned NextBit = 0;
+    for (const auto &Range : Ranges) {
+      if (Range.first > NextBit) {
+        const unsigned Gap = Range.first - NextBit;
+        if (Gap % 8 != 0 || Gap < 8) {
+          return std::nullopt;
+        }
+        Rec.Decls.push_back(MakePad(NextBit, Gap));
+        NextBit = Range.first;
+      }
+      std::string Type;
+      if (Range.second == 160) {
+        Type = "address";
+      } else if (Range.second == 8) {
+        Type = BoolOnlyForRange(Range.first, 8) ? "bool" : "uint8";
+      } else {
+        Type = "uint" + std::to_string(Range.second);
+      }
+      const std::string Base =
+          OriginalName + "_off" + std::to_string(Range.first);
+      const std::string FieldName = uniqueDeclName(UsedNames, Base);
+      SlotDeclEntry Field;
+      Field.IsField = true;
+      Field.Offset = Range.first;
+      Field.Width = Range.second;
+      Field.Name = FieldName;
+      Field.Type = Type;
+      Rec.Decls.push_back(Field);
+      Rec.Layout.Fields.push_back(detail::StorageFieldLayout{
+          Range.first, Range.second, FieldName, Type});
+      NextBit = Range.first + Range.second;
+    }
+    if (NextBit < 256) {
+      const unsigned Gap = 256 - NextBit;
+      if (Gap % 8 != 0 || Gap < 8) {
+        return std::nullopt;
+      }
+      Rec.Decls.push_back(MakePad(NextBit, Gap));
+    }
+    return Rec;
+  }
+  // Plain full-word scalar accesses.
+  bool AllAddressLoads = true;
+  for (const llvm::CallBase *Load : Access.Loads) {
+    if (!addressLoadOnlyTruncated(*Load, Slot)) {
+      AllAddressLoads = false;
+      break;
+    }
+  }
+  bool AllAddressStores = AllAddressLoads;
+  if (AllAddressStores) {
+    for (const llvm::CallBase *Store : Access.Stores) {
+      const llvm::Function *Fn = Store->getFunction();
+      const std::vector<std::string> ParamTypes =
+          Fn == nullptr ? std::vector<std::string>()
+                        : abiParamTypesForFunction(*Fn);
+      AddressStoreMatch Match = classifyAddressStoreValue(
+          Store->getArgOperand(1), Slot, Fn, ParamTypes, 0);
+      if (!Match.Recognized) {
+        AllAddressStores = false;
+        break;
+      }
+    }
+  }
+  if (AllAddressStores) {
+    ScalarSlotRecovery Rec;
+    Rec.Changed = true;
+    Rec.Split = false;
+    Rec.Layout.Active = true;
+    Rec.Layout.Split = false;
+    Rec.Layout.SingleName = OriginalName;
+    Rec.Layout.SingleType = "address";
+    Rec.Layout.Fields.push_back(
+        detail::StorageFieldLayout{0, 160, OriginalName, "address"});
+    SlotDeclEntry Field;
+    Field.IsField = true;
+    Field.Offset = 0;
+    Field.Width = 160;
+    Field.Name = OriginalName;
+    Field.Type = "address";
+    Rec.Decls.push_back(Field);
+    Rec.Decls.push_back(MakePad(160, 96));
+    return Rec;
+  }
+  // A full-word scalar slot has no 1/8-bit width evidence.  bool recovery is
+  // intentionally limited to audited packed(0,8)/packed(0,1) accesses where
+  // every read/write is boolean; guessing bool from unmasked full-word uses
+  // would also force Solidity's packed-field read helper into large bodies.
+  return std::nullopt;
+}
+
+void recoverScalarStorageTypes(const llvm::Module &M, Contract &Result,
+                               StorageSlotMap &StorageSlots) {
+  detail::storageSlotLayouts().clear();
+  std::map<uint64_t, ScalarSlotAccess> Accesses;
+  collectScalarSlotAccesses(M, Accesses);
+  std::set<std::string> FunctionNames;
+  for (const llvm::Function &F : M) {
+    if (!F.isDeclaration()) {
+      FunctionNames.insert(functionDisplayNameLocal(F));
+    }
+  }
+  std::map<std::string, uint64_t> VarNameToSlot;
+  for (const auto &Entry : StorageSlots) {
+    VarNameToSlot.emplace(Entry.second.Name, Entry.first);
+  }
+  std::set<std::string> UsedNames;
+  for (const StateVariable &Var : Result.StateVariables) {
+    UsedNames.insert(Var.Name);
+  }
+  for (const std::string &Name : FunctionNames) {
+    UsedNames.insert(Name);
+  }
+  std::map<uint64_t, ScalarSlotRecovery> Recoveries;
+  for (const auto &Entry : StorageSlots) {
+    uint64_t Slot = Entry.first;
+    const StorageSlotInfo &Info = Entry.second;
+    if (Info.IsMapping || Info.IsArray) {
+      continue;
+    }
+    auto AccIt = Accesses.find(Slot);
+    if (AccIt == Accesses.end() || AccIt->second.HasEscape) {
+      continue;
+    }
+    auto VarIt = std::find_if(
+        Result.StateVariables.begin(), Result.StateVariables.end(),
+        [&](const StateVariable &Var) { return Var.Name == Info.Name; });
+    if (VarIt == Result.StateVariables.end()) {
+      continue;
+    }
+    std::optional<ScalarSlotRecovery> Rec = analyzeScalarSlot(
+        Slot, VarIt->Name, VarIt->Type.Name, AccIt->second, UsedNames);
+    if (!Rec.has_value() || !Rec->Changed) {
+      continue;
+    }
+    detail::storageSlotLayouts()[Slot] = Rec->Layout;
+    Recoveries.emplace(Slot, std::move(*Rec));
+  }
+  if (Recoveries.empty()) {
+    return;
+  }
+  std::vector<StateVariable> NewVariables;
+  NewVariables.reserve(Result.StateVariables.size());
+  for (const StateVariable &Orig : Result.StateVariables) {
+    auto SlotIt = VarNameToSlot.find(Orig.Name);
+    if (SlotIt != VarNameToSlot.end()) {
+      auto RecIt = Recoveries.find(SlotIt->second);
+      if (RecIt != Recoveries.end()) {
+        const ScalarSlotRecovery &Rec = RecIt->second;
+        for (const SlotDeclEntry &Decl : Rec.Decls) {
+          StateVariable Var;
+          Var.Type = TypeRef{Decl.Type};
+          Var.Name = Decl.Name;
+          if (Rec.Layout.Split) {
+            Var.Visibility = Decl.IsField ? "internal" : "private";
+          } else if (Decl.IsField) {
+            Var.Visibility =
+                FunctionNames.count(Decl.Name) != 0 ? "internal"
+                                                   : Orig.Visibility;
+          } else {
+            Var.Visibility = "private";
+          }
+          NewVariables.push_back(std::move(Var));
+        }
+        continue;
+      }
+    }
+    NewVariables.push_back(Orig);
+  }
+  Result.StateVariables = std::move(NewVariables);
+}
+
+void injectNarrowStateVariableTypes(ParameterTypeMap &ParameterTypes) {
+  for (const auto &Entry : detail::storageSlotLayouts()) {
+    const detail::StorageSlotLayout &Layout = Entry.second;
+    if (!Layout.Active) {
+      continue;
+    }
+    if (!Layout.Split) {
+      if (Layout.SingleType == "bool") {
+        ParameterTypes.emplace(Layout.SingleName, "bool");
+      }
+    } else {
+      for (const detail::StorageFieldLayout &Field : Layout.Fields) {
+        if (Field.Type == "bool") {
+          ParameterTypes.emplace(Field.Name, "bool");
+        }
+      }
+    }
+  }
+}
+
 } // namespace
 
 Contract Reader::readContract(const llvm::Module &M,
                               const ::notdec::llvm2c::HTypeResult *HT) {
   Contract Result;
+  detail::storageSlotLayouts().clear();
   BodyBuilder::clearUsedIntrinsics();
   StorageSlotMap StorageSlots;
   readEvents(M, Result);
@@ -2224,6 +3601,7 @@ Contract Reader::readContract(const llvm::Module &M,
   }
   if (HT != nullptr) {
     readStateVariables(*HT, Result, StorageSlots);
+    recoverScalarStorageTypes(M, Result, StorageSlots);
   }
 
   std::vector<const llvm::Function *> PublicFunctions;
@@ -2748,6 +4126,7 @@ Function Reader::readFunction(const llvm::Function &F,
   for (const Parameter &Param : Result.Parameters) {
     ParameterTypes.emplace(Param.Name, Param.Type.Name);
   }
+  injectNarrowStateVariableTypes(ParameterTypes);
 
   Result.Visibility = "public";
   Result.Returns = readReturns(F);
@@ -2860,6 +4239,7 @@ Function Reader::readOutlinedFunction(
   for (const Parameter &Param : Result.Returns) {
     ReturnTypes.push_back(Param.Type.Name);
   }
+  injectNarrowStateVariableTypes(ParameterTypes);
   Result.Body = readBody(F, StorageSlots, &ArgumentNames, &ParameterTypes,
                          &ReturnTypes, EventParamTypes, Helpers, BodyIsPayable);
 
@@ -2958,6 +4338,7 @@ Function Reader::readHelperFunction(const llvm::Function &F,
   for (const Parameter &Param : Result.Returns) {
     ReturnTypes.push_back(Param.Type.Name);
   }
+  injectNarrowStateVariableTypes(ParameterTypes);
   Result.Body =
       readBody(F, StorageSlots, &ArgumentNames, &ParameterTypes, &ReturnTypes,
                EventParamTypes, Helpers);

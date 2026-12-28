@@ -971,6 +971,430 @@ bool payloadStatementHasObservableSideEffect(const Statement &Stmt) {
                                     /*IgnoreMemoryWrites=*/true);
 }
 
+bool isLowBitMaskValue(const llvm::APInt &Mask, unsigned &Width) {
+  const unsigned BitWidth = Mask.getBitWidth();
+  const unsigned Active = Mask.getActiveBits();
+  if (BitWidth == 0 || Active == 0 || Active >= BitWidth) {
+    return false;
+  }
+  if (Mask != llvm::APInt::getLowBitsSet(BitWidth, Active)) {
+    return false;
+  }
+  Width = Active;
+  return true;
+}
+
+namespace {
+
+constexpr unsigned kMaxExprWidthDepth = 64;
+
+std::optional<unsigned> parseUnsignedTypeWidth(llvm::StringRef Name) {
+  if (!Name.consume_front("uint")) {
+    return std::nullopt;
+  }
+  if (Name.empty()) {
+    return 256u;
+  }
+  unsigned Bits = 0;
+  if (Name.getAsInteger(10, Bits) || Bits < 8 || Bits > 256 ||
+      Bits % 8 != 0) {
+    return std::nullopt;
+  }
+  return Bits;
+}
+
+std::optional<unsigned> decimalLiteralBitWidth(llvm::StringRef Text) {
+  if (Text.empty()) {
+    return std::nullopt;
+  }
+  if (Text == "true" || Text == "false") {
+    return 1u;
+  }
+  if (Text == "type(uint256).max") {
+    return 256u;
+  }
+  if (Text.front() == '-' || Text.front() == '(') {
+    return std::nullopt;
+  }
+  llvm::APInt Value(512, 0);
+  const llvm::APInt Ten(512, 10);
+  for (char C : Text) {
+    if (C < '0' || C > '9') {
+      return std::nullopt;
+    }
+    Value *= Ten;
+    Value += llvm::APInt(512, static_cast<unsigned>(C - '0'));
+  }
+  return Value.getActiveBits();
+}
+
+std::optional<uint64_t> constantUnsignedLiteral(const ExprPtr &Expr) {
+  if (Expr == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto *Literal = std::get_if<LiteralExpr>(&Expr->Node)) {
+    if (Literal->Text.empty()) {
+      return std::nullopt;
+    }
+    uint64_t Value = 0;
+    for (char C : Literal->Text) {
+      if (C < '0' || C > '9') {
+        return std::nullopt;
+      }
+      if (Value > (UINT64_MAX - 9) / 10) {
+        return std::nullopt;
+      }
+      Value = Value * 10 + static_cast<uint64_t>(C - '0');
+    }
+    return Value;
+  }
+  if (const auto *Call = std::get_if<CallExpr>(&Expr->Node)) {
+    if (Call->Callee == nullptr || Call->Arguments.size() != 1 ||
+        !Call->NamedArguments.empty()) {
+      return std::nullopt;
+    }
+    const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
+    if (Callee == nullptr) {
+      return std::nullopt;
+    }
+    std::optional<unsigned> CastBits;
+    if (Callee->Name == "address") {
+      CastBits = 160u;
+    } else {
+      CastBits = parseUnsignedTypeWidth(Callee->Name);
+    }
+    if (!CastBits.has_value()) {
+      return std::nullopt;
+    }
+    std::optional<uint64_t> Inner =
+        constantUnsignedLiteral(Call->Arguments.front());
+    if (!Inner.has_value()) {
+      return std::nullopt;
+    }
+    if (*CastBits < 64 && *Inner >= (uint64_t(1) << *CastBits)) {
+      return std::nullopt; // truncating cast: do not guess the shifted value
+    }
+    return Inner;
+  }
+  return std::nullopt;
+}
+
+std::optional<unsigned> exprBitWidthImpl(
+    const ExprPtr &Expr, unsigned Depth,
+    std::unordered_map<const Expression *, std::optional<unsigned>> &Memo) {
+  if (Expr == nullptr || Depth > kMaxExprWidthDepth) {
+    return std::nullopt;
+  }
+  if (auto It = Memo.find(Expr.get()); It != Memo.end()) {
+    return It->second;
+  }
+  std::optional<unsigned> Result;
+  if (const auto *Literal = std::get_if<LiteralExpr>(&Expr->Node)) {
+    Result = decimalLiteralBitWidth(Literal->Text);
+  } else if (const auto *Id = std::get_if<IdentifierExpr>(&Expr->Node)) {
+    if (currentContext().ParameterTypes != nullptr) {
+      auto It = currentContext().ParameterTypes->find(Id->Name);
+      if (It != currentContext().ParameterTypes->end()) {
+        if (It->second == "address") {
+          Result = 160u;
+        } else if (It->second == "bool") {
+          Result = 1u;
+        } else {
+          Result = parseUnsignedTypeWidth(It->second);
+        }
+      }
+    }
+  } else if (const auto *Member = std::get_if<MemberAccessExpr>(&Expr->Node)) {
+    if (Member->Base != nullptr) {
+      if (const auto *Base =
+              std::get_if<IdentifierExpr>(&Member->Base->Node)) {
+        if ((Base->Name == "msg" && Member->Member == "sender") ||
+            (Base->Name == "tx" && Member->Member == "origin") ||
+            (Base->Name == "block" && Member->Member == "coinbase")) {
+          Result = 160u;
+        }
+      }
+    }
+  } else if (const auto *Call = std::get_if<CallExpr>(&Expr->Node)) {
+    if (Call->Callee != nullptr && Call->Arguments.size() == 1 &&
+        Call->NamedArguments.empty()) {
+      if (const auto *Callee =
+              std::get_if<IdentifierExpr>(&Call->Callee->Node)) {
+        if (Callee->Name == "address" || Callee->Name == "payable") {
+          Result = 160u;
+        } else if (std::optional<unsigned> Bits =
+                       parseUnsignedTypeWidth(Callee->Name)) {
+          std::optional<unsigned> Inner = exprBitWidthImpl(
+              Call->Arguments.front(), Depth + 1, Memo);
+          Result = Inner.has_value() ? std::min(*Bits, *Inner) : *Bits;
+        }
+      }
+    }
+  } else if (const auto *Unary = std::get_if<UnaryExpr>(&Expr->Node)) {
+    if (Unary->Prefix && Unary->Operator == "!") {
+      Result = 1u;
+    }
+  } else if (const auto *Binary = std::get_if<BinaryExpr>(&Expr->Node)) {
+    const std::string &Op = Binary->Operator;
+    if (Op == "==" || Op == "!=" || Op == "<" || Op == "<=" || Op == ">" ||
+        Op == ">=" || Op == "&&" || Op == "||") {
+      Result = 1u;
+    } else if (Op == "&") {
+      std::optional<unsigned> Left =
+          exprBitWidthImpl(Binary->Left, Depth + 1, Memo);
+      std::optional<unsigned> Right =
+          exprBitWidthImpl(Binary->Right, Depth + 1, Memo);
+      if (Left.has_value() && Right.has_value()) {
+        Result = std::min(*Left, *Right);
+      } else if (Left.has_value()) {
+        Result = *Left;
+      } else if (Right.has_value()) {
+        Result = *Right;
+      }
+    } else if (Op == "|" || Op == "^") {
+      std::optional<unsigned> Left =
+          exprBitWidthImpl(Binary->Left, Depth + 1, Memo);
+      std::optional<unsigned> Right =
+          exprBitWidthImpl(Binary->Right, Depth + 1, Memo);
+      if (Left.has_value() && Right.has_value()) {
+        Result = std::max(*Left, *Right);
+      }
+    } else if (Op == ">>") {
+      Result = exprBitWidthImpl(Binary->Left, Depth + 1, Memo);
+    } else if (Op == "<<") {
+      std::optional<unsigned> Left =
+          exprBitWidthImpl(Binary->Left, Depth + 1, Memo);
+      std::optional<uint64_t> Shift =
+          constantUnsignedLiteral(Binary->Right);
+      if (Left.has_value() && Shift.has_value() && *Shift <= 256) {
+        Result = static_cast<unsigned>(
+            std::min<uint64_t>(256, static_cast<uint64_t>(*Left) + *Shift));
+      }
+    } else if (Op == "+") {
+      std::optional<unsigned> Left =
+          exprBitWidthImpl(Binary->Left, Depth + 1, Memo);
+      std::optional<unsigned> Right =
+          exprBitWidthImpl(Binary->Right, Depth + 1, Memo);
+      if (Left.has_value() && Right.has_value()) {
+        Result = std::min<unsigned>(256, std::max(*Left, *Right) + 1);
+      }
+    } else if (Op == "*") {
+      std::optional<unsigned> Left =
+          exprBitWidthImpl(Binary->Left, Depth + 1, Memo);
+      std::optional<unsigned> Right =
+          exprBitWidthImpl(Binary->Right, Depth + 1, Memo);
+      if (Left.has_value() && Right.has_value()) {
+        Result = std::min<unsigned>(256, *Left + *Right);
+      }
+    } else if (Op == "/" || Op == "%") {
+      Result = exprBitWidthImpl(Binary->Left, Depth + 1, Memo);
+    }
+  } else if (const auto *Conditional =
+                 std::get_if<ConditionalExpr>(&Expr->Node)) {
+    std::optional<unsigned> TrueWidth =
+        exprBitWidthImpl(Conditional->TrueValue, Depth + 1, Memo);
+    std::optional<unsigned> FalseWidth =
+        exprBitWidthImpl(Conditional->FalseValue, Depth + 1, Memo);
+    if (TrueWidth.has_value() && FalseWidth.has_value()) {
+      Result = std::max(*TrueWidth, *FalseWidth);
+    }
+  }
+  Memo.emplace(Expr.get(), Result);
+  return Result;
+}
+
+bool isAddressCastCallExpr(const ExprPtr &Expr) {
+  if (Expr == nullptr) {
+    return false;
+  }
+  const auto *Call = std::get_if<CallExpr>(&Expr->Node);
+  if (Call == nullptr || Call->Callee == nullptr ||
+      Call->Arguments.size() != 1 || !Call->NamedArguments.empty()) {
+    return false;
+  }
+  const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
+  return Callee != nullptr &&
+         (Callee->Name == "address" || Callee->Name == "payable");
+}
+
+bool isPayableCastCallExpr(const ExprPtr &Expr) {
+  if (Expr == nullptr) {
+    return false;
+  }
+  const auto *Call = std::get_if<CallExpr>(&Expr->Node);
+  if (Call == nullptr || Call->Callee == nullptr ||
+      Call->Arguments.size() != 1 || !Call->NamedArguments.empty()) {
+    return false;
+  }
+  const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
+  return Callee != nullptr && Callee->Name == "payable";
+}
+
+// True only when the Solidity static type of Expr is known to be uint256.
+// Number literals and conditional expressions such as `c ? 1 : 0` are narrow
+// (uint8) in Solidity even when their values fit, so they must be explicitly
+// cast before they become the result of a folded low-bit mask.
+bool exprStaticTypeIsUint256(const ExprPtr &Expr, unsigned Depth) {
+  if (Expr == nullptr || Depth > kMaxExprWidthDepth) {
+    return false;
+  }
+  if (isBoolValuedExpr(Expr) || isAddressValuedExpr(Expr) ||
+      isAddressCastCallExpr(Expr)) {
+    return false;
+  }
+  if (const auto *Id = std::get_if<IdentifierExpr>(&Expr->Node)) {
+    if (currentContext().ParameterTypes == nullptr) {
+      return false;
+    }
+    auto It = currentContext().ParameterTypes->find(Id->Name);
+    if (It == currentContext().ParameterTypes->end()) {
+      return false;
+    }
+    return It->second == "uint256" || It->second == "uint";
+  }
+  if (std::holds_alternative<LiteralExpr>(Expr->Node)) {
+    return false;
+  }
+  if (const auto *Call = std::get_if<CallExpr>(&Expr->Node)) {
+    if (Call->Callee == nullptr) {
+      return false;
+    }
+    if (const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node)) {
+      return Callee->Name == "uint256" || Callee->Name == "uint" ||
+             llvm::StringRef(Callee->Name).starts_with("__evm_");
+    }
+    return false;
+  }
+  if (const auto *Binary = std::get_if<BinaryExpr>(&Expr->Node)) {
+    const std::string &Op = Binary->Operator;
+    if (Op == "+" || Op == "-" || Op == "*" || Op == "/" || Op == "%" ||
+        Op == "&" || Op == "|" || Op == "^") {
+      return exprStaticTypeIsUint256(Binary->Left, Depth + 1) &&
+             exprStaticTypeIsUint256(Binary->Right, Depth + 1);
+    }
+    if (Op == "<<" || Op == ">>" || Op == "**") {
+      return exprStaticTypeIsUint256(Binary->Left, Depth + 1);
+    }
+    return false;
+  }
+  if (const auto *Unary = std::get_if<UnaryExpr>(&Expr->Node)) {
+    if (Unary->Prefix && Unary->Operator == "!") {
+      return false;
+    }
+    if (Unary->Operator == "~" || Unary->Operator == "-" ||
+        Unary->Operator == "+") {
+      return exprStaticTypeIsUint256(Unary->Operand, Depth + 1);
+    }
+    return false;
+  }
+  return false;
+}
+
+ExprPtr coerceMaskedWordToUint256Impl(ExprPtr WordValue, unsigned Depth);
+
+ExprPtr coerceMaskedWordToUint256Impl(ExprPtr WordValue, unsigned Depth) {
+  if (WordValue == nullptr || Depth > kMaxExprWidthDepth) {
+    return WordValue;
+  }
+  if (isBoolValuedExpr(WordValue)) {
+    return makeExpr(ConditionalExpr{
+        std::move(WordValue),
+        makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint256"}),
+                          {makeExpr(LiteralExpr{"1", ""})},
+                          {}}),
+        makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint256"}),
+                          {makeExpr(LiteralExpr{"0", ""})},
+                          {}})});
+  }
+  if (isAddressValuedExpr(WordValue) || isAddressCastCallExpr(WordValue) ||
+      isPayableCastCallExpr(WordValue)) {
+    if (isAddressPayableValuedExpr(WordValue) ||
+        isPayableCastCallExpr(WordValue)) {
+      WordValue = makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
+                                    {std::move(WordValue)},
+                                    {}});
+    }
+    return makeExpr(CallExpr{
+        makeExpr(IdentifierExpr{"uint256"}),
+        {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
+                           {std::move(WordValue)},
+                           {}})},
+        {}});
+  }
+  if (const auto *Binary = std::get_if<BinaryExpr>(&WordValue->Node)) {
+    const std::string &Op = Binary->Operator;
+    const bool ArithmeticOrBitwise =
+        Op == "+" || Op == "-" || Op == "*" || Op == "/" || Op == "%" ||
+        Op == "&" || Op == "|" || Op == "^" || Op == "<<" || Op == ">>" ||
+        Op == "**";
+    if (ArithmeticOrBitwise) {
+      ExprPtr NewLeft =
+          coerceMaskedWordToUint256Impl(Binary->Left, Depth + 1);
+      ExprPtr NewRight =
+          coerceMaskedWordToUint256Impl(Binary->Right, Depth + 1);
+      if (NewLeft.get() != Binary->Left.get() ||
+          NewRight.get() != Binary->Right.get()) {
+        BinaryExpr NewBinary = *Binary;
+        NewBinary.Left = std::move(NewLeft);
+        NewBinary.Right = std::move(NewRight);
+        ExprPtr Result = makeExpr(std::move(NewBinary));
+        copyExprRole(WordValue.get(), Result.get());
+        return Result;
+      }
+    }
+  }
+  if (const auto *Unary = std::get_if<UnaryExpr>(&WordValue->Node)) {
+    if (!(Unary->Prefix && Unary->Operator == "!") &&
+        (Unary->Operator == "~" || Unary->Operator == "-" ||
+         Unary->Operator == "+")) {
+      ExprPtr NewOperand =
+          coerceMaskedWordToUint256Impl(Unary->Operand, Depth + 1);
+      if (NewOperand.get() != Unary->Operand.get()) {
+        UnaryExpr NewUnary = *Unary;
+        NewUnary.Operand = std::move(NewOperand);
+        ExprPtr Result = makeExpr(std::move(NewUnary));
+        copyExprRole(WordValue.get(), Result.get());
+        return Result;
+      }
+    }
+  }
+  if (exprStaticTypeIsUint256(WordValue, 0)) {
+    return WordValue;
+  }
+  return makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint256"}),
+                           {std::move(WordValue)},
+                           {}});
+}
+
+ExprPtr coerceMaskedWordToUint256(ExprPtr WordValue) {
+  return coerceMaskedWordToUint256Impl(std::move(WordValue), 0);
+}
+
+} // namespace
+
+std::optional<unsigned> unsignedExprBitWidth(const ExprPtr &Expr) {
+  std::unordered_map<const Expression *, std::optional<unsigned>> Memo;
+  return exprBitWidthImpl(Expr, 0, Memo);
+}
+
+std::optional<ExprPtr>
+foldRedundantLowBitMaskExpr(ExprPtr Value, const llvm::APInt &Mask) {
+  unsigned MaskBits = 0;
+  if (Value == nullptr || !isLowBitMaskValue(Mask, MaskBits)) {
+    return std::nullopt;
+  }
+  ExprPtr WordValue = wordifyOperand(Value);
+  std::optional<unsigned> Width = unsignedExprBitWidth(WordValue);
+  if (!Width.has_value() || *Width > MaskBits) {
+    return std::nullopt;
+  }
+  // `x & uint256(mask)` is semantically a full-word operation, but folding the
+  // mask away exposes the operand's own Solidity static type.  A narrow
+  // uint8/uint16/bool/address operand or a conditional such as `c ? 1 : 0`
+  // would then truncate a later `<<` or wrap a later `+`, so restore uint256.
+  return coerceMaskedWordToUint256(std::move(WordValue));
+}
+
 // Render one SSA value from a dispatcher call site as a Solidity expression.
 // Outlined selector bodies can carry extra i256 formals; those are not ABI
 // parameters when the body is rendered as a selector entry or as fallback(),
@@ -982,7 +1406,29 @@ renderOutlinedArgumentValue(const llvm::Value *Value,
   if (Value == nullptr) {
     return std::nullopt;
   }
-  FunctionRenderScope Scope(StorageSlots, nullptr, nullptr, nullptr, nullptr,
+  // Outlined preludes materialize the captured value into a uint256 local.
+  // State-variable reads recovered as bool are rendered as bare identifiers,
+  // so the renderer needs to know which state variables are bool-typed before
+  // wordOperandExpr() can lower them to 0/1.
+  ParameterTypeMap NarrowTypes;
+  for (const auto &Entry : storageSlotLayouts()) {
+    const StorageSlotLayout &Layout = Entry.second;
+    if (!Layout.Active) {
+      continue;
+    }
+    if (!Layout.Split) {
+      if (Layout.SingleType == "bool") {
+        NarrowTypes.emplace(Layout.SingleName, "bool");
+      }
+    } else {
+      for (const StorageFieldLayout &Field : Layout.Fields) {
+        if (Field.Type == "bool") {
+          NarrowTypes.emplace(Field.Name, "bool");
+        }
+      }
+    }
+  }
+  FunctionRenderScope Scope(StorageSlots, nullptr, &NarrowTypes, nullptr, nullptr,
                             nullptr, nullptr, nullptr, nullptr, Helpers);
   auto SavedAllocBases = currentContext().AllocBases;
   const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
@@ -994,7 +1440,7 @@ renderOutlinedArgumentValue(const llvm::Value *Value,
     currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
     return std::nullopt;
   }
-  return Expr;
+  return wordOperandExpr(std::move(Expr), *Value);
 }
 
 } // namespace notdec::backend::solidity::detail
