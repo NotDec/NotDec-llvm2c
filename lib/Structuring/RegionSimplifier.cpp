@@ -34,9 +34,18 @@ struct SimplifyCounters {
   std::size_t TailSharedEntry = 0;
   std::size_t TailNotFallingToTarget = 0;
   std::size_t TailTooLarge = 0;
+  // Cross-outer-If tail chain guards (interior block entry / branch).
+  std::size_t TailInteriorEntry = 0;
+  std::size_t TailInteriorBranch = 0;
   std::size_t Rewritten = 0;
   // GotoSimplifier.
   std::size_t RedundantGotos = 0;
+  std::size_t SwitchDefaultFallthroughs = 0;
+  // InfiniteLoopBreakSimplifier.
+  std::set<NodeId> LoopBreakCounted;
+  std::size_t LoopBreakCandidates = 0;
+  std::size_t LoopBreakBlocked = 0;
+  std::size_t LoopBreakRewritten = 0;
   // ExitDuplicator (counted once per node like the If candidates).
   std::set<NodeId> ExitCounted;
   std::size_t ExitCandidates = 0;
@@ -58,15 +67,23 @@ struct SimplifyCounters {
     std::fprintf(stderr,
                  "[simplify] goto-branches=%zu missing-tail=%zu "
                  "nonlinear-tail=%zu shared-tail-entry=%zu "
-                 "tail-not-to-target=%zu tail-too-large=%zu rewritten=%zu "
-                 "redundant-gotos=%zu exit-candidates=%zu exit-copied=%zu "
+                 "tail-not-to-target=%zu tail-too-large=%zu "
+                 "tail-interior-entry=%zu tail-interior-branch=%zu "
+                 "rewritten=%zu "
+                 "redundant-gotos=%zu switch-default-fallthroughs=%zu "
+                 "loop-break-candidates=%zu loop-break-blocked=%zu "
+                 "loop-break-rewritten=%zu "
+                 "exit-candidates=%zu exit-copied=%zu "
                  "exit-not-straight=%zu exit-not-terminal=%zu "
                  "exit-too-large=%zu exit-todo=%zu exit-side-effect=%zu "
                  "empty-nodes=%zu "
                  "rejected-quality=%zu\n",
                  GotoBranches, TailMissing, TailNotLinear, TailSharedEntry,
-                 TailNotFallingToTarget, TailTooLarge, Rewritten,
-                 RedundantGotos, ExitCandidates, ExitCopied, ExitNotStraight,
+                 TailNotFallingToTarget, TailTooLarge, TailInteriorEntry,
+                 TailInteriorBranch, Rewritten, RedundantGotos,
+                 SwitchDefaultFallthroughs, LoopBreakCandidates,
+                 LoopBreakBlocked, LoopBreakRewritten, ExitCandidates,
+                 ExitCopied, ExitNotStraight,
                  ExitNotTerminal, ExitTooLarge, ExitTodo, ExitSideEffect,
                  EmptyNodes, RejectedByQuality);
   }
@@ -319,7 +336,8 @@ bool blockEndsControlFlow(const StructuredCFG &Cfg, BlockId Id) {
 // that ends an arm is followed by whatever follows the If.  Loops and switches
 // do not fall out that way, so the walk declines there.
 NodeId nextRenderedSibling(const StructuredTree &Tree,
-                           const std::vector<NodeId> &Parents, NodeId Id) {
+                           const std::vector<NodeId> &Parents, NodeId Id,
+                           bool *CrossedSwitchDefault = nullptr) {
   NodeId Current = Id;
   while (true) {
     const NodeId ParentId =
@@ -352,6 +370,35 @@ NodeId nextRenderedSibling(const StructuredTree &Tree,
           Parent->Children.empty() && Parent->Else == Current;
       if (!FromThen && !FromElse) {
         return InvalidNodeId;
+      }
+      Current = ParentId;
+      continue;
+    }
+    if (Parent->Kind == StructuredNodeKind::Switch) {
+      // C places default last in the switch body and Solidity lowers a switch
+      // to an if/else chain with default as the last else, so the end of the
+      // Default arm falls out to whatever renders after the switch.  Ordinary
+      // cases fall through to the next case instead, and fallback Children
+      // switches do not have a semantic Default slot; never cross those.
+      const bool FromDefault = Parent->Children.empty() &&
+                               Parent->Default != InvalidNodeId &&
+                               Parent->Default == Current;
+      if (!FromDefault) {
+        return InvalidNodeId;
+      }
+      // A StructuredCase sharing the Default body or target (C backends that
+      // merge identical BodyKey renders, or Phoenix reusing one NodeId) makes
+      // the Default slot not a private tail: the ordinary case's trailing goto
+      // must stay, or C would fall into the shared body from that case.
+      for (const StructuredSwitchCase &Case : Parent->StructuredCases) {
+        if (Case.Body == Parent->Default ||
+            (Parent->DefaultTarget != InvalidBlockId &&
+             Case.Target == Parent->DefaultTarget)) {
+          return InvalidNodeId;
+        }
+      }
+      if (CrossedSwitchDefault != nullptr) {
+        *CrossedSwitchDefault = true;
       }
       Current = ParentId;
       continue;
@@ -397,7 +444,10 @@ bool tryRewriteIf(const StructuredCFG &Cfg, StructuredTree &Tree, NodeId Id,
 
   // Gather the straight-line run between this If and the target's label.  The
   // If can sit inside single-child Sequence wrappers, so the run is collected
-  // level by level up the ancestor chain.
+  // level by level up the ancestor chain.  When the If ends the Then/Else arm
+  // of an enclosing If at the end of a Sequence, control also falls out of
+  // that arm to the siblings after the enclosing If; keep climbing through
+  // Sequence and If only (loops and switches are never transparent).
   std::vector<NodeId> Tail;
   NodeId Current = Id;
   bool FoundLabel = false;
@@ -409,8 +459,22 @@ bool tryRewriteIf(const StructuredCFG &Cfg, StructuredTree &Tree, NodeId Id,
       break;
     }
     const StructuredNode *ParentNode = Tree.getNode(Parent);
-    if (ParentNode == nullptr ||
-        ParentNode->Kind != StructuredNodeKind::Sequence) {
+    if (ParentNode == nullptr) {
+      break;
+    }
+    if (ParentNode->Kind == StructuredNodeKind::If) {
+      const bool FromThen = !ParentNode->Children.empty()
+                                ? ParentNode->Children.back() == Current
+                                : ParentNode->Then == Current;
+      const bool FromElse =
+          ParentNode->Children.empty() && ParentNode->Else == Current;
+      if (!FromThen && !FromElse) {
+        break;
+      }
+      Current = Parent;
+      continue;
+    }
+    if (ParentNode->Kind != StructuredNodeKind::Sequence) {
       break;
     }
     auto It = std::find(ParentNode->Children.begin(), ParentNode->Children.end(),
@@ -487,6 +551,33 @@ bool tryRewriteIf(const StructuredCFG &Cfg, StructuredTree &Tree, NodeId Id,
     if (LastSuccessors.size() != 1 || LastSuccessors.front() != Target) {
       if (FirstVisit) {
         ++Counters.TailNotFallingToTarget;
+      }
+      return false;
+    }
+  }
+
+  // Crossing an enclosing If means another path (for example the enclosing
+  // Else falling through) can enter the tail in the middle, not just at its
+  // entry.  Moving the whole tail into the nested branch would then skip the
+  // prefix on that other path.  Require the tail to be a private straight
+  // chain: every interior block has exactly its predecessor as sole
+  // predecessor, and every non-last block is non-terminal with exactly the
+  // next block as sole successor.
+  for (std::size_t I = 1; I < Blocks.size(); ++I) {
+    const std::vector<BlockId> Predecessors = Cfg.predecessorsOf(Blocks[I]);
+    if (Predecessors.size() != 1 || Predecessors.front() != Blocks[I - 1]) {
+      if (FirstVisit) {
+        ++Counters.TailInteriorEntry;
+      }
+      return false;
+    }
+  }
+  for (std::size_t I = 0; I + 1 < Blocks.size(); ++I) {
+    const std::vector<BlockId> Successors = Cfg.successorsOf(Blocks[I]);
+    if (blockEndsControlFlow(Cfg, Blocks[I]) || Successors.size() != 1 ||
+        Successors.front() != Blocks[I + 1]) {
+      if (FirstVisit) {
+        ++Counters.TailInteriorBranch;
       }
       return false;
     }
@@ -759,15 +850,294 @@ bool tryRemoveRedundantGoto(StructuredTree &Tree, NodeId Id,
       Node->Target == InvalidBlockId) {
     return false;
   }
-  const NodeId Next = nextRenderedSibling(Tree, Parents, Id);
+  bool CrossedSwitchDefault = false;
+  const NodeId Next =
+      nextRenderedSibling(Tree, Parents, Id, &CrossedSwitchDefault);
   if (Next == InvalidNodeId || !startsWithLabel(Tree, Next, Node->Target)) {
     return false;
   }
   if (!detachFromSequence(Tree, Id, Parents)) {
-    return false;
+    // A switch Default arm can be the Goto directly instead of a Sequence.
+    // Replace it with an empty Sequence so the Switch keeps its Default slot
+    // (analyzeBodyCompletion stays conservative) and the renderer emits an
+    // empty default that naturally falls through after the switch.
+    const NodeId ParentId =
+        Parents.size() > Id ? Parents[Id] : InvalidNodeId;
+    StructuredNode *Parent = mutableNode(Tree, ParentId);
+    if (Parent == nullptr || Parent->Kind != StructuredNodeKind::Switch ||
+        !Parent->Children.empty() || Parent->Default != Id) {
+      return false;
+    }
+    StructuredNode Empty;
+    Empty.Kind = StructuredNodeKind::Sequence;
+    Parent->Default = Tree.addNode(std::move(Empty));
   }
   ++Counters.RedundantGotos;
+  if (CrossedSwitchDefault) {
+    ++Counters.SwitchDefaultFallthroughs;
+  }
   return true;
+}
+
+void collectGotoNodes(const StructuredTree &Tree, NodeId Id,
+                      std::vector<NodeId> &Out, std::set<NodeId> &Visited) {
+  if (Id == InvalidNodeId || !Visited.insert(Id).second) {
+    return;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  if (Node->Kind == StructuredNodeKind::Goto) {
+    Out.push_back(Id);
+    return;
+  }
+  std::vector<NodeId> Children;
+  nodeChildren(*Node, Children);
+  for (NodeId Child : Children) {
+    collectGotoNodes(Tree, Child, Out, Visited);
+  }
+}
+
+// A break leaves the innermost loop or switch only.  A Goto inside a nested
+// loop/switch would target the outer InfiniteLoop's follow, so rewriting it
+// to break would exit the wrong scope (C also intercepts break in switch).
+bool isLoopExitBreakSafe(const StructuredTree &Tree,
+                         const std::vector<NodeId> &Parents, NodeId GotoId,
+                         NodeId EnclosingLoop) {
+  NodeId Current = GotoId;
+  while (true) {
+    const NodeId Parent =
+        Parents.size() > Current ? Parents[Current] : InvalidNodeId;
+    if (Parent == InvalidNodeId) {
+      return false;
+    }
+    if (Parent == EnclosingLoop) {
+      return true;
+    }
+    const StructuredNode *ParentNode = Tree.getNode(Parent);
+    if (ParentNode == nullptr) {
+      return false;
+    }
+    if (ParentNode->Kind == StructuredNodeKind::While ||
+        ParentNode->Kind == StructuredNodeKind::DoWhile ||
+        ParentNode->Kind == StructuredNodeKind::InfiniteLoop ||
+        ParentNode->Kind == StructuredNodeKind::Switch) {
+      return false;
+    }
+    Current = Parent;
+  }
+}
+
+NodeId firstRenderedNodeId(const StructuredTree &Tree, NodeId Id) {
+  while (true) {
+    const StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr || Node->Kind != StructuredNodeKind::Sequence ||
+        Node->Children.empty()) {
+      return Id;
+    }
+    Id = Node->Children.front();
+  }
+}
+
+NodeId enclosingBreakableConstruct(const StructuredTree &Tree,
+                                   const std::vector<NodeId> &Parents,
+                                   NodeId Id) {
+  NodeId Current = Id;
+  while (true) {
+    const NodeId Parent =
+        Parents.size() > Current ? Parents[Current] : InvalidNodeId;
+    if (Parent == InvalidNodeId) {
+      return InvalidNodeId;
+    }
+    const StructuredNode *ParentNode = Tree.getNode(Parent);
+    if (ParentNode == nullptr) {
+      return InvalidNodeId;
+    }
+    if (ParentNode->Kind == StructuredNodeKind::While ||
+        ParentNode->Kind == StructuredNodeKind::DoWhile ||
+        ParentNode->Kind == StructuredNodeKind::InfiniteLoop ||
+        ParentNode->Kind == StructuredNodeKind::Switch) {
+      return Parent;
+    }
+    Current = Parent;
+  }
+}
+
+// Renders nothing when the node is an empty Sequence or a Sequence whose
+// children all render nothing.  Every other node kind renders something.
+bool nodeRendersNothing(const StructuredTree &Tree, NodeId Id,
+                        unsigned Depth = 0) {
+  if (Depth > 16) {
+    return false;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return true;
+  }
+  if (Node->Kind != StructuredNodeKind::Sequence) {
+    return false;
+  }
+  for (NodeId Child : Node->Children) {
+    if (!nodeRendersNothing(Tree, Child, Depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A Switch lowered to an if/else chain has no break scope of its own: with an
+// enclosing loop present Solidity renders its trailing break as a jump out of
+// that loop (InLoop == true), not past the Switch.
+bool hasEnclosingLoopAncestor(const StructuredTree &Tree,
+                              const std::vector<NodeId> &Parents, NodeId Id) {
+  NodeId Current = Id;
+  while (true) {
+    const NodeId Parent =
+        Parents.size() > Current ? Parents[Current] : InvalidNodeId;
+    if (Parent == InvalidNodeId) {
+      return false;
+    }
+    const StructuredNode *ParentNode = Tree.getNode(Parent);
+    if (ParentNode == nullptr) {
+      return false;
+    }
+    if (ParentNode->Kind == StructuredNodeKind::While ||
+        ParentNode->Kind == StructuredNodeKind::DoWhile ||
+        ParentNode->Kind == StructuredNodeKind::InfiniteLoop) {
+      return true;
+    }
+    Current = Parent;
+  }
+}
+
+// A break is the last renderable node of its Switch branch only when no
+// intermediate Sequence between it and the Switch keeps a later non-empty
+// sibling.  Solidity omits a non-loop break and would then run those later
+// statements after the loop exits.
+bool isLastRenderableInSwitchBranch(const StructuredTree &Tree,
+                                    const std::vector<NodeId> &Parents,
+                                    NodeId Leading, NodeId SwitchId) {
+  NodeId Current = Leading;
+  while (Current != SwitchId) {
+    const NodeId Parent =
+        Parents.size() > Current ? Parents[Current] : InvalidNodeId;
+    if (Parent == InvalidNodeId) {
+      return false;
+    }
+    if (Parent == SwitchId) {
+      return true;
+    }
+    const StructuredNode *ParentNode = Tree.getNode(Parent);
+    if (ParentNode == nullptr) {
+      return false;
+    }
+    if (ParentNode->Kind == StructuredNodeKind::Sequence) {
+      auto It = std::find(ParentNode->Children.begin(),
+                          ParentNode->Children.end(), Current);
+      if (It == ParentNode->Children.end()) {
+        return false;
+      }
+      for (++It; It != ParentNode->Children.end(); ++It) {
+        if (!nodeRendersNothing(Tree, *It)) {
+          return false;
+        }
+      }
+    }
+    Current = Parent;
+  }
+  return true;
+}
+
+// The label right after an InfiniteLoop is the one control reaches after the
+// loop exits.  An unconditional Break directly after the loop (for example a
+// Switch case's trailing break, which also exits the switch) still leads to
+// the label after that enclosing construct, so follow it.  This is why 0114 /
+// 0726 loops inside a switch arm can use break: the existing switch break then
+// carries control to the label after the switch.  Do not let this bypass an
+// ordinary case fallthrough: only an explicit trailing break is followed.
+NodeId nextRenderedSiblingAfterLoopExit(const StructuredTree &Tree,
+                                        const std::vector<NodeId> &Parents,
+                                        NodeId Id, unsigned Depth = 0) {
+  if (Depth > 16) {
+    return InvalidNodeId;
+  }
+  const NodeId Next = nextRenderedSibling(Tree, Parents, Id);
+  if (Next == InvalidNodeId) {
+    return InvalidNodeId;
+  }
+  const NodeId Leading = firstRenderedNodeId(Tree, Next);
+  const StructuredNode *LeadingNode = Tree.getNode(Leading);
+  if (LeadingNode == nullptr ||
+      LeadingNode->Kind != StructuredNodeKind::Break ||
+      LeadingNode->Target != InvalidBlockId) {
+    return Next;
+  }
+  const NodeId Construct =
+      enclosingBreakableConstruct(Tree, Parents, Leading);
+  if (Construct == InvalidNodeId) {
+    return InvalidNodeId;
+  }
+  const StructuredNode *ConstructNode = Tree.getNode(Construct);
+  if (ConstructNode != nullptr &&
+      ConstructNode->Kind == StructuredNodeKind::Switch) {
+    if (hasEnclosingLoopAncestor(Tree, Parents, Construct) ||
+        !isLastRenderableInSwitchBranch(Tree, Parents, Leading, Construct)) {
+      return InvalidNodeId;
+    }
+  }
+  return nextRenderedSiblingAfterLoopExit(Tree, Parents, Construct,
+                                          Depth + 1);
+}
+
+// InfiniteLoopBreakSimplifier: a Goto in an InfiniteLoop body that targets the
+// label rendered immediately after the loop is the loop's exit edge, so it can
+// render as break instead.  Only If/Sequence may sit between the Goto and the
+// loop; an inner loop or switch would capture break.
+bool tryRewriteInfiniteLoopExits(StructuredTree &Tree, NodeId Id,
+                                 const std::vector<NodeId> &Parents,
+                                 SimplifyCounters &Counters) {
+  const StructuredNode *LoopNode = Tree.getNode(Id);
+  if (LoopNode == nullptr ||
+      LoopNode->Kind != StructuredNodeKind::InfiniteLoop) {
+    return false;
+  }
+  const NodeId Next = nextRenderedSiblingAfterLoopExit(Tree, Parents, Id);
+  if (Next == InvalidNodeId) {
+    return false;
+  }
+  std::vector<NodeId> Gotos;
+  std::set<NodeId> Visited;
+  collectGotoNodes(Tree, Id, Gotos, Visited);
+  bool Changed = false;
+  for (NodeId GotoId : Gotos) {
+    const StructuredNode *Goto = Tree.getNode(GotoId);
+    if (Goto == nullptr || Goto->Kind != StructuredNodeKind::Goto ||
+        Goto->Target == InvalidBlockId) {
+      continue;
+    }
+    if (!startsWithLabel(Tree, Next, Goto->Target)) {
+      continue;
+    }
+    const bool FirstVisit = Counters.LoopBreakCounted.insert(GotoId).second;
+    if (FirstVisit) {
+      ++Counters.LoopBreakCandidates;
+    }
+    if (!isLoopExitBreakSafe(Tree, Parents, GotoId, Id)) {
+      if (FirstVisit) {
+        ++Counters.LoopBreakBlocked;
+      }
+      continue;
+    }
+    StructuredNode *MutableGoto = mutableNode(Tree, GotoId);
+    MutableGoto->Kind = StructuredNodeKind::Break;
+    MutableGoto->Target = InvalidBlockId;
+    if (FirstVisit) {
+      ++Counters.LoopBreakRewritten;
+    }
+    Changed = true;
+  }
+  return Changed;
 }
 
 // EmptyNodeRemover: a Sequence child with no children renders nothing, so
@@ -874,6 +1244,25 @@ private:
   SimplifyCounters &Counters;
 };
 
+class InfiniteLoopBreakSimplifier final : public RegionSimplifier {
+public:
+  explicit InfiniteLoopBreakSimplifier(SimplifyCounters &Counters)
+      : Counters(Counters) {}
+
+  const char *name() const override { return "InfiniteLoopBreakSimplifier"; }
+
+  bool simplify(StructuredCFG &, StructuredTree &Tree, NodeId Root) override {
+    return runRewriteRounds(
+        Tree, Root, [&](StructuredTree &Mutable, NodeId Id,
+                        const std::vector<NodeId> &Parents) {
+          return tryRewriteInfiniteLoopExits(Mutable, Id, Parents, Counters);
+        });
+  }
+
+private:
+  SimplifyCounters &Counters;
+};
+
 class EmptyNodeRemover final : public RegionSimplifier {
 public:
   explicit EmptyNodeRemover(SimplifyCounters &Counters)
@@ -909,6 +1298,11 @@ buildRegionSimplifierChain(SimplifyCounters &Counters) {
   // output (see logs/20260927-02).
   Chain.push_back(std::make_unique<EmptyNodeRemover>(Counters));
   Chain.push_back(std::make_unique<GotoSimplifier>(Counters));
+  // Loop-exit gotos become breaks right after the cheap goto cleanup: this is
+  // a pure goto->break rewrite (no code motion), so it should run before the
+  // branch-tail mover and exit duplicator take candidates from the same
+  // InfiniteLoop subtree, and it keeps their goto quality checks uncontested.
+  Chain.push_back(std::make_unique<InfiniteLoopBreakSimplifier>(Counters));
   Chain.push_back(std::make_unique<IfSkipTailSimplifier>(Counters));
   // The exit duplicator is not one of angr's region simplifiers: it is the
   // tree-level counterpart of the ReturnDuplicator deoptimization pass, which

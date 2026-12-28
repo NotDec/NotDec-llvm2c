@@ -2097,6 +2097,707 @@ void testRegionSimplifierDuplicatesPureExitWithFalseSideEffectHook() {
 
 namespace {
 
+NodeId addTestLabel(StructuredTree &Tree, BlockId Block) {
+  StructuredNode Label;
+  Label.Kind = StructuredNodeKind::Label;
+  Label.Block = Block;
+  return Tree.addNode(std::move(Label));
+}
+
+NodeId addTestBlock(StructuredTree &Tree, BlockId Block) {
+  StructuredNode Node;
+  Node.Kind = StructuredNodeKind::BasicBlock;
+  Node.Block = Block;
+  return Tree.addNode(std::move(Node));
+}
+
+NodeId addTestSequence(StructuredTree &Tree, std::vector<NodeId> Children) {
+  StructuredNode Node;
+  Node.Kind = StructuredNodeKind::Sequence;
+  Node.Children = std::move(Children);
+  return Tree.addNode(std::move(Node));
+}
+
+struct CrossOuterIfTree {
+  StructuredTree Tree;
+  NodeId OuterIfId = InvalidNodeId;
+  NodeId InnerIfId = InvalidNodeId;
+  NodeId GotoId = InvalidNodeId;
+  NodeId InnerArmId = InvalidNodeId;
+  NodeId OtherArmId = InvalidNodeId;
+  NodeId TailLabel2 = InvalidNodeId;
+  NodeId TailBlock2 = InvalidNodeId;
+  NodeId TailLabel3 = InvalidNodeId;
+  NodeId TailBlock3 = InvalidNodeId;
+  NodeId TargetLabelId = InvalidNodeId;
+  NodeId TargetBlockId = InvalidNodeId;
+};
+
+CrossOuterIfTree buildCrossOuterIfTree(bool InnerInOuterElse) {
+  CrossOuterIfTree Built;
+  StructuredTree &Tree = Built.Tree;
+
+  Built.GotoId = Tree.addNode(makeGotoNode(4));
+  StructuredNode InnerIf;
+  InnerIf.Kind = StructuredNodeKind::If;
+  InnerIf.Block = 1;
+  InnerIf.Condition = PayloadRef{11};
+  InnerIf.Then = Built.GotoId;
+  Built.InnerIfId = Tree.addNode(std::move(InnerIf));
+
+  Built.InnerArmId = addTestSequence(Tree, {Built.InnerIfId});
+  NodeId OtherBlock = addTestBlock(Tree, 5);
+  Built.OtherArmId = addTestSequence(Tree, {OtherBlock});
+
+  StructuredNode OuterIf;
+  OuterIf.Kind = StructuredNodeKind::If;
+  OuterIf.Block = 0;
+  OuterIf.Condition = PayloadRef{10};
+  if (InnerInOuterElse) {
+    OuterIf.Then = Built.OtherArmId;
+    OuterIf.Else = Built.InnerArmId;
+  } else {
+    OuterIf.Then = Built.InnerArmId;
+    OuterIf.Else = Built.OtherArmId;
+  }
+  Built.OuterIfId = Tree.addNode(std::move(OuterIf));
+
+  Built.TailLabel2 = addTestLabel(Tree, 2);
+  Built.TailBlock2 = addTestBlock(Tree, 2);
+  Built.TailLabel3 = addTestLabel(Tree, 3);
+  Built.TailBlock3 = addTestBlock(Tree, 3);
+  Built.TargetLabelId = addTestLabel(Tree, 4);
+  Built.TargetBlockId = addTestBlock(Tree, 4);
+  NodeId Root = addTestSequence(
+      Tree, {Built.OuterIfId, Built.TailLabel2, Built.TailBlock2,
+             Built.TailLabel3, Built.TailBlock3, Built.TargetLabelId,
+             Built.TargetBlockId});
+  Tree.setRoot(Root);
+  return Built;
+}
+
+StructuredCFG buildCrossOuterIfCfg(bool SharedEntry, bool MiddleEntry,
+                                   bool TerminalTarget) {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 5}));
+  Cfg.addBlock(branchBlock(1, {4, 2}));
+  Cfg.addBlock(block(2, {3}));
+  Cfg.addBlock(block(3, {4}));
+  if (TerminalTarget) {
+    Cfg.addBlock(block(4, {}));
+  } else {
+    // Keep the target non-terminal and last in the tree so ExitDuplicator
+    // declines instead of hiding an IfSkipTail rejection.
+    Cfg.addBlock(block(4, {1}));
+  }
+  if (SharedEntry) {
+    Cfg.addBlock(block(5, {2}));
+  } else if (MiddleEntry) {
+    Cfg.addBlock(block(5, {3}));
+  } else {
+    Cfg.addBlock(block(5, {4}));
+  }
+  return Cfg;
+}
+
+void assertCrossOuterIfTailStayed(const CrossOuterIfTree &Built) {
+  const StructuredTree &Tree = Built.Tree;
+  const StructuredNode *Root = Tree.getNode(Tree.root());
+  assert(Root != nullptr);
+  assert(Root->Children.size() == 7);
+  assert(Root->Children.front() == Built.OuterIfId);
+  const StructuredNode *InnerIf = Tree.getNode(Built.InnerIfId);
+  assert(InnerIf != nullptr);
+  assert(InnerIf->Then == Built.GotoId);
+  assert(!InnerIf->ConditionNegated);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
+}
+
+} // namespace
+
+void testRegionSimplifierTurnsInfiniteLoopExitGotoIntoBreak() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  Cfg.addBlock(block(1, {}));
+
+  StructuredTree Tree;
+  NodeId GotoA = Tree.addNode(makeGotoNode(1));
+  NodeId GotoB = Tree.addNode(makeGotoNode(1));
+  NodeId LoopBody = addTestSequence(Tree, {GotoA, GotoB});
+  StructuredNode Loop;
+  Loop.Kind = StructuredNodeKind::InfiniteLoop;
+  Loop.Block = 0;
+  Loop.Body = LoopBody;
+  NodeId LoopId = Tree.addNode(std::move(Loop));
+  NodeId TargetLabel = addTestLabel(Tree, 1);
+  NodeId TargetBlock = addTestBlock(Tree, 1);
+  NodeId TargetSeq = addTestSequence(Tree, {TargetLabel, TargetBlock});
+  NodeId Root = addTestSequence(Tree, {LoopId, TargetSeq});
+  Tree.setRoot(Root);
+
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 2);
+  assert(runRegionSimplifiers(Cfg, Tree, Root));
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 0);
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Break) == 2);
+  for (NodeId Id : {GotoA, GotoB}) {
+    const StructuredNode *Node = Tree.getNode(Id);
+    assert(Node != nullptr);
+    assert(Node->Kind == StructuredNodeKind::Break);
+    assert(Node->Target == InvalidBlockId);
+  }
+}
+
+void testRegionSimplifierTurnsInfiniteLoopExitGotoIntoBreakAfterSwitchBreak() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {1, 2}));
+  Cfg.addBlock(block(1, {}));
+  Cfg.addBlock(block(2, {}));
+
+  StructuredTree Tree;
+  NodeId GotoId = Tree.addNode(makeGotoNode(1));
+  NodeId LoopBody = addTestSequence(Tree, {GotoId});
+  StructuredNode Loop;
+  Loop.Kind = StructuredNodeKind::InfiniteLoop;
+  Loop.Block = 2;
+  Loop.Body = LoopBody;
+  NodeId LoopId = Tree.addNode(std::move(Loop));
+
+  StructuredNode SwitchBreak;
+  SwitchBreak.Kind = StructuredNodeKind::Break;
+  SwitchBreak.Target = InvalidBlockId;
+  NodeId SwitchBreakId = Tree.addNode(std::move(SwitchBreak));
+  NodeId CaseBody = addTestSequence(Tree, {LoopId, SwitchBreakId});
+
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.Condition = PayloadRef{0};
+  Switch.DefaultTarget = 2;
+  Switch.StructuredCases.push_back({PayloadRef{1}, 2, CaseBody});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+
+  NodeId TargetLabel = addTestLabel(Tree, 1);
+  NodeId TargetBlock = addTestBlock(Tree, 1);
+  NodeId TargetSeq = addTestSequence(Tree, {TargetLabel, TargetBlock});
+  NodeId Root = addTestSequence(Tree, {SwitchId, TargetSeq});
+  Tree.setRoot(Root);
+
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 1);
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Break) == 1);
+  assert(runRegionSimplifiers(Cfg, Tree, Root));
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 0);
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Break) == 2);
+  const StructuredNode *RewrittenGoto = Tree.getNode(GotoId);
+  assert(RewrittenGoto != nullptr);
+  assert(RewrittenGoto->Kind == StructuredNodeKind::Break);
+  assert(RewrittenGoto->Target == InvalidBlockId);
+  const StructuredNode *KeptBreak = Tree.getNode(SwitchBreakId);
+  assert(KeptBreak != nullptr);
+  assert(KeptBreak->Kind == StructuredNodeKind::Break);
+  assert(KeptBreak->Target == InvalidBlockId);
+}
+
+void testRegionSimplifierInfiniteLoopBreakRejectsSwitchBreakUnderOuterLoop() {
+  for (StructuredNodeKind OuterKind :
+       {StructuredNodeKind::While, StructuredNodeKind::InfiniteLoop}) {
+    StructuredCFG Cfg;
+    Cfg.addBlock(switchBlock(0, {1, 2}));
+    Cfg.addBlock(block(1, {}));
+    Cfg.addBlock(block(2, {}));
+
+    StructuredTree Tree;
+    NodeId GotoId = Tree.addNode(makeGotoNode(1));
+    NodeId LoopBody = addTestSequence(Tree, {GotoId});
+    StructuredNode InnerLoop;
+    InnerLoop.Kind = StructuredNodeKind::InfiniteLoop;
+    InnerLoop.Block = 2;
+    InnerLoop.Body = LoopBody;
+    NodeId LoopId = Tree.addNode(std::move(InnerLoop));
+
+    StructuredNode SwitchBreak;
+    SwitchBreak.Kind = StructuredNodeKind::Break;
+    SwitchBreak.Target = InvalidBlockId;
+    NodeId SwitchBreakId = Tree.addNode(std::move(SwitchBreak));
+    NodeId CaseBody = addTestSequence(Tree, {LoopId, SwitchBreakId});
+
+    StructuredNode Switch;
+    Switch.Kind = StructuredNodeKind::Switch;
+    Switch.Block = 0;
+    Switch.Condition = PayloadRef{0};
+    Switch.DefaultTarget = 2;
+    Switch.StructuredCases.push_back({PayloadRef{1}, 2, CaseBody});
+    NodeId SwitchId = Tree.addNode(std::move(Switch));
+
+    StructuredNode OuterLoop;
+    OuterLoop.Kind = OuterKind;
+    OuterLoop.Block = 0;
+    if (OuterKind == StructuredNodeKind::While) {
+      OuterLoop.Condition = PayloadRef{2};
+    }
+    OuterLoop.Body = addTestSequence(Tree, {SwitchId});
+    NodeId OuterLoopId = Tree.addNode(std::move(OuterLoop));
+
+    NodeId TargetLabel = addTestLabel(Tree, 1);
+    NodeId TargetBlock = addTestBlock(Tree, 1);
+    NodeId TargetSeq = addTestSequence(Tree, {TargetLabel, TargetBlock});
+    NodeId Root = addTestSequence(Tree, {OuterLoopId, TargetSeq});
+    Tree.setRoot(Root);
+
+    assert(!runRegionSimplifiers(Cfg, Tree, Root));
+    assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 1);
+    assert(treeKindCount(Tree, Root, StructuredNodeKind::Break) == 1);
+    const StructuredNode *KeptGoto = Tree.getNode(GotoId);
+    assert(KeptGoto != nullptr);
+    assert(KeptGoto->Kind == StructuredNodeKind::Goto);
+    assert(KeptGoto->Target == 1);
+    const StructuredNode *KeptBreak = Tree.getNode(SwitchBreakId);
+    assert(KeptBreak != nullptr);
+    assert(KeptBreak->Kind == StructuredNodeKind::Break);
+    assert(KeptBreak->Target == InvalidBlockId);
+  }
+}
+
+void testRegionSimplifierInfiniteLoopBreakRejectsSwitchBreakWithFollowingNode() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {1, 2}));
+  Cfg.addBlock(block(1, {}));
+  Cfg.addBlock(block(2, {}));
+  Cfg.addBlock(block(3, {}));
+
+  StructuredTree Tree;
+  NodeId GotoId = Tree.addNode(makeGotoNode(1));
+  NodeId LoopBody = addTestSequence(Tree, {GotoId});
+  StructuredNode Loop;
+  Loop.Kind = StructuredNodeKind::InfiniteLoop;
+  Loop.Block = 2;
+  Loop.Body = LoopBody;
+  NodeId LoopId = Tree.addNode(std::move(Loop));
+
+  StructuredNode SwitchBreak;
+  SwitchBreak.Kind = StructuredNodeKind::Break;
+  SwitchBreak.Target = InvalidBlockId;
+  NodeId SwitchBreakId = Tree.addNode(std::move(SwitchBreak));
+  NodeId FollowingBlock = addTestBlock(Tree, 3);
+  NodeId CaseBody =
+      addTestSequence(Tree, {LoopId, SwitchBreakId, FollowingBlock});
+
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.Condition = PayloadRef{0};
+  Switch.DefaultTarget = 2;
+  Switch.StructuredCases.push_back({PayloadRef{1}, 2, CaseBody});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+
+  NodeId TargetLabel = addTestLabel(Tree, 1);
+  NodeId TargetBlock = addTestBlock(Tree, 1);
+  NodeId TargetSeq = addTestSequence(Tree, {TargetLabel, TargetBlock});
+  NodeId Root = addTestSequence(Tree, {SwitchId, TargetSeq});
+  Tree.setRoot(Root);
+
+  assert(!runRegionSimplifiers(Cfg, Tree, Root));
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 1);
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Break) == 1);
+  const StructuredNode *KeptGoto = Tree.getNode(GotoId);
+  assert(KeptGoto != nullptr);
+  assert(KeptGoto->Kind == StructuredNodeKind::Goto);
+  assert(KeptGoto->Target == 1);
+  const StructuredNode *KeptCase = Tree.getNode(CaseBody);
+  assert(KeptCase != nullptr && KeptCase->Children.size() == 3);
+  assert(KeptCase->Children[2] == FollowingBlock);
+}
+
+void testRegionSimplifierInfiniteLoopBreakRejectsNestedScopes() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  Cfg.addBlock(block(1, {}));
+
+  StructuredTree Tree;
+  NodeId WhileGoto = Tree.addNode(makeGotoNode(1));
+  NodeId WhileBody = addTestSequence(Tree, {WhileGoto});
+  StructuredNode WhileNode;
+  WhileNode.Kind = StructuredNodeKind::While;
+  WhileNode.Block = 2;
+  WhileNode.Condition = PayloadRef{0};
+  WhileNode.Body = WhileBody;
+  NodeId WhileId = Tree.addNode(std::move(WhileNode));
+
+  NodeId DoWhileGoto = Tree.addNode(makeGotoNode(1));
+  NodeId DoWhileBody = addTestSequence(Tree, {DoWhileGoto});
+  StructuredNode DoWhileNode;
+  DoWhileNode.Kind = StructuredNodeKind::DoWhile;
+  DoWhileNode.Block = 3;
+  DoWhileNode.Condition = PayloadRef{1};
+  DoWhileNode.Body = DoWhileBody;
+  NodeId DoWhileId = Tree.addNode(std::move(DoWhileNode));
+
+  NodeId InnerLoopGoto = Tree.addNode(makeGotoNode(1));
+  NodeId InnerLoopBody = addTestSequence(Tree, {InnerLoopGoto});
+  StructuredNode InnerLoopNode;
+  InnerLoopNode.Kind = StructuredNodeKind::InfiniteLoop;
+  InnerLoopNode.Block = 4;
+  InnerLoopNode.Body = InnerLoopBody;
+  NodeId InnerLoopId = Tree.addNode(std::move(InnerLoopNode));
+
+  NodeId SwitchGoto = Tree.addNode(makeGotoNode(1));
+  NodeId SwitchBody = addTestSequence(Tree, {SwitchGoto});
+  StructuredNode SwitchNode;
+  SwitchNode.Kind = StructuredNodeKind::Switch;
+  SwitchNode.Block = 5;
+  SwitchNode.Condition = PayloadRef{2};
+  SwitchNode.Default = SwitchBody;
+  NodeId SwitchId = Tree.addNode(std::move(SwitchNode));
+
+  NodeId OuterBody =
+      addTestSequence(Tree, {WhileId, DoWhileId, InnerLoopId, SwitchId});
+  StructuredNode OuterLoop;
+  OuterLoop.Kind = StructuredNodeKind::InfiniteLoop;
+  OuterLoop.Block = 0;
+  OuterLoop.Body = OuterBody;
+  NodeId OuterLoopId = Tree.addNode(std::move(OuterLoop));
+  NodeId TargetLabel = addTestLabel(Tree, 1);
+  NodeId TargetBlock = addTestBlock(Tree, 1);
+  NodeId TargetSeq = addTestSequence(Tree, {TargetLabel, TargetBlock});
+  NodeId Root = addTestSequence(Tree, {OuterLoopId, TargetSeq});
+  Tree.setRoot(Root);
+
+  assert(!runRegionSimplifiers(Cfg, Tree, Root));
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 4);
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Break) == 0);
+  for (NodeId Id : {WhileGoto, DoWhileGoto, InnerLoopGoto, SwitchGoto}) {
+    const StructuredNode *Node = Tree.getNode(Id);
+    assert(Node != nullptr);
+    assert(Node->Kind == StructuredNodeKind::Goto);
+    assert(Node->Target == 1);
+  }
+}
+
+void testRegionSimplifierMovesTailAcrossOuterIfThen() {
+  CrossOuterIfTree Built = buildCrossOuterIfTree(/*InnerInOuterElse=*/false);
+  StructuredCFG Cfg =
+      buildCrossOuterIfCfg(/*SharedEntry=*/false, /*MiddleEntry=*/false,
+                           /*TerminalTarget=*/true);
+  StructuredTree &Tree = Built.Tree;
+
+  assert(runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+
+  const StructuredNode *RewrittenIf = Tree.getNode(Built.InnerIfId);
+  assert(RewrittenIf != nullptr);
+  assert(RewrittenIf->Kind == StructuredNodeKind::If);
+  assert(RewrittenIf->ConditionNegated);
+  assert(RewrittenIf->Else == InvalidNodeId);
+  assert(RewrittenIf->Children.empty());
+  const StructuredNode *Then = Tree.getNode(RewrittenIf->Then);
+  assert(Then != nullptr && Then->Kind == StructuredNodeKind::Sequence);
+  assert(Then->Children.size() == 4);
+  assert(Then->Children[0] == Built.TailLabel2);
+  assert(Then->Children[1] == Built.TailBlock2);
+  assert(Then->Children[2] == Built.TailLabel3);
+  assert(Then->Children[3] == Built.TailBlock3);
+
+  const StructuredNode *Root = Tree.getNode(Tree.root());
+  assert(Root != nullptr);
+  assert(Root->Children.size() == 3);
+  assert(Root->Children.front() == Built.OuterIfId);
+  assert(Root->Children[1] == Built.TargetLabelId);
+  assert(Root->Children[2] == Built.TargetBlockId);
+  const StructuredNode *OuterIf = Tree.getNode(Built.OuterIfId);
+  assert(OuterIf != nullptr);
+  assert(OuterIf->Then == Built.InnerArmId);
+  assert(OuterIf->Else == Built.OtherArmId);
+}
+
+void testRegionSimplifierMovesTailAcrossOuterIfElse() {
+  CrossOuterIfTree Built = buildCrossOuterIfTree(/*InnerInOuterElse=*/true);
+  StructuredCFG Cfg =
+      buildCrossOuterIfCfg(/*SharedEntry=*/false, /*MiddleEntry=*/false,
+                           /*TerminalTarget=*/true);
+  StructuredTree &Tree = Built.Tree;
+
+  assert(runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+
+  const StructuredNode *RewrittenIf = Tree.getNode(Built.InnerIfId);
+  assert(RewrittenIf != nullptr);
+  assert(RewrittenIf->ConditionNegated);
+  const StructuredNode *Then = Tree.getNode(RewrittenIf->Then);
+  assert(Then != nullptr && Then->Children.size() == 4);
+  assert(Then->Children.front() == Built.TailLabel2);
+  assert(Then->Children.back() == Built.TailBlock3);
+  const StructuredNode *OuterIf = Tree.getNode(Built.OuterIfId);
+  assert(OuterIf != nullptr);
+  assert(OuterIf->Then == Built.OtherArmId);
+  assert(OuterIf->Else == Built.InnerArmId);
+}
+
+void testRegionSimplifierKeepsTailAcrossLoop() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+  Cfg.addBlock(branchBlock(1, {4, 2}));
+  Cfg.addBlock(block(2, {3}));
+  Cfg.addBlock(block(3, {4}));
+  Cfg.addBlock(block(4, {1}));
+
+  StructuredTree Tree;
+  NodeId GotoId = Tree.addNode(makeGotoNode(4));
+  StructuredNode InnerIf;
+  InnerIf.Kind = StructuredNodeKind::If;
+  InnerIf.Block = 1;
+  InnerIf.Condition = PayloadRef{11};
+  InnerIf.Then = GotoId;
+  NodeId InnerIfId = Tree.addNode(std::move(InnerIf));
+  NodeId InnerArm = addTestSequence(Tree, {InnerIfId});
+  StructuredNode Loop;
+  Loop.Kind = StructuredNodeKind::While;
+  Loop.Block = 0;
+  Loop.Condition = PayloadRef{10};
+  Loop.Body = InnerArm;
+  NodeId LoopId = Tree.addNode(std::move(Loop));
+
+  NodeId TailLabel2 = addTestLabel(Tree, 2);
+  NodeId TailBlock2 = addTestBlock(Tree, 2);
+  NodeId TailLabel3 = addTestLabel(Tree, 3);
+  NodeId TailBlock3 = addTestBlock(Tree, 3);
+  NodeId TargetLabel = addTestLabel(Tree, 4);
+  NodeId TargetBlock = addTestBlock(Tree, 4);
+  NodeId Root = addTestSequence(
+      Tree, {LoopId, TailLabel2, TailBlock2, TailLabel3, TailBlock3,
+             TargetLabel, TargetBlock});
+  Tree.setRoot(Root);
+
+  assert(!runRegionSimplifiers(Cfg, Tree, Root));
+  const StructuredNode *RootNode = Tree.getNode(Root);
+  assert(RootNode != nullptr && RootNode->Children.size() == 7);
+  const StructuredNode *KeptIf = Tree.getNode(InnerIfId);
+  assert(KeptIf != nullptr);
+  assert(KeptIf->Then == GotoId);
+  assert(!KeptIf->ConditionNegated);
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 1);
+}
+
+void testRegionSimplifierKeepsTailAcrossSwitch() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {6, 2}));
+  Cfg.addBlock(branchBlock(1, {4, 2}));
+  Cfg.addBlock(block(2, {3}));
+  Cfg.addBlock(block(3, {4}));
+  Cfg.addBlock(block(4, {1}));
+  Cfg.addBlock(block(6, {}));
+
+  StructuredTree Tree;
+  NodeId GotoId = Tree.addNode(makeGotoNode(4));
+  StructuredNode InnerIf;
+  InnerIf.Kind = StructuredNodeKind::If;
+  InnerIf.Block = 1;
+  InnerIf.Condition = PayloadRef{11};
+  InnerIf.Then = GotoId;
+  NodeId InnerIfId = Tree.addNode(std::move(InnerIf));
+  NodeId InnerArm = addTestSequence(Tree, {InnerIfId});
+
+  NodeId CaseBlock = addTestBlock(Tree, 6);
+  NodeId CaseBody = addTestSequence(Tree, {CaseBlock});
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.Condition = PayloadRef{10};
+  Switch.DefaultTarget = 2;
+  Switch.Default = InnerArm;
+  Switch.StructuredCases.push_back({PayloadRef{12}, 6, CaseBody});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+
+  NodeId TailLabel2 = addTestLabel(Tree, 2);
+  NodeId TailBlock2 = addTestBlock(Tree, 2);
+  NodeId TailLabel3 = addTestLabel(Tree, 3);
+  NodeId TailBlock3 = addTestBlock(Tree, 3);
+  NodeId TargetLabel = addTestLabel(Tree, 4);
+  NodeId TargetBlock = addTestBlock(Tree, 4);
+  NodeId Root = addTestSequence(
+      Tree, {SwitchId, TailLabel2, TailBlock2, TailLabel3, TailBlock3,
+             TargetLabel, TargetBlock});
+  Tree.setRoot(Root);
+
+  assert(!runRegionSimplifiers(Cfg, Tree, Root));
+  const StructuredNode *RootNode = Tree.getNode(Root);
+  assert(RootNode != nullptr && RootNode->Children.size() == 7);
+  const StructuredNode *KeptIf = Tree.getNode(InnerIfId);
+  assert(KeptIf != nullptr);
+  assert(KeptIf->Then == GotoId);
+  assert(!KeptIf->ConditionNegated);
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 1);
+}
+
+void testRegionSimplifierKeepsSharedTailAcrossOuterIf() {
+  CrossOuterIfTree Built = buildCrossOuterIfTree(/*InnerInOuterElse=*/false);
+  StructuredCFG Cfg =
+      buildCrossOuterIfCfg(/*SharedEntry=*/true, /*MiddleEntry=*/false,
+                           /*TerminalTarget=*/false);
+
+  assert(!runRegionSimplifiers(Cfg, Built.Tree, Built.Tree.root()));
+  assertCrossOuterIfTailStayed(Built);
+}
+
+void testRegionSimplifierKeepsMiddleEnteredTailAcrossOuterIf() {
+  CrossOuterIfTree Built = buildCrossOuterIfTree(/*InnerInOuterElse=*/false);
+  StructuredCFG Cfg =
+      buildCrossOuterIfCfg(/*SharedEntry=*/false, /*MiddleEntry=*/true,
+                           /*TerminalTarget=*/false);
+
+  assert(!runRegionSimplifiers(Cfg, Built.Tree, Built.Tree.root()));
+  assertCrossOuterIfTailStayed(Built);
+}
+
+void testRegionSimplifierRemovesSwitchDefaultFallthroughGoto() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {1, 2}));
+  Cfg.addBlock(block(1, {}));
+  Cfg.addBlock(block(2, {}));
+
+  StructuredTree Tree;
+  NodeId GotoId = Tree.addNode(makeGotoNode(1));
+  NodeId CaseBlock = addTestBlock(Tree, 2);
+  NodeId CaseBody = addTestSequence(Tree, {CaseBlock});
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.Condition = PayloadRef{0};
+  Switch.DefaultTarget = 1;
+  Switch.Default = GotoId;
+  Switch.StructuredCases.push_back({PayloadRef{1}, 2, CaseBody});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+  NodeId TargetLabel = addTestLabel(Tree, 1);
+  NodeId TargetBlock = addTestBlock(Tree, 1);
+  NodeId TargetSeq = addTestSequence(Tree, {TargetLabel, TargetBlock});
+  NodeId Root = addTestSequence(Tree, {SwitchId, TargetSeq});
+  Tree.setRoot(Root);
+
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 1);
+  assert(runRegionSimplifiers(Cfg, Tree, Root));
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 0);
+  const StructuredNode *SwitchAfter = Tree.getNode(SwitchId);
+  assert(SwitchAfter != nullptr);
+  assert(SwitchAfter->Default != InvalidNodeId);
+  const StructuredNode *Default = Tree.getNode(SwitchAfter->Default);
+  assert(Default != nullptr);
+  assert(Default->Kind == StructuredNodeKind::Sequence);
+  assert(Default->Children.empty());
+  assert(SwitchAfter->StructuredCases.size() == 1);
+  assert(SwitchAfter->StructuredCases.front().Body == CaseBody);
+}
+
+void testRegionSimplifierRemovesSequenceWrappedSwitchDefaultFallthroughGoto() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {1, 2}));
+  Cfg.addBlock(block(1, {}));
+  Cfg.addBlock(block(2, {}));
+
+  StructuredTree Tree;
+  NodeId GotoId = Tree.addNode(makeGotoNode(1));
+  NodeId DefaultSeq = addTestSequence(Tree, {GotoId});
+  NodeId CaseBlock = addTestBlock(Tree, 2);
+  NodeId CaseBody = addTestSequence(Tree, {CaseBlock});
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.Condition = PayloadRef{0};
+  Switch.DefaultTarget = 1;
+  Switch.Default = DefaultSeq;
+  Switch.StructuredCases.push_back({PayloadRef{1}, 2, CaseBody});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+  NodeId TargetLabel = addTestLabel(Tree, 1);
+  NodeId TargetBlock = addTestBlock(Tree, 1);
+  NodeId TargetSeq = addTestSequence(Tree, {TargetLabel, TargetBlock});
+  NodeId Root = addTestSequence(Tree, {SwitchId, TargetSeq});
+  Tree.setRoot(Root);
+
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 1);
+  assert(runRegionSimplifiers(Cfg, Tree, Root));
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 0);
+  const StructuredNode *Default = Tree.getNode(DefaultSeq);
+  assert(Default != nullptr);
+  assert(Default->Kind == StructuredNodeKind::Sequence);
+  assert(Default->Children.empty());
+}
+
+void testRegionSimplifierKeepsSwitchCaseFallthroughGoto() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {1, 2}));
+  Cfg.addBlock(block(1, {}));
+  Cfg.addBlock(block(2, {}));
+
+  StructuredTree Tree;
+  NodeId GotoId = Tree.addNode(makeGotoNode(1));
+  NodeId CaseBody = addTestSequence(Tree, {GotoId});
+  StructuredNode Switch;
+  Switch.Kind = StructuredNodeKind::Switch;
+  Switch.Block = 0;
+  Switch.Condition = PayloadRef{0};
+  Switch.DefaultTarget = 2;
+  Switch.StructuredCases.push_back({PayloadRef{1}, 2, CaseBody});
+  NodeId SwitchId = Tree.addNode(std::move(Switch));
+  NodeId TargetLabel = addTestLabel(Tree, 1);
+  NodeId TargetBlock = addTestBlock(Tree, 1);
+  NodeId TargetSeq = addTestSequence(Tree, {TargetLabel, TargetBlock});
+  NodeId Root = addTestSequence(Tree, {SwitchId, TargetSeq});
+  Tree.setRoot(Root);
+
+  assert(!runRegionSimplifiers(Cfg, Tree, Root));
+  assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) == 1);
+  const StructuredNode *KeptGoto = Tree.getNode(GotoId);
+  assert(KeptGoto != nullptr);
+  assert(KeptGoto->Kind == StructuredNodeKind::Goto);
+  assert(KeptGoto->Target == 1);
+  const StructuredNode *KeptCase = Tree.getNode(CaseBody);
+  assert(KeptCase != nullptr && KeptCase->Children.size() == 1);
+  assert(KeptCase->Children.front() == GotoId);
+}
+
+void testRegionSimplifierKeepsSharedSwitchDefaultFallthroughGoto() {
+  for (bool ShareBody : {true, false}) {
+    StructuredCFG Cfg;
+    Cfg.addBlock(switchBlock(0, {1, 2}));
+    Cfg.addBlock(block(1, {}));
+    Cfg.addBlock(block(2, {}));
+
+    StructuredTree Tree;
+    NodeId GotoId = Tree.addNode(makeGotoNode(1));
+    NodeId CaseBody = addTestSequence(Tree, {addTestBlock(Tree, 2)});
+    StructuredNode Switch;
+    Switch.Kind = StructuredNodeKind::Switch;
+    Switch.Block = 0;
+    Switch.Condition = PayloadRef{0};
+    Switch.DefaultTarget = 1;
+    Switch.Default = GotoId;
+    if (ShareBody) {
+      Switch.StructuredCases.push_back({PayloadRef{1}, 2, GotoId});
+    } else {
+      Switch.StructuredCases.push_back({PayloadRef{1}, 1, CaseBody});
+    }
+    NodeId SwitchId = Tree.addNode(std::move(Switch));
+    NodeId TargetLabel = addTestLabel(Tree, 1);
+    NodeId TargetBlock = addTestBlock(Tree, 1);
+    NodeId TargetSeq = addTestSequence(Tree, {TargetLabel, TargetBlock});
+    NodeId Root = addTestSequence(Tree, {SwitchId, TargetSeq});
+    Tree.setRoot(Root);
+
+    assert(!runRegionSimplifiers(Cfg, Tree, Root));
+    // treeKindCount walks both Default and StructuredCases.Body, so a shared
+    // body node is visited twice.
+    const unsigned ExpectedGotos = ShareBody ? 2 : 1;
+    assert(treeKindCount(Tree, Root, StructuredNodeKind::Goto) ==
+           ExpectedGotos);
+    const StructuredNode *KeptGoto = Tree.getNode(GotoId);
+    assert(KeptGoto != nullptr);
+    assert(KeptGoto->Kind == StructuredNodeKind::Goto);
+    assert(KeptGoto->Target == 1);
+    const StructuredNode *SwitchAfter = Tree.getNode(SwitchId);
+    assert(SwitchAfter != nullptr);
+    assert(SwitchAfter->Default == GotoId);
+  }
+}
+
+namespace {
+
 unsigned countRegionsOfKind(const RegionTree &Regions, RegionKind Kind) {
   unsigned Count = 0;
   for (const Region &Region : Regions.regions()) {
