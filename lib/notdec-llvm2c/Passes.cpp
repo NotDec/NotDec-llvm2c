@@ -914,82 +914,170 @@ llvm::PreservedAnalyses AdjustCFGPass::run(llvm::Function &F,
   return llvm::PreservedAnalyses::none();
 }
 
-static llvm::Value *matchReturn(llvm::BasicBlock &BB) {
-  auto it = BB.begin();
-  if (auto *r = llvm::dyn_cast<llvm::ReturnInst>(&*it)) {
-    return r->getReturnValue();
-  }
-  if (auto *p = llvm::dyn_cast<llvm::PHINode>(&*it)) {
-    it++;
-    if (auto *r = llvm::dyn_cast<llvm::ReturnInst>(&*it)) {
-      if (p->hasOneUse() && r->getReturnValue() == p) {
-        return p;
+namespace {
+
+bool retDupDefsUsedOutside(llvm::BasicBlock *B) {
+  using namespace llvm;
+  for (Instruction &I : *B) {
+    for (User *U : I.users()) {
+      auto *UI = dyn_cast<Instruction>(U);
+      if (UI == nullptr || UI->getParent() != B) {
+        return true;
       }
     }
   }
-  return nullptr;
+  return false;
 }
+
+bool retDupIsPureNonTermInstr(const llvm::Instruction &I) {
+  using namespace llvm;
+  if (isa<AllocaInst>(&I) || isa<CallBase>(&I) || isa<InvokeInst>(&I) ||
+      isa<CallBrInst>(&I)) {
+    return false;
+  }
+  return !I.mayHaveSideEffects() && !I.mayReadFromMemory();
+}
+
+bool isRetDupCandidate(llvm::BasicBlock *B,
+                       llvm::SmallVectorImpl<llvm::BasicBlock *> &Preds) {
+  using namespace llvm;
+  Preds.clear();
+  if (B == nullptr || B->isEntryBlock() || B->hasAddressTaken() ||
+      B->isEHPad()) {
+    return false;
+  }
+  Instruction *Term = B->getTerminator();
+  if (Term == nullptr || !isa<ReturnInst>(Term)) {
+    return false;
+  }
+
+  SmallPtrSet<BasicBlock *, 16> Seen;
+  for (BasicBlock *Pred : predecessors(B)) {
+    if (Pred == B) {
+      return false;
+    }
+    if (Seen.insert(Pred).second) {
+      Preds.push_back(Pred);
+      if (Preds.size() > 16) {
+        return false;
+      }
+    }
+  }
+  if (Preds.size() <= 1) {
+    return false;
+  }
+
+  unsigned NonPhiNonTerm = 0;
+  for (Instruction &I : *B) {
+    if (isa<PHINode>(&I) || I.isTerminator()) {
+      continue;
+    }
+    if (++NonPhiNonTerm > 8 || !retDupIsPureNonTermInstr(I)) {
+      return false;
+    }
+  }
+  if (retDupDefsUsedOutside(B)) {
+    return false;
+  }
+
+  for (PHINode &PN : B->phis()) {
+    for (unsigned k = 0; k < PN.getNumIncomingValues(); ++k) {
+      if (PN.getIncomingBlock(k) == B) {
+        return false;
+      }
+      auto *IV = dyn_cast<Instruction>(PN.getIncomingValue(k));
+      if (IV != nullptr && IV->getParent() == B) {
+        return false;
+      }
+    }
+    // A unique predecessor may reach B through multiple edges (e.g. a
+    // conditional branch whose two successors are both B, or a switch with
+    // duplicate cases). A single clone can only carry one value per PHI, so
+    // require every incoming edge from that predecessor to agree.
+    for (BasicBlock *Pred : Preds) {
+      bool Found = false;
+      Value *First = nullptr;
+      for (unsigned k = 0; k < PN.getNumIncomingValues(); ++k) {
+        if (PN.getIncomingBlock(k) != Pred) {
+          continue;
+        }
+        Value *V = PN.getIncomingValue(k);
+        if (!Found) {
+          First = V;
+          Found = true;
+        } else if (V != First) {
+          return false;
+        }
+      }
+      if (!Found) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+} // namespace
 
 llvm::PreservedAnalyses RetDupPass::run(llvm::Function &F,
                                         llvm::FunctionAnalysisManager &) {
   using namespace llvm;
   auto &C = F.getContext();
-  IRBuilder<> builder(C);
   std::vector<llvm::BasicBlock *> BBS;
   for (auto &B : F) {
     BBS.push_back(&B);
   }
-  for (auto B : BBS) {
-    // match the block with only phi and return
-    auto r = matchReturn(*B);
-    if (r == nullptr) {
+  for (BasicBlock *B : BBS) {
+    SmallVector<BasicBlock *, 16> Preds;
+    if (!isRetDupCandidate(B, Preds)) {
       continue;
     }
-    std::set<llvm::BasicBlock *> preds(pred_begin(B), pred_end(B));
-    if (preds.size() > 1) {
-      for (auto pred : preds) {
-        if (pred->getSingleSuccessor() == B) {
-          auto br = pred->getTerminator();
-          builder.SetInsertPoint(br);
-          PHINode *p = nullptr;
-          if ((p = llvm::dyn_cast<llvm::PHINode>(r)) && p->getParent() == B) {
-            auto rv = p->getIncomingValueForBlock(pred);
-            builder.CreateRet(rv);
-          } else {
-            builder.CreateRet(r);
-          }
-          B->removePredecessor(pred, true);
-          br->eraseFromParent();
-        } else {
-          BasicBlock *N = BasicBlock::Create(C, B->getName() + "_dup", &F, B);
-          builder.SetInsertPoint(N);
-          if (auto *p = llvm::dyn_cast<llvm::PHINode>(r)) {
-            if (p->getParent() == B) {
-              auto rv = p->getIncomingValueForBlock(pred);
-              builder.CreateRet(rv);
-            } else {
-              builder.CreateRet(r);
-            }
-          } else {
-            builder.CreateRet(r);
-          }
-          // update the pred
-          B->removePredecessor(pred, true);
-          pred->getTerminator()->replaceSuccessorWith(B, N);
-        }
+
+    for (BasicBlock *Pred : Preds) {
+      ValueToValueMapTy VMap;
+      for (PHINode &PN : B->phis()) {
+        VMap[&PN] = PN.getIncomingValueForBlock(Pred);
       }
 
-      assert(B->hasNPredecessors(0));
-      assert(B->getNumUses() == 0);
-      // std::vector<Instruction *> Vec;
-      // for (auto &I : *B) {
-      //   Vec.push_back(&I);
-      // }
-      // for (auto It = Vec.rbegin(); It != Vec.rend(); It++) {
-      //   (*It)->eraseFromParent();
-      // }
-      B->eraseFromParent();
+      Instruction *PredTerm = Pred->getTerminator();
+      auto *BI = dyn_cast<BranchInst>(PredTerm);
+      bool SingleEdge = BI != nullptr && BI->isUnconditional() &&
+                        BI->getNumSuccessors() == 1 &&
+                        BI->getSuccessor(0) == B;
+      if (SingleEdge) {
+        for (Instruction &I : *B) {
+          if (isa<PHINode>(&I)) {
+            continue;
+          }
+          Instruction *Clone = I.clone();
+          RemapInstruction(Clone, VMap,
+                           RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+          VMap[&I] = Clone;
+          Clone->insertBefore(PredTerm);
+        }
+        PredTerm->eraseFromParent();
+      } else {
+        BasicBlock *N = BasicBlock::Create(C, B->getName() + "_dup", &F, B);
+        for (Instruction &I : *B) {
+          if (isa<PHINode>(&I)) {
+            continue;
+          }
+          Instruction *Clone = I.clone();
+          RemapInstruction(Clone, VMap,
+                           RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+          VMap[&I] = Clone;
+          Clone->insertInto(N, N->end());
+        }
+        // Replace every successor slot naming B, including multi-edge
+        // branches/switches, so no edge remains pointing at the old block.
+        PredTerm->replaceSuccessorWith(B, N);
+      }
     }
+
+    assert(B->hasNPredecessors(0) && "ret block still has predecessors");
+    assert(B->use_empty() && "ret block still has uses");
+    B->dropAllReferences();
+    B->eraseFromParent();
   }
   return PreservedAnalyses::none();
 }
