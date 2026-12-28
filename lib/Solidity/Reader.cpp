@@ -1,18 +1,23 @@
 #include "notdec-backends/Solidity/Reader.h"
 #include "notdec-backends/Solidity/BodyBuilder.h"
 #include "notdec-backends/Solidity/TypePrinter.h"
+#include "BodyBuilderInternal.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <llvm/ADT/StringRef.h>
+#include <llvm/ADT/APInt.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Metadata.h>
 
 namespace notdec::backend::solidity {
 
@@ -285,6 +290,451 @@ std::optional<std::string> singleSignedReturnType(const llvm::Function &F) {
   return SignedType;
 }
 
+std::optional<std::string>
+getFunctionMetadataString(const llvm::Function &F, llvm::StringRef Kind) {
+  const llvm::MDNode *Node = F.getMetadata(Kind);
+  if (Node == nullptr || Node->getNumOperands() != 1) {
+    return std::nullopt;
+  }
+  const auto *Value = llvm::dyn_cast<llvm::MDString>(Node->getOperand(0));
+  if (Value == nullptr) {
+    return std::nullopt;
+  }
+  return Value->getString().str();
+}
+
+bool hasTruthyFunctionMetadata(const llvm::Function &F,
+                               llvm::StringRef Kind) {
+  const llvm::MDNode *Node = F.getMetadata(Kind);
+  if (Node == nullptr) {
+    return false;
+  }
+  if (Node->getNumOperands() == 1) {
+    if (const auto *Value =
+            llvm::dyn_cast<llvm::MDString>(Node->getOperand(0))) {
+      return Value->getString() != "false";
+    }
+  }
+  return true;
+}
+
+enum class SelectorWordKind { RawWord, Shifted };
+
+std::optional<SelectorWordKind> selectorWordKind(const llvm::Value *V,
+                                                 unsigned Depth = 0) {
+  if (V == nullptr || Depth > 8) {
+    return std::nullopt;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee == nullptr) {
+      return std::nullopt;
+    }
+    if (Callee->getName() == "evm_calldataload" && Call->arg_size() == 2) {
+      std::optional<llvm::APInt> Offset =
+          constantIntValue(Call->getArgOperand(1));
+      if (Offset.has_value() && Offset->isZero()) {
+        return SelectorWordKind::RawWord;
+      }
+      return std::nullopt;
+    }
+    if (Callee->getName() == "evm_shr" && Call->arg_size() == 2) {
+      std::optional<llvm::APInt> Shift =
+          constantIntValue(Call->getArgOperand(0));
+      if (Shift.has_value() && *Shift == 224 &&
+          selectorWordKind(Call->getArgOperand(1), Depth + 1) ==
+              SelectorWordKind::RawWord) {
+        return SelectorWordKind::Shifted;
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto *Bin = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (Bin->getOpcode() == llvm::Instruction::LShr) {
+      std::optional<llvm::APInt> Shift =
+          constantIntValue(Bin->getOperand(1));
+      if (Shift.has_value() && *Shift == 224 &&
+          selectorWordKind(Bin->getOperand(0), Depth + 1) ==
+              SelectorWordKind::RawWord) {
+        return SelectorWordKind::Shifted;
+      }
+    }
+    if (Bin->getOpcode() == llvm::Instruction::And) {
+      for (unsigned I = 0; I < 2; ++I) {
+        std::optional<llvm::APInt> Mask =
+            constantIntValue(Bin->getOperand(1 - I));
+        if (Mask.has_value() && *Mask == 0xffffffffULL &&
+            selectorWordKind(Bin->getOperand(I), Depth + 1) ==
+                SelectorWordKind::Shifted) {
+          return SelectorWordKind::Shifted;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto *Trunc = llvm::dyn_cast<llvm::TruncInst>(V)) {
+    return selectorWordKind(Trunc->getOperand(0), Depth + 1);
+  }
+  if (const auto *ZExt = llvm::dyn_cast<llvm::ZExtInst>(V)) {
+    return selectorWordKind(ZExt->getOperand(0), Depth + 1);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint64_t>
+selectorFromConstant(const llvm::APInt &Value, SelectorWordKind Kind) {
+  if (Kind == SelectorWordKind::RawWord) {
+    if (Value.getBitWidth() <= 224) {
+      return std::nullopt;
+    }
+    llvm::APInt LowMask =
+        llvm::APInt::getLowBitsSet(Value.getBitWidth(), 224);
+    if (!(Value & LowMask).isZero()) {
+      return std::nullopt;
+    }
+    llvm::APInt Selector = Value.lshr(224).trunc(32);
+    return Selector.getZExtValue();
+  }
+  if (Value.getActiveBits() > 32) {
+    return std::nullopt;
+  }
+  return Value.getZExtValue();
+}
+
+struct SelectorGuard {
+  std::uint64_t Selector = 0;
+  bool EqualityWhenTrue = false;
+};
+
+std::optional<SelectorGuard> matchSelectorCondition(const llvm::Value *Cond,
+                                                    unsigned Depth = 0) {
+  if (Cond == nullptr || Depth > 8) {
+    return std::nullopt;
+  }
+  if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(Cond)) {
+    return matchSelectorCondition(Freeze->getOperand(0), Depth + 1);
+  }
+  const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(Cond);
+  if (Cmp == nullptr) {
+    return std::nullopt;
+  }
+  const bool IsEq = Cmp->getPredicate() == llvm::CmpInst::ICMP_EQ;
+  const bool IsNe = Cmp->getPredicate() == llvm::CmpInst::ICMP_NE;
+  if (!IsEq && !IsNe) {
+    return std::nullopt;
+  }
+  for (unsigned I = 0; I < 2; ++I) {
+    const llvm::Value *Left = Cmp->getOperand(I);
+    const llvm::Value *Right = Cmp->getOperand(1 - I);
+    const auto *Const = llvm::dyn_cast<llvm::ConstantInt>(Right);
+    if (Const == nullptr) {
+      continue;
+    }
+    if (std::optional<SelectorWordKind> Kind = selectorWordKind(Left)) {
+      if (std::optional<std::uint64_t> Selector =
+              selectorFromConstant(Const->getValue(), *Kind)) {
+        return SelectorGuard{*Selector, IsEq};
+      }
+    }
+    const auto *ZExt = llvm::dyn_cast<llvm::ZExtInst>(Left);
+    if (ZExt == nullptr || !ZExt->getSrcTy()->isIntegerTy(1)) {
+      continue;
+    }
+    if (!Const->isZero() && !Const->isOne()) {
+      continue;
+    }
+    std::optional<SelectorGuard> Inner =
+        matchSelectorCondition(ZExt->getOperand(0), Depth + 1);
+    if (!Inner.has_value()) {
+      continue;
+    }
+    const bool Flip = (IsEq && Const->isZero()) || (IsNe && Const->isOne());
+    if (Flip) {
+      Inner->EqualityWhenTrue = !Inner->EqualityWhenTrue;
+    }
+    return Inner;
+  }
+  return std::nullopt;
+}
+
+struct EdgeSelectorGuard {
+  bool IsSelectorBranch = false;
+  std::optional<std::uint64_t> Selector;
+  std::vector<std::uint64_t> Selectors;
+};
+
+EdgeSelectorGuard matchSelectorGuardEdge(const llvm::BasicBlock *Pred,
+                                         const llvm::BasicBlock *CallBB) {
+  EdgeSelectorGuard Result;
+  if (Pred == nullptr || CallBB == nullptr) {
+    return Result;
+  }
+  const llvm::Instruction *Term = Pred->getTerminator();
+  if (const auto *Br = llvm::dyn_cast_or_null<llvm::BranchInst>(Term)) {
+    if (!Br->isConditional()) {
+      return Result;
+    }
+    const llvm::BasicBlock *TrueDest = Br->getSuccessor(0);
+    const llvm::BasicBlock *FalseDest = Br->getSuccessor(1);
+    bool TakenTrue = false;
+    if (CallBB == TrueDest && CallBB != FalseDest) {
+      TakenTrue = true;
+    } else if (CallBB == FalseDest && CallBB != TrueDest) {
+      TakenTrue = false;
+    } else {
+      return Result;
+    }
+    std::optional<SelectorGuard> Guard =
+        matchSelectorCondition(Br->getCondition());
+    if (!Guard.has_value()) {
+      return Result;
+    }
+    Result.IsSelectorBranch = true;
+    const bool EqualityEdge =
+        TakenTrue ? Guard->EqualityWhenTrue : !Guard->EqualityWhenTrue;
+    if (EqualityEdge) {
+      Result.Selector = Guard->Selector;
+      Result.Selectors.push_back(Guard->Selector);
+    }
+    return Result;
+  }
+  if (const auto *Sw = llvm::dyn_cast_or_null<llvm::SwitchInst>(Term)) {
+    std::optional<SelectorWordKind> Kind = selectorWordKind(Sw->getCondition());
+    if (!Kind.has_value()) {
+      return Result;
+    }
+    Result.IsSelectorBranch = true;
+    if (Sw->getDefaultDest() == CallBB) {
+      return Result;
+    }
+    std::optional<std::uint64_t> Found;
+    unsigned Matches = 0;
+    for (const auto &Case : Sw->cases()) {
+      if (Case.getCaseSuccessor() != CallBB) {
+        continue;
+      }
+      std::optional<std::uint64_t> Selector =
+          selectorFromConstant(Case.getCaseValue()->getValue(), *Kind);
+      if (!Selector.has_value()) {
+        Result.Selectors.clear();
+        return Result;
+      }
+      ++Matches;
+      Found = Selector;
+      Result.Selectors.push_back(*Selector);
+    }
+    if (Matches == 1) {
+      Result.Selector = Found;
+    }
+    return Result;
+  }
+  return Result;
+}
+
+std::optional<std::uint64_t>
+matchSelectorGuardForBlock(const llvm::BasicBlock *CallBB) {
+  if (CallBB == nullptr) {
+    return std::nullopt;
+  }
+  bool SawPred = false;
+  std::optional<std::uint64_t> Selector;
+  for (const llvm::BasicBlock *Pred : llvm::predecessors(CallBB)) {
+    SawPred = true;
+    EdgeSelectorGuard Edge = matchSelectorGuardEdge(Pred, CallBB);
+    if (!Edge.IsSelectorBranch || !Edge.Selector.has_value()) {
+      return std::nullopt;
+    }
+    if (!Selector.has_value()) {
+      Selector = Edge.Selector;
+    } else if (*Selector != *Edge.Selector) {
+      return std::nullopt;
+    }
+  }
+  return (SawPred && Selector.has_value()) ? Selector : std::nullopt;
+}
+
+bool hasMeaningfulSelectorBody(const llvm::Function &F) {
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      if (llvm::isa<llvm::ReturnInst>(I) || isDemoteSSAAllocaPoint(I) ||
+          isFreeMemoryPointerInit(I)) {
+        continue;
+      }
+      if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        const llvm::Function *Callee = Call->getCalledFunction();
+        if (Callee != nullptr &&
+            (Callee->getName().starts_with("notdec_solidity_rewrite_") ||
+             Callee->getName().starts_with(
+                 "notdec_solidity_cfg_rewrite_"))) {
+          continue;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+struct OutlinedBodyInfo {
+  const llvm::Function *F = nullptr;
+  const llvm::Function *Dispatcher = nullptr;
+  bool IsFallback = false;
+  bool IsSharedSelectorBody = false;
+  bool ExtraArgsAmbiguous = false;
+  std::optional<std::uint64_t> Selector;
+  std::vector<const llvm::Value *> ExtraArgs;
+};
+
+OutlinedBodyInfo classifyOutlinedBody(const llvm::Module &M,
+                                      const llvm::Function &F) {
+  OutlinedBodyInfo Info;
+  Info.F = &F;
+  std::optional<std::string> SourceName =
+      getFunctionMetadataString(F, "notdec.solidity.selector_outlined_body");
+  const llvm::Function *Dispatcher =
+      SourceName.has_value() ? M.getFunction(*SourceName) : nullptr;
+  Info.Dispatcher = Dispatcher;
+
+  bool SawCall = false;
+  bool SawExtraArgs = false;
+  bool AllSingleSelector = true;
+  std::optional<std::uint64_t> CommonSelector;
+  std::set<std::uint64_t> AllSelectorConstants;
+  auto VisitCall = [&](const llvm::CallBase &Call) {
+    if (Call.getCalledFunction() != &F) {
+      return;
+    }
+    SawCall = true;
+    std::vector<const llvm::Value *> CallExtraArgs;
+    if (Call.arg_size() > 4) {
+      CallExtraArgs.reserve(Call.arg_size() - 4);
+      for (unsigned I = 4; I < Call.arg_size(); ++I) {
+        CallExtraArgs.push_back(Call.getArgOperand(I));
+      }
+    }
+    if (!SawExtraArgs) {
+      SawExtraArgs = true;
+      Info.ExtraArgs = std::move(CallExtraArgs);
+    } else if (!Info.ExtraArgsAmbiguous) {
+      if (Info.ExtraArgs.size() != CallExtraArgs.size()) {
+        Info.ExtraArgsAmbiguous = true;
+        Info.ExtraArgs.clear();
+      } else {
+        for (std::size_t I = 0; I < CallExtraArgs.size(); ++I) {
+          if (Info.ExtraArgs[I] != CallExtraArgs[I]) {
+            Info.ExtraArgsAmbiguous = true;
+            Info.ExtraArgs.clear();
+            break;
+          }
+        }
+      }
+    }
+    std::optional<std::uint64_t> Selector =
+        matchSelectorGuardForBlock(Call.getParent());
+    if (!Selector.has_value()) {
+      AllSingleSelector = false;
+    } else if (!CommonSelector.has_value()) {
+      CommonSelector = Selector;
+    } else if (*CommonSelector != *Selector) {
+      AllSingleSelector = false;
+    }
+    for (const llvm::BasicBlock *Pred : llvm::predecessors(Call.getParent())) {
+      EdgeSelectorGuard Edge = matchSelectorGuardEdge(Pred, Call.getParent());
+      if (!Edge.IsSelectorBranch) {
+        continue;
+      }
+      for (std::uint64_t Value : Edge.Selectors) {
+        AllSelectorConstants.insert(Value);
+      }
+    }
+  };
+
+  if (Dispatcher != nullptr) {
+    for (const llvm::BasicBlock &BB : *Dispatcher) {
+      for (const llvm::Instruction &I : BB) {
+        if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          VisitCall(*Call);
+        }
+      }
+    }
+  }
+  if (!SawCall) {
+    for (const llvm::Function &Other : M) {
+      if (Other.isDeclaration()) {
+        continue;
+      }
+      for (const llvm::BasicBlock &BB : Other) {
+        for (const llvm::Instruction &I : BB) {
+          if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            VisitCall(*Call);
+          }
+        }
+      }
+    }
+  }
+  if (SawCall && AllSelectorConstants.size() >= 2) {
+    Info.IsSharedSelectorBody = true;
+    Info.IsFallback = false;
+  } else if (SawCall && AllSingleSelector && CommonSelector.has_value()) {
+    Info.IsFallback = false;
+    Info.Selector = CommonSelector;
+  } else {
+    Info.IsFallback = true;
+  }
+  return Info;
+}
+
+bool outlinedExtraArgsRenderable(
+    const llvm::Function &F,
+    const std::vector<const llvm::Value *> &ExtraArgValues,
+    const StorageSlotMap *StorageSlots,
+    const HelperRenderMap *Helpers = nullptr) {
+  constexpr unsigned kRuntimeArgs = 4;
+  for (unsigned I = kRuntimeArgs; I < F.arg_size(); ++I) {
+    const llvm::Argument *Arg = F.getArg(I);
+    if (Arg == nullptr || Arg->use_empty() ||
+        !Arg->getType()->isIntegerTy(256)) {
+      continue;
+    }
+    const std::size_t ExtraIndex = I - kRuntimeArgs;
+    if (ExtraIndex >= ExtraArgValues.size() ||
+        ExtraArgValues[ExtraIndex] == nullptr) {
+      return false;
+    }
+    auto SavedAllocBases = detail::currentContext().AllocBases;
+    const unsigned SavedNextAllocBase =
+        detail::currentContext().NextAllocBase;
+    auto SavedIntrinsicUses = detail::currentContext().IntrinsicUses;
+    std::optional<ExprPtr> Rendered = detail::renderOutlinedArgumentValue(
+        ExtraArgValues[ExtraIndex], StorageSlots, Helpers);
+    detail::currentContext().AllocBases = std::move(SavedAllocBases);
+    detail::currentContext().NextAllocBase = SavedNextAllocBase;
+    detail::currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+    if (!Rendered.has_value()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string uniqueFunctionName(const std::string &Base,
+                               std::set<std::string> &UsedNames) {
+  std::string Name = Base;
+  unsigned Suffix = 1;
+  while (UsedNames.count(Name) != 0) {
+    Name = Base + "_" + std::to_string(Suffix++);
+  }
+  UsedNames.insert(Name);
+  return Name;
+}
+
+std::string selectorFunctionName(std::uint64_t Selector) {
+  char Buffer[16];
+  std::snprintf(Buffer, sizeof(Buffer), "%08llx",
+                static_cast<unsigned long long>(Selector));
+  return "public_0x" + std::string(Buffer);
+}
+
 } // namespace
 
 SourceUnit Reader::read(const llvm::Module &M,
@@ -442,6 +892,11 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "slot", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := sload(slot)";
+  } else if (Name == "__evm_return") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "length", "", false});
+    Asm.Body = "return(offset, length)";
   } else {
     return Fn;
   }
@@ -473,9 +928,19 @@ Contract Reader::readContract(const llvm::Module &M,
   }
 
   std::vector<const llvm::Function *> PublicFunctions;
+  std::vector<OutlinedBodyInfo> OutlinedBodies;
   const llvm::Function *EmptyPayableFallback = nullptr;
   bool MultipleEmptyPayableFallbacks = false;
+  const llvm::Function *NonEmptySelectorFallback = nullptr;
   for (const llvm::Function &F : M.functions()) {
+    if (F.isDeclaration()) {
+      continue;
+    }
+    if (getFunctionMetadataString(
+            F, "notdec.solidity.selector_outlined_body").has_value()) {
+      OutlinedBodies.push_back(classifyOutlinedBody(M, F));
+      continue;
+    }
     if (isPublicEntryFunction(F)) {
       PublicFunctions.push_back(&F);
       continue;
@@ -486,12 +951,74 @@ Contract Reader::readContract(const llvm::Module &M,
       } else {
         EmptyPayableFallback = &F;
       }
+      continue;
+    }
+    if (F.getName().starts_with("public_") &&
+        F.getName().contains("function_selector") &&
+        NonEmptySelectorFallback == nullptr && hasMeaningfulSelectorBody(F)) {
+      NonEmptySelectorFallback = &F;
     }
   }
   std::sort(PublicFunctions.begin(), PublicFunctions.end(),
             [](const llvm::Function *LHS, const llvm::Function *RHS) {
               return LHS->getName() < RHS->getName();
             });
+  std::sort(OutlinedBodies.begin(), OutlinedBodies.end(),
+            [](const OutlinedBodyInfo &LHS, const OutlinedBodyInfo &RHS) {
+              return LHS.F->getName() < RHS.F->getName();
+            });
+
+  std::vector<const OutlinedBodyInfo *> PublicSelectorOutlines;
+  std::vector<const OutlinedBodyInfo *> FallbackOutlines;
+  std::vector<const OutlinedBodyInfo *> InternalHelperOutlines;
+  for (const OutlinedBodyInfo &Info : OutlinedBodies) {
+    if (Info.ExtraArgsAmbiguous || Info.IsSharedSelectorBody ||
+        (Info.IsFallback &&
+         !outlinedExtraArgsRenderable(*Info.F, Info.ExtraArgs,
+                                      &StorageSlots))) {
+      InternalHelperOutlines.push_back(&Info);
+    } else if (Info.IsFallback) {
+      FallbackOutlines.push_back(&Info);
+    } else {
+      PublicSelectorOutlines.push_back(&Info);
+    }
+  }
+  const OutlinedBodyInfo *PrimaryOutlinedFallback =
+      FallbackOutlines.empty() ? nullptr : FallbackOutlines.front();
+  const llvm::Function *SelectorOnlyFallback = nullptr;
+  std::vector<const llvm::Function *> DowngradedFallbackFunctions;
+  if (PrimaryOutlinedFallback == nullptr && OutlinedBodies.empty() &&
+      PublicFunctions.empty() && NonEmptySelectorFallback != nullptr) {
+    if (outlinedExtraArgsRenderable(*NonEmptySelectorFallback, {},
+                                   &StorageSlots)) {
+      SelectorOnlyFallback = NonEmptySelectorFallback;
+    } else {
+      DowngradedFallbackFunctions.push_back(NonEmptySelectorFallback);
+    }
+  }
+  const llvm::Function *PrimaryFallbackFunction =
+      PrimaryOutlinedFallback != nullptr ? PrimaryOutlinedFallback->F
+                                         : SelectorOnlyFallback;
+
+  // Every rendered entry can pull in private__* helpers, including outlined
+  // selector bodies, ambiguous outlined bodies, fallback() bodies and
+  // secondary fallback helpers.
+  std::vector<const llvm::Function *> HelperRoots = PublicFunctions;
+  for (const OutlinedBodyInfo *Info : PublicSelectorOutlines) {
+    HelperRoots.push_back(Info->F);
+  }
+  for (const OutlinedBodyInfo *Info : InternalHelperOutlines) {
+    HelperRoots.push_back(Info->F);
+  }
+  for (const llvm::Function *F : DowngradedFallbackFunctions) {
+    HelperRoots.push_back(F);
+  }
+  if (PrimaryFallbackFunction != nullptr) {
+    HelperRoots.push_back(PrimaryFallbackFunction);
+  }
+  for (std::size_t I = 1; I < FallbackOutlines.size(); ++I) {
+    HelperRoots.push_back(FallbackOutlines[I]->F);
+  }
 
   // Route B: render the private helpers first.  The emittable set decides how
   // call sites in the public entries are printed; a helper whose body cannot be
@@ -501,7 +1028,7 @@ Contract Reader::readContract(const llvm::Module &M,
   HelperRenderMap Helpers;
   std::vector<Function> HelperFunctions;
   std::set<const llvm::Function *> Emittable =
-      collectHelperCandidates(M, PublicFunctions);
+      collectHelperCandidates(M, HelperRoots);
   while (!Emittable.empty()) {
     Helpers.clear();
     for (const llvm::Function *F : Emittable) {
@@ -545,6 +1072,60 @@ Contract Reader::readContract(const llvm::Module &M,
     Result.Functions.push_back(
         readFunction(*F, &StorageSlots, &EventParamTypes, &Helpers));
   }
+  std::set<std::string> UsedNames;
+  for (const Function &Fn : Result.Functions) {
+    UsedNames.insert(Fn.Name);
+  }
+  for (const Function &Fn : HelperFunctions) {
+    UsedNames.insert(Fn.Name);
+  }
+  for (const OutlinedBodyInfo *Info : PublicSelectorOutlines) {
+    std::string Name = selectorFunctionName(*Info->Selector);
+    Name = uniqueFunctionName(Name, UsedNames);
+    Result.Functions.push_back(readOutlinedFunction(
+        *Info->F, OutlinedEntryMode::PublicSelector, Name, Info->ExtraArgs,
+        &StorageSlots, &EventParamTypes, &Helpers));
+  }
+  bool AddedFallback = false;
+  if (PrimaryOutlinedFallback != nullptr) {
+    Function RenderedFallback = readOutlinedFunction(
+        *PrimaryOutlinedFallback->F, OutlinedEntryMode::Fallback, "fallback",
+        PrimaryOutlinedFallback->ExtraArgs, &StorageSlots, &EventParamTypes,
+        &Helpers);
+    if (PrimaryOutlinedFallback->Dispatcher != nullptr &&
+        hasTruthyFunctionMetadata(*PrimaryOutlinedFallback->Dispatcher,
+                                  "notdec.solidity.nonpayable")) {
+      RenderedFallback.StateMutability = "";
+    }
+    Result.Functions.push_back(std::move(RenderedFallback));
+    AddedFallback = true;
+  } else if (SelectorOnlyFallback != nullptr) {
+    Result.Functions.push_back(readOutlinedFunction(
+        *SelectorOnlyFallback, OutlinedEntryMode::Fallback, "fallback", {},
+        &StorageSlots, &EventParamTypes, &Helpers));
+    AddedFallback = true;
+  }
+  for (std::size_t I = 1; I < FallbackOutlines.size(); ++I) {
+    std::string Name =
+        uniqueFunctionName("private__selector_outlined_body", UsedNames);
+    Result.Functions.push_back(readOutlinedFunction(
+        *FallbackOutlines[I]->F, OutlinedEntryMode::InternalHelper, Name, {},
+        &StorageSlots, &EventParamTypes, &Helpers));
+  }
+  for (const OutlinedBodyInfo *Info : InternalHelperOutlines) {
+    std::string Name =
+        uniqueFunctionName("private__selector_outlined_body", UsedNames);
+    Result.Functions.push_back(readOutlinedFunction(
+        *Info->F, OutlinedEntryMode::InternalHelper, Name, {},
+        &StorageSlots, &EventParamTypes, &Helpers));
+  }
+  for (const llvm::Function *F : DowngradedFallbackFunctions) {
+    std::string Name =
+        uniqueFunctionName("private__selector_outlined_body", UsedNames);
+    Result.Functions.push_back(readOutlinedFunction(
+        *F, OutlinedEntryMode::InternalHelper, Name, {}, &StorageSlots,
+        &EventParamTypes, &Helpers));
+  }
   for (Function &Fn : HelperFunctions) {
     Result.Functions.push_back(std::move(Fn));
   }
@@ -568,8 +1149,8 @@ Contract Reader::readContract(const llvm::Module &M,
       }
     }
   }
-  if (PublicFunctions.empty() && EmptyPayableFallback != nullptr &&
-      !MultipleEmptyPayableFallbacks) {
+  if (!AddedFallback && PublicFunctions.empty() &&
+      EmptyPayableFallback != nullptr && !MultipleEmptyPayableFallbacks) {
     Function Fallback;
     Fallback.Name = "fallback";
     Fallback.Visibility = "public payable";
@@ -784,6 +1365,161 @@ Function Reader::readFunction(const llvm::Function &F,
   return Result;
 }
 
+Function Reader::readOutlinedFunction(
+    const llvm::Function &F, OutlinedEntryMode Mode, llvm::StringRef Name,
+    const std::vector<const llvm::Value *> &ExtraArgValues,
+    const StorageSlotMap *StorageSlots,
+    const EventParamTypeMap *EventParamTypes,
+    const HelperRenderMap *Helpers) {
+  Function Result;
+  Result.Name = Name.str();
+  constexpr unsigned kRuntimeArgs = 4;
+  std::vector<std::string> ArgumentNames(F.arg_size());
+  ParameterTypeMap ParameterTypes;
+  auto NameIsTaken = [&](const std::string &Candidate) {
+    if (StorageSlots != nullptr) {
+      for (const auto &Entry : *StorageSlots) {
+        if (Entry.second.Name == Candidate) {
+          return true;
+        }
+      }
+    }
+    if (ParameterTypes.count(Candidate) != 0) {
+      return true;
+    }
+    for (const std::string &Used : ArgumentNames) {
+      if (!Used.empty() && Used == Candidate) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto AssignEntryExtraArgNames = [&]() {
+    for (unsigned I = kRuntimeArgs; I < F.arg_size(); ++I) {
+      const llvm::Argument *Arg = F.getArg(I);
+      if (Arg == nullptr || !Arg->getType()->isIntegerTy(256)) {
+        continue;
+      }
+      const std::string BaseName = "arg" + std::to_string(I - kRuntimeArgs);
+      std::string LocalName = BaseName;
+      unsigned Suffix = 1;
+      while (NameIsTaken(LocalName)) {
+        LocalName = BaseName + "_" + std::to_string(Suffix++);
+      }
+      ArgumentNames[I] = LocalName;
+      ParameterTypes.emplace(LocalName, "uint256");
+    }
+  };
+
+  if (Mode == OutlinedEntryMode::InternalHelper) {
+    Result.Kind = FunctionKind::Function;
+    Result.Visibility = "internal";
+    for (unsigned I = kRuntimeArgs; I < F.arg_size(); ++I) {
+      const llvm::Argument *Arg = F.getArg(I);
+      if (Arg == nullptr || !Arg->getType()->isIntegerTy(256)) {
+        continue;
+      }
+      std::string ParamName = "arg" + std::to_string(I - kRuntimeArgs);
+      ArgumentNames[I] = ParamName;
+      Result.Parameters.push_back(
+          Parameter{TypeRef{"uint256"}, ParamName, /*DataLocation=*/"", false});
+      ParameterTypes.emplace(ParamName, "uint256");
+    }
+    Result.Returns = readReturns(F);
+  } else if (Mode == OutlinedEntryMode::Fallback) {
+    Result.Kind = FunctionKind::Fallback;
+    Result.Visibility = "external";
+    // fallback() may only be payable or nonpayable; the payability pass leaves
+    // notdec.solidity.nonpayable on the entry when a callvalue guard existed.
+    Result.StateMutability =
+        hasTruthyFunctionMetadata(F, "notdec.solidity.nonpayable") ? ""
+                                                                   : "payable";
+    AssignEntryExtraArgNames();
+    // Solidity 0.8 forbids arbitrary parameters/returns on fallback().
+    Result.Returns.clear();
+  } else {
+    Result.Kind = FunctionKind::Function;
+    Result.Visibility = "public";
+    AssignEntryExtraArgNames();
+    Result.Returns = readReturns(F);
+  }
+
+  std::vector<std::string> ReturnTypes;
+  ReturnTypes.reserve(Result.Returns.size());
+  for (const Parameter &Param : Result.Returns) {
+    ReturnTypes.push_back(Param.Type.Name);
+  }
+  Result.Body = readBody(F, StorageSlots, &ArgumentNames, &ParameterTypes,
+                         &ReturnTypes, EventParamTypes, Helpers);
+
+  if (Mode != OutlinedEntryMode::InternalHelper && Result.Body.has_value()) {
+    // Outlined selector bodies can capture pre-region SSA values as extra
+    // i256 formals.  Those are not Solidity parameters on public_0x... entries
+    // or fallback(); materialize the dispatcher call-site argument as a local
+    // initializer so the emitted function stays parameterless and compilable.
+    std::vector<Statement> Prelude;
+    bool FallbackHasUnrenderableUsedExtraArg = false;
+    for (unsigned I = kRuntimeArgs; I < F.arg_size(); ++I) {
+      const llvm::Argument *Arg = F.getArg(I);
+      if (Arg == nullptr || Arg->use_empty() ||
+          !Arg->getType()->isIntegerTy(256)) {
+        continue;
+      }
+      const std::string &LocalName = ArgumentNames[I];
+      if (LocalName.empty()) {
+        continue;
+      }
+      const std::size_t ExtraIndex = I - kRuntimeArgs;
+      ExprPtr Initializer;
+      if (ExtraIndex < ExtraArgValues.size()) {
+        if (std::optional<ExprPtr> Rendered =
+                detail::renderOutlinedArgumentValue(
+                    ExtraArgValues[ExtraIndex], StorageSlots, Helpers)) {
+          Initializer = std::move(*Rendered);
+        }
+      }
+      if (Initializer == nullptr) {
+        if (Mode == OutlinedEntryMode::PublicSelector) {
+          // A public selector entry can carry the extra word as a real
+          // function parameter instead of fabricating a zero initializer.
+          Result.Parameters.push_back(
+              Parameter{TypeRef{"uint256"}, LocalName, /*DataLocation=*/"",
+                        false});
+          continue;
+        }
+        // Fallback mode must never silently emit `= 0`.  readContract
+        // downgrades such candidates to InternalHelper before this point; if
+        // one still reaches here, leave the body unrecovered rather than
+        // fabricating an argument value.
+        FallbackHasUnrenderableUsedExtraArg = true;
+        break;
+      }
+      Prelude.push_back(Statement{VariableDeclarationStatement{
+          std::vector<std::optional<VariableDeclaration>>{
+              VariableDeclaration{TypeRef{"uint256"}, "", LocalName}},
+          std::move(Initializer)}});
+    }
+    if (FallbackHasUnrenderableUsedExtraArg) {
+      Result.Body = std::nullopt;
+      return Result;
+    }
+    if (!Prelude.empty()) {
+      auto InsertPos = Result.Body->Statements.begin();
+      while (InsertPos != Result.Body->Statements.end()) {
+        const auto *Comment =
+            std::get_if<CommentStatement>(&InsertPos->Node);
+        if (Comment == nullptr ||
+            !llvm::StringRef(Comment->Text).starts_with("// block_")) {
+          break;
+        }
+        ++InsertPos;
+      }
+      Result.Body->Statements.insert(InsertPos, Prelude.begin(), Prelude.end());
+    }
+  }
+  return Result;
+}
+
 Function Reader::readHelperFunction(const llvm::Function &F,
                                     const StorageSlotMap *StorageSlots,
                                     const EventParamTypeMap *EventParamTypes,
@@ -946,14 +1682,29 @@ std::vector<Parameter> Reader::readReturns(const llvm::Function &F) {
           Call->arg_size() < 3) {
         continue;
       }
+      std::optional<std::string> ReturnKind =
+          BodyBuilder::getStringMetadata(I, "notdec.solidity.abi_return");
+      if (ReturnKind.has_value() && *ReturnKind == "returndata_forward") {
+        // Forwarding an external call's returndata cannot be described by a
+        // fixed `returns (uint256, ...)` list.
+        return {};
+      }
       const auto *Len = llvm::dyn_cast<llvm::ConstantInt>(Call->getArgOperand(2));
       if (Len == nullptr || Len->getValue().ugt(UINT64_MAX)) {
-        continue;
+        // A non-constant return length conflicts with a static return list.
+        return {};
       }
       std::uint64_t Bytes = Len->getZExtValue();
       if (Bytes == 0 || Bytes % 32 != 0) {
+        if (ReturnKind.has_value() && *ReturnKind == "dynamic_candidate") {
+          return {};
+        }
         continue;
       }
+      // HType recovery conservatively tags some fixed-size multi-word buffer
+      // returns as dynamic_candidate.  A constant, 32-byte-aligned byte length
+      // is the actual IR contract and is exactly representable by static
+      // ret0..retN-1 named returns, so keep it (e.g. 0189's 5/9-word returns).
       if (StaticReturnBytes.has_value() && *StaticReturnBytes != Bytes) {
         return {};
       }

@@ -425,6 +425,21 @@ bool isTerminalStatement(const Statement &Stmt) {
                   std::is_same_v<T, RevertStatement> ||
                   std::is_same_v<T, RequireStatement>) {
       return true;
+    } else if constexpr (std::is_same_v<T, ExpressionStatement>) {
+      // __evm_return(offset, length) executes the EVM RETURN opcode inside
+      // its assembly body, so a function ending in that escape is terminal
+      // and must not get a bogus "recover remaining body" marker.
+      if (Node.Value != nullptr) {
+        if (const auto *Call = std::get_if<CallExpr>(&Node.Value->Node);
+            Call != nullptr && Call->Callee != nullptr) {
+          if (const auto *Callee =
+                  std::get_if<IdentifierExpr>(&Call->Callee->Node);
+              Callee != nullptr) {
+            return Callee->Name == "__evm_return";
+          }
+        }
+      }
+      return false;
     } else if constexpr (std::is_same_v<T, BlockStatement>) {
       return Node.Body != nullptr && !Node.Body->Statements.empty() &&
              isTerminalStatement(Node.Body->Statements.back());
@@ -749,6 +764,32 @@ bool payloadExpressionHasSideEffect(const Expression &Expr) {
 bool payloadStatementHasSideEffect(const Statement &Stmt) {
   llvm::SmallPtrSet<const Expression *, 32> Visited;
   return statementHasSideEffectImpl(Stmt, Visited);
+}
+
+// Render one SSA value from a dispatcher call site as a Solidity expression.
+// Outlined selector bodies can carry extra i256 formals; those are not ABI
+// parameters when the body is rendered as a selector entry or as fallback(),
+// so the backend materializes the callsite argument as a local initializer.
+std::optional<ExprPtr>
+renderOutlinedArgumentValue(const llvm::Value *Value,
+                            const StorageSlotMap *StorageSlots,
+                            const HelperRenderMap *Helpers) {
+  if (Value == nullptr) {
+    return std::nullopt;
+  }
+  FunctionRenderScope Scope(StorageSlots, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr, Helpers);
+  auto SavedAllocBases = currentContext().AllocBases;
+  const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+  auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+  ExprPtr Expr = valueExpr(*Value, "arg");
+  if (containsUnresolvedValue(Expr) || containsBareDynamicValue(Expr)) {
+    currentContext().AllocBases = std::move(SavedAllocBases);
+    currentContext().NextAllocBase = SavedNextAllocBase;
+    currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+    return std::nullopt;
+  }
+  return Expr;
 }
 
 } // namespace notdec::backend::solidity::detail

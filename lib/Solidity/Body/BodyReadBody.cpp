@@ -1040,13 +1040,20 @@ Block readBody(const llvm::Function &F,
                 makeStmt(ExpressionStatement{std::move(*BuiltinEscape)})));
             continue;
           }
-          if (std::optional<Statement> Return =
+          if (std::optional<std::vector<Statement>> Returns =
                   formatMultiWordReturn(*Call)) {
-            Out.push_back(addPayload(Payloads, std::move(*Return)));
+            for (Statement &Return : *Returns) {
+              Out.push_back(addPayload(Payloads, std::move(Return)));
+            }
             continue;
           }
           if (std::optional<Statement> Return =
                   formatSingleWordReturn(*Call)) {
+            Out.push_back(addPayload(Payloads, std::move(*Return)));
+            continue;
+          }
+          if (std::optional<Statement> Return =
+                  formatRawReturnEscape(*Call)) {
             Out.push_back(addPayload(Payloads, std::move(*Return)));
             continue;
           }

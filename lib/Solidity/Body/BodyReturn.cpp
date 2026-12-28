@@ -119,6 +119,18 @@ std::optional<Statement> formatSingleWordReturn(const llvm::CallBase &Call) {
       Call.arg_size() < 3) {
     return std::nullopt;
   }
+  const std::vector<std::string> *ReturnTypes = currentContext().ReturnTypes;
+  if (ReturnTypes != nullptr && ReturnTypes->empty()) {
+    // A static `return expr;` is only valid when the function itself declared
+    // a return value.  Functions whose return shape is dynamic/forwarded (or a
+    // fallback entry) keep the low-level __evm_return escape instead.
+    return std::nullopt;
+  }
+  std::optional<std::string> ReturnKind =
+      getStringMetadata(Call, "notdec.solidity.abi_return");
+  if (ReturnKind.has_value() && *ReturnKind == "returndata_forward") {
+    return std::nullopt;
+  }
   std::optional<llvm::APInt> ReturnOffset =
       constantIntValue(Call.getArgOperand(1));
   std::optional<llvm::APInt> ReturnLength =
@@ -170,12 +182,22 @@ std::optional<Statement> formatSingleWordReturn(const llvm::CallBase &Call) {
 
 
 // Multiple ABI return words: a complete set of stores at 0, 32, ... maps back
-// to the declared ret0..retN-1 order.  A partial buffer keeps the previous
-// behavior (no return statement) instead of guessing.
-std::optional<Statement> formatMultiWordReturn(const llvm::CallBase &Call) {
+// to the declared ret0..retN-1 order.  Small tuples stay a single return
+// expression so existing output is unchanged.  Larger tuples switch to named
+// return variables (`ret0 = ...; ret1 = ...;`) followed by an explicit return
+// of those variables, keeping solc's stack usage flat while still making
+// early-exit branches terminal; a partial buffer falls through to the
+// __evm_return escape instead of silently dropping the return.
+std::optional<std::vector<Statement>>
+formatMultiWordReturn(const llvm::CallBase &Call) {
   const llvm::Function *Callee = Call.getCalledFunction();
   if (Callee == nullptr || Callee->getName() != "evm_return" ||
       Call.arg_size() < 3) {
+    return std::nullopt;
+  }
+  std::optional<std::string> ReturnKind =
+      getStringMetadata(Call, "notdec.solidity.abi_return");
+  if (ReturnKind.has_value() && *ReturnKind == "returndata_forward") {
     return std::nullopt;
   }
   std::optional<llvm::APInt> ReturnLength =
@@ -188,10 +210,21 @@ std::optional<Statement> formatMultiWordReturn(const llvm::CallBase &Call) {
     return std::nullopt;
   }
   unsigned Count = static_cast<unsigned>(Bytes / 32);
-  // Deeper tuples can exceed solc's stack limit in a plain (non-viaIR)
-  // compile, so keep the previous behavior for them instead of emitting a
-  // function that no longer compiles.
-  if (Count > 4) {
+  const std::vector<std::string> *ReturnTypes = currentContext().ReturnTypes;
+  if (ReturnTypes != nullptr && ReturnTypes->size() != Count) {
+    // The function signature must declare exactly the returned words; both
+    // fewer and extra declared values would make the tuple return mismatch the
+    // ABI buffer, so keep the low-level escape instead.
+    return std::nullopt;
+  }
+  if (Count > 4 && ReturnTypes == nullptr) {
+    // Named retI variables only exist when the signature declared returns.
+    // Small tuples keep emitting a direct return expression for callers that
+    // did not record ReturnTypes.
+    return std::nullopt;
+  }
+  constexpr unsigned kMaxReturnWords = 64;
+  if (Count > kMaxReturnWords) {
     return std::nullopt;
   }
 
@@ -249,10 +282,96 @@ std::optional<Statement> formatMultiWordReturn(const llvm::CallBase &Call) {
   }
   std::vector<ExprPtr> Values;
   Values.reserve(Count);
+  auto SavedAllocBases = currentContext().AllocBases;
+  const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+  auto SavedIntrinsicUses = currentContext().IntrinsicUses;
   for (const llvm::Value *Value : Stored) {
     Values.push_back(wordReturnExpr(valueExpr(*Value), *Value));
   }
-  return makeStmt(ReturnStatement{makeExpr(TupleExpr{std::move(Values)})});
+  if (Count <= 4) {
+    return std::vector<Statement>{makeStmt(
+        ReturnStatement{makeExpr(TupleExpr{std::move(Values)})})};
+  }
+  for (const ExprPtr &Value : Values) {
+    if (containsUnresolvedValue(Value) ||
+        containsBareDynamicValue(Value)) {
+      // Larger named returns are only a win while every word is recovered;
+      // an unresolved word falls through to the low-level return escape so it
+      // neither emits TODO placeholders nor silently drops the return.
+      currentContext().AllocBases = std::move(SavedAllocBases);
+      currentContext().NextAllocBase = SavedNextAllocBase;
+      currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+      return std::nullopt;
+    }
+  }
+  std::vector<Statement> Statements;
+  Statements.reserve(Count + 1);
+  for (unsigned I = 0; I < Count; ++I) {
+    Statements.push_back(makeStmt(ExpressionStatement{makeExpr(
+        AssignmentExpr{makeExpr(IdentifierExpr{"ret" + std::to_string(I)}),
+                       "=", std::move(Values[I])})}));
+  }
+  std::vector<ExprPtr> ReturnValues;
+  ReturnValues.reserve(Count);
+  for (unsigned I = 0; I < Count; ++I) {
+    ReturnValues.push_back(
+        makeExpr(IdentifierExpr{"ret" + std::to_string(I)}));
+  }
+  Statements.push_back(makeStmt(ReturnStatement{
+      makeExpr(TupleExpr{std::move(ReturnValues)})}));
+  return Statements;
+}
+
+
+// Last-resort return escape for every evm_return that the high-level word
+// formatters could not represent: dynamic lengths, returndata forwarding,
+// partial static buffers, or returns in functions without a static signature.
+// Empty-length returns become plain `return;` in void functions and keep
+// `__evm_return(0, 0)` when the function declared return values.
+std::optional<Statement> formatRawReturnEscape(const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr || Callee->getName() != "evm_return" ||
+      Call.arg_size() < 3) {
+    return std::nullopt;
+  }
+  std::optional<std::string> ReturnKind =
+      getStringMetadata(Call, "notdec.solidity.abi_return");
+  std::optional<llvm::APInt> ReturnLength =
+      constantIntValue(Call.getArgOperand(2));
+  const bool IsEmptyReturn =
+      (ReturnLength.has_value() && ReturnLength->isZero()) ||
+      (ReturnKind.has_value() && *ReturnKind == "empty");
+  if (IsEmptyReturn) {
+    const std::vector<std::string> *ReturnTypes = currentContext().ReturnTypes;
+    if (ReturnTypes == nullptr || ReturnTypes->empty()) {
+      return makeStmt(ReturnStatement{nullptr});
+    }
+    recordIntrinsicUse("__evm_return");
+    return makeStmt(ExpressionStatement{makeExpr(CallExpr{
+        makeExpr(IdentifierExpr{"__evm_return"}),
+        {makeExpr(LiteralExpr{"0", ""}), makeExpr(LiteralExpr{"0", ""})},
+        {}})});
+  }
+  auto SavedAllocBases = currentContext().AllocBases;
+  const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+  auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+  ExprPtr Offset = wordOperandExpr(valueExpr(*Call.getArgOperand(1)),
+                                   *Call.getArgOperand(1));
+  ExprPtr Length = wordOperandExpr(valueExpr(*Call.getArgOperand(2)),
+                                   *Call.getArgOperand(2));
+  if (containsUnresolvedValue(Offset) || containsBareDynamicValue(Offset) ||
+      containsUnresolvedValue(Length) || containsBareDynamicValue(Length)) {
+    // Do not emit an unresolved placeholder into the compile ratchet; the
+    // pre-existing drop behavior is safer until type recovery names operands.
+    currentContext().AllocBases = std::move(SavedAllocBases);
+    currentContext().NextAllocBase = SavedNextAllocBase;
+    currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+    return std::nullopt;
+  }
+  recordIntrinsicUse("__evm_return");
+  return makeStmt(ExpressionStatement{makeExpr(CallExpr{
+      makeExpr(IdentifierExpr{"__evm_return"}),
+      {std::move(Offset), std::move(Length)}, {}})});
 }
 
 } // namespace notdec::backend::solidity::detail

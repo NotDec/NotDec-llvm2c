@@ -307,7 +307,13 @@ const llvm::Value *findReturnBufferStoreBefore(const llvm::CallBase &Call,
                                                const llvm::Value *BaseInt,
                                                std::uint64_t BufferOffset);
 std::optional<Statement> formatSingleWordReturn(const llvm::CallBase &Call);
-std::optional<Statement> formatMultiWordReturn(const llvm::CallBase &Call);
+std::optional<std::vector<Statement>>
+formatMultiWordReturn(const llvm::CallBase &Call);
+std::optional<Statement> formatRawReturnEscape(const llvm::CallBase &Call);
+std::optional<ExprPtr>
+renderOutlinedArgumentValue(const llvm::Value *Value,
+                            const StorageSlotMap *StorageSlots,
+                            const HelperRenderMap *Helpers);
 std::optional<Statement>
 formatPackedStorageStore(const llvm::CallBase &Call);
 std::optional<Statement>

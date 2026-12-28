@@ -2,6 +2,7 @@
 #define NOTDEC_BACKENDS_SOLIDITY_READER_H
 
 #include <set>
+#include <vector>
 
 #include <llvm/IR/Module.h>
 
@@ -37,6 +38,13 @@ private:
                                const StorageSlotMap *StorageSlots,
                                const EventParamTypeMap *EventParamTypes,
                                const HelperRenderMap *Helpers = nullptr);
+  enum class OutlinedEntryMode { PublicSelector, Fallback, InternalHelper };
+  static Function readOutlinedFunction(
+      const llvm::Function &F, OutlinedEntryMode Mode, llvm::StringRef Name,
+      const std::vector<const llvm::Value *> &ExtraArgValues,
+      const StorageSlotMap *StorageSlots,
+      const EventParamTypeMap *EventParamTypes,
+      const HelperRenderMap *Helpers = nullptr);
   static Function readHelperFunction(const llvm::Function &F,
                                      const StorageSlotMap *StorageSlots,
                                      const EventParamTypeMap *EventParamTypes,
