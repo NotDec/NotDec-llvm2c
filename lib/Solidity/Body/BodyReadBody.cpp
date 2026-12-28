@@ -1576,6 +1576,57 @@ void packAllocLocalsIntoFrame(Block &Body,
   if (Packed.size() < 3) {
     return;
   }
+  std::map<std::pair<const Block *, std::size_t>, std::size_t> StmtOrder;
+  std::size_t NextOrder = 0;
+  auto AssignStmtOrder = [&](auto &Self, Block &B) -> void {
+    for (std::size_t I = 0; I < B.Statements.size(); ++I) {
+      StmtOrder[{&B, I}] = NextOrder++;
+      auto Visit = [&](Block &Child) { Self(Self, Child); };
+      forEachChildBlock(B.Statements[I], Visit);
+    }
+  };
+  AssignStmtOrder(AssignStmtOrder, Body);
+  std::map<std::string, std::pair<std::size_t, std::size_t>> LiveRanges;
+  for (const std::string &Name : Packed) {
+    std::size_t Lo = StmtOrder.size();
+    std::size_t Hi = 0;
+    auto Extend = [&](const BranchScopeNarrowing::PathEntry &Entry) {
+      auto It = StmtOrder.find({Entry.Owner, Entry.Index});
+      if (It == StmtOrder.end()) {
+        return;
+      }
+      Lo = std::min(Lo, It->second);
+      Hi = std::max(Hi, It->second);
+    };
+    for (const auto &D : State.Decls[Name]) {
+      if (!D.Path.empty()) {
+        Extend(D.Path.back());
+      }
+    }
+    if (auto It = State.Occurrences.find(Name);
+        It != State.Occurrences.end()) {
+      for (const auto &Ref : It->second) {
+        if (!Ref.empty()) {
+          Extend(Ref.back());
+        }
+      }
+    }
+    LiveRanges[Name] = {Lo, Hi};
+  }
+  std::size_t PeakOverlap = 0;
+  for (const auto &[Name, Range] : LiveRanges) {
+    std::size_t Active = 0;
+    for (const auto &[Other, OtherRange] : LiveRanges) {
+      if (OtherRange.first <= Range.first &&
+          Range.first <= OtherRange.second) {
+        ++Active;
+      }
+    }
+    PeakOverlap = std::max(PeakOverlap, Active);
+  }
+  if (PeakOverlap < 3) {
+    return;
+  }
   std::string FrameName = "__mem";
   for (unsigned I = 0;; ++I) {
     if (I > 0) {
