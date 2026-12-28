@@ -119,8 +119,7 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
       ExprPtr Left = valueExpr(*Cmp->getOperand(0));
       ExprPtr Right = valueExpr(*Cmp->getOperand(1));
       if (needsWordOperandCast(*Operator)) {
-        if (Cmp->isSigned() &&
-            (isSignedIntegerExpr(Left) || isSignedIntegerExpr(Right))) {
+        if (Cmp->isSigned()) {
           Left = signedWordExpr(std::move(Left), *Cmp->getOperand(0),
                                 /*KeepPlainDecimalLiteral=*/true);
           Right = signedWordExpr(std::move(Right), *Cmp->getOperand(1),
@@ -224,10 +223,23 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
     }
   }
   if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
     if (std::optional<ExprPtr> StorageExpr = storageHelperExpr(*Call)) {
       return *StorageExpr;
     }
-    const llvm::Function *Callee = Call->getCalledFunction();
+    // A storage reference helper evaluated directly as a word (outside
+    // load/store/packed/field) is a raw slot address, not a loaded value.
+    // Nested mapping/array results fail storageHelperExpr() above because the
+    // declared container shape is not indexable; recover the recursive slot
+    // address instead of leaving an unresolved placeholder.
+    if (Callee != nullptr &&
+        (Callee->getName() == "evm.storage.map.value" ||
+         Callee->getName() == "evm.storage.dynamic_array.elem" ||
+         Callee->getName() == "evm.storage.static_array.elem")) {
+      if (std::optional<ExprPtr> Addr = storageSlotAddressExpr(*Call)) {
+        return *Addr;
+      }
+    }
     // A storage read whose slot the contract-level recovery could not name is
     // still a real slot word read; keep it representable through the prelude
     // instead of collapsing it to an unresolved placeholder.  Named slots were
