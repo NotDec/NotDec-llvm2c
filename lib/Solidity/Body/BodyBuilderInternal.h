@@ -207,6 +207,7 @@ bool isMultiWordStructType(const llvm::Type *Type);
 std::optional<ExprPtr> renderedHelperCallExpr(const llvm::CallBase &Call);
 const StorageSlotInfo *storageSlotInfoForValue(const llvm::Value &V);
 const StorageSlotInfo *storageSlotInfoForRef(const llvm::Value &V);
+std::shared_ptr<StorageTypeShape> storageShapeForRef(const llvm::Value &V);
 StorageContainerShape storageContainerShapeForRef(const llvm::Value &V);
 bool rendersAsContainerStateVariable(const ExprPtr &Expr);
 std::optional<ExprPtr> storageSlotAddressExpr(const llvm::Value &V);

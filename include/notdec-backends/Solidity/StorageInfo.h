@@ -3,10 +3,34 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace notdec::backend::solidity {
+
+// Recursive storage container shape recovered from StorageDecl.  A mapping
+// keeps its value shape, and an array keeps its element shape, so nested
+// mapping/array declarations and the body builder's indexed expressions can
+// both be derived from the same description.
+enum class StorageTypeKind {
+  Scalar,
+  Mapping,
+  DynamicArray,
+  StaticArray,
+};
+
+struct StorageTypeShape {
+  StorageTypeKind Kind = StorageTypeKind::Scalar;
+  // Mapping value shape or array element shape; null for scalars.
+  std::shared_ptr<StorageTypeShape> ValueShape;
+
+  bool isMapping() const { return Kind == StorageTypeKind::Mapping; }
+  bool isArray() const {
+    return Kind == StorageTypeKind::DynamicArray ||
+           Kind == StorageTypeKind::StaticArray;
+  }
+};
 
 // Minimal contract-level storage slot information used by the Solidity body
 // builder to turn evm.storage.* helper results back into readable expressions.
@@ -14,6 +38,7 @@ struct StorageSlotInfo {
   std::string Name;
   bool IsMapping = false;
   bool IsArray = false;
+  std::shared_ptr<StorageTypeShape> Shape;
 };
 
 // Top-level storage slot number -> generated Solidity state variable.

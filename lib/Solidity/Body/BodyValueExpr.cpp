@@ -225,13 +225,22 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
   if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&V)) {
     const llvm::Function *Callee = Call->getCalledFunction();
     if (std::optional<ExprPtr> StorageExpr = storageHelperExpr(*Call)) {
-      return *StorageExpr;
+      if (!rendersAsContainerStateVariable(*StorageExpr)) {
+        return *StorageExpr;
+      }
+      // Nested mapping/array accesses such as `slot_1[k1]` still denote a
+      // container and cannot be used as a word in arithmetic, returns, or
+      // events.  Recover the recursive slot address; if that is unavailable,
+      // fall through to the normal fallback instead of emitting a container.
+      if (std::optional<ExprPtr> Addr = storageSlotAddressExpr(*Call)) {
+        return *Addr;
+      }
     }
     // A storage reference helper evaluated directly as a word (outside
     // load/store/packed/field) is a raw slot address, not a loaded value.
-    // Nested mapping/array results fail storageHelperExpr() above because the
-    // declared container shape is not indexable; recover the recursive slot
-    // address instead of leaving an unresolved placeholder.
+    // This also covers helpers that storageHelperExpr() declines to render;
+    // recover the recursive slot address instead of leaving an unresolved
+    // placeholder.
     if (Callee != nullptr &&
         (Callee->getName() == "evm.storage.map.value" ||
          Callee->getName() == "evm.storage.dynamic_array.elem" ||

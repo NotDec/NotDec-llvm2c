@@ -37,6 +37,7 @@ private:
   static Function readFunction(const llvm::Function &F,
                                const StorageSlotMap *StorageSlots,
                                const EventParamTypeMap *EventParamTypes,
+                               const ::notdec::llvm2c::HTypeResult *HT,
                                const HelperRenderMap *Helpers = nullptr);
   enum class OutlinedEntryMode { PublicSelector, Fallback, InternalHelper };
   static Function readOutlinedFunction(

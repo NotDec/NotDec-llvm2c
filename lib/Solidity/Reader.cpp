@@ -18,6 +18,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Metadata.h>
+#include <llvm/Support/Casting.h>
 
 namespace notdec::backend::solidity {
 
@@ -43,6 +44,150 @@ std::optional<llvm::APInt> constantIntToPtrValue(const llvm::Value *V) {
 }
 
 bool isAbiBoolWord(const llvm::Value *V);
+
+// An anonymous selector entry can consume ABI head words without any
+// calldata.index-annotated *direct* load (e.g. when the word only reaches a
+// private decoder helper).  Those entries keep their parameterless signature.
+struct UnnamedEntryAbiInfo {
+  std::set<unsigned> UsedIndices;
+  std::set<unsigned> DynamicLengthIndices;
+  std::map<unsigned, std::vector<const llvm::Instruction *>> IndexInstructions;
+  std::map<unsigned, std::vector<const llvm::Instruction *>> LengthInstructions;
+};
+
+void collectUnnamedEntryAbiInfo(const llvm::Function &F,
+                                UnnamedEntryAbiInfo &Info) {
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      if (std::optional<std::string> Text = BodyBuilder::getStringMetadata(
+              I, "notdec.solidity.calldata.index")) {
+        if (std::optional<unsigned> Index = detail::parseUnsignedDecimal(*Text)) {
+          Info.UsedIndices.insert(*Index);
+          Info.IndexInstructions[*Index].push_back(&I);
+        }
+      }
+      if (std::optional<std::string> Text = BodyBuilder::getStringMetadata(
+              I, "notdec.solidity.calldata.length")) {
+        if (std::optional<unsigned> Index = detail::parseUnsignedDecimal(*Text)) {
+          Info.DynamicLengthIndices.insert(*Index);
+          Info.LengthInstructions[*Index].push_back(&I);
+        }
+      }
+    }
+  }
+}
+
+// A dynamic-length parameter may only be declared `bytes calldata` when every
+// ABI-head use stays on the raw calldata load path.  BodyMemory's
+// annotatedAbiArgumentExpr() skips parameters whose recovered type is not
+// word-like (isWordLikeParameter returns false for bytes), so a load keeps its
+// existing uint256 __evm_calldataload fallback and cannot conflict with
+// word-typed arithmetic.  A non-load use has no raw fallback, so it must keep
+// the parameter as uint256 instead.
+bool canDeclareDynamicBytesParameter(const UnnamedEntryAbiInfo &Info,
+                                     unsigned Index) {
+  auto LengthIt = Info.LengthInstructions.find(Index);
+  if (LengthIt == Info.LengthInstructions.end() || LengthIt->second.empty()) {
+    return false;
+  }
+  for (const llvm::Instruction *Inst : LengthIt->second) {
+    if (!llvm::isa<llvm::LoadInst>(Inst)) {
+      return false;
+    }
+  }
+  auto IndexIt = Info.IndexInstructions.find(Index);
+  if (IndexIt == Info.IndexInstructions.end() || IndexIt->second.empty()) {
+    return false;
+  }
+  for (const llvm::Instruction *Inst : IndexIt->second) {
+    if (!llvm::isa<llvm::LoadInst>(Inst) ||
+        !BodyBuilder::getStringMetadata(
+             *Inst, "notdec.solidity.calldata.raw").has_value()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Recovered scalar types are used inside word arithmetic throughout the body.
+// Only a full unsigned word is guaranteed to type-check against every use;
+// bool/address/narrow integer guesses would force casts at arbitrary sites and
+// can make solc reject the generated function, so recover conservatively.
+std::string conservativeUnnamedScalarType(const notdec::ast::HType *Ty) {
+  if (Ty == nullptr) {
+    return "uint256";
+  }
+  Ty = Ty->getCanonicalType();
+  if (const auto *Int = llvm::dyn_cast<notdec::ast::IntegerType>(Ty)) {
+    if (!Int->isSigned() && Int->getBitSize() == 256) {
+      return "uint256";
+    }
+  }
+  return "uint256";
+}
+
+void recoverUnnamedEntryParameters(
+    const llvm::Function &F,
+    const ::notdec::llvm2c::HTypeResult *HT,
+    const StorageSlotMap *StorageSlots, Function &Result) {
+  if (!Result.Parameters.empty()) {
+    return;
+  }
+  if (!llvm::StringRef(Result.Name).starts_with("public_0x")) {
+    return;
+  }
+  UnnamedEntryAbiInfo Info;
+  collectUnnamedEntryAbiInfo(F, Info);
+  if (Info.UsedIndices.empty()) {
+    return;
+  }
+  const unsigned MaxIndex = *Info.UsedIndices.rbegin();
+  if (MaxIndex >= 12) {
+    return;
+  }
+  auto NameIsTaken = [&](const std::string &Candidate) {
+    if (StorageSlots != nullptr) {
+      for (const auto &Entry : *StorageSlots) {
+        if (Entry.second.Name == Candidate) {
+          return true;
+        }
+      }
+    }
+    for (const Parameter &Param : Result.Parameters) {
+      if (Param.Name == Candidate) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (unsigned Index = 0; Index <= MaxIndex; ++Index) {
+    std::string Type = "uint256";
+    std::string DataLocation;
+    if (Info.DynamicLengthIndices.count(Index) != 0 &&
+        canDeclareDynamicBytesParameter(Info, Index)) {
+      Type = "bytes";
+      DataLocation = "calldata";
+    } else if (HT != nullptr) {
+      auto It = Info.IndexInstructions.find(Index);
+      if (It != Info.IndexInstructions.end()) {
+        for (const llvm::Instruction *Inst : It->second) {
+          const notdec::ast::HType *Ty = HT->getDefaultValueType(
+              getExtValuePtr(const_cast<llvm::Instruction *>(Inst), nullptr));
+          Type = conservativeUnnamedScalarType(Ty);
+          break;
+        }
+      }
+    }
+    const std::string BaseName = "arg" + std::to_string(Index);
+    std::string Name = BaseName;
+    unsigned Suffix = 1;
+    while (NameIsTaken(Name)) {
+      Name = BaseName + "_" + std::to_string(Suffix++);
+    }
+    Result.Parameters.push_back(
+        Parameter{TypeRef{Type}, Name, DataLocation, false});
+  }
+}
 
 bool isEvmCallerValue(const llvm::Value *V) {
   const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(V);
@@ -1070,7 +1215,7 @@ Contract Reader::readContract(const llvm::Module &M,
 
   for (const llvm::Function *F : PublicFunctions) {
     Result.Functions.push_back(
-        readFunction(*F, &StorageSlots, &EventParamTypes, &Helpers));
+        readFunction(*F, &StorageSlots, &EventParamTypes, HT, &Helpers));
   }
   std::set<std::string> UsedNames;
   for (const Function &Fn : Result.Functions) {
@@ -1287,12 +1432,17 @@ void Reader::readStateVariables(const ::notdec::llvm2c::HTypeResult &HT,
     StateVariable Var;
     Var.Type = TypeRef{TypePrinter::formatStateVariableType(Field.Type)};
     Var.Name = UniqueName;
-    Var.Visibility = "public";
+    Var.Visibility =
+        TypePrinter::supportsPublicGetter(Field.Type) ? "public" : "internal";
     if (std::optional<std::uint64_t> Slot =
             parseStorageSlotName(Field.Name)) {
+      std::shared_ptr<StorageTypeShape> Shape =
+          TypePrinter::buildStorageTypeShape(Field.Type);
       StorageSlots[*Slot] =
-          StorageSlotInfo{UniqueName, TypePrinter::isMappingType(Field.Type),
-                          TypePrinter::isArrayType(Field.Type)};
+          StorageSlotInfo{UniqueName,
+                          Shape != nullptr && Shape->isMapping(),
+                          Shape != nullptr && Shape->isArray(),
+                          std::move(Shape)};
     }
     Result.StateVariables.push_back(std::move(Var));
     ++Index;
@@ -1308,6 +1458,7 @@ bool Reader::isPublicEntryFunction(const llvm::Function &F) {
 Function Reader::readFunction(const llvm::Function &F,
                                const StorageSlotMap *StorageSlots,
                                const EventParamTypeMap *EventParamTypes,
+                               const ::notdec::llvm2c::HTypeResult *HT,
                                const HelperRenderMap *Helpers) {
   Function Result;
   applyFunctionNameAndParams(F.getName(), Result);
@@ -1333,6 +1484,14 @@ Function Reader::readFunction(const llvm::Function &F,
           Parameter{TypeRef{"uint256"}, Name, /*DataLocation=*/"", false});
     }
     ArgumentNames[kRuntimeArgs + I] = std::move(Name);
+  }
+
+  // Only entries whose selector spelling carried no ABI parameter list are
+  // recovered here.  Outlined selector bodies already exposed their extra
+  // trailing formals above (so Result.Parameters is non-empty) and are left
+  // alone to avoid a parameter/name conflict.
+  if (Result.Parameters.empty()) {
+    recoverUnnamedEntryParameters(F, HT, StorageSlots, Result);
   }
 
   // Expose ABI parameters to the backend at index kRuntimeArgs + i as well.

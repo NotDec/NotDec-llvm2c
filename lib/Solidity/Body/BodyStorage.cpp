@@ -32,33 +32,104 @@ const StorageSlotInfo *storageSlotInfoForRef(const llvm::Value &V) {
 }
 
 
-StorageContainerShape storageContainerShapeForRef(const llvm::Value &V) {
+std::shared_ptr<StorageTypeShape> storageShapeForRef(const llvm::Value &V) {
+  if (currentContext().StorageSlots == nullptr) {
+    return nullptr;
+  }
   const auto *Call = llvm::dyn_cast<llvm::CallBase>(&V);
   const llvm::Function *Callee =
       Call == nullptr ? nullptr : Call->getCalledFunction();
   if (Callee == nullptr) {
-    return {};
+    return nullptr;
   }
   llvm::StringRef Name = Callee->getName();
   if ((Name == "evm.storage.slot" || Name == "evm_sload") &&
       Call->arg_size() >= 1) {
     if (const StorageSlotInfo *Info =
             storageSlotInfoForValue(*Call->getArgOperand(0))) {
-      return {Info->IsMapping, Info->IsArray};
+      return Info->Shape;
     }
-    return {};
+    return nullptr;
   }
-  // Nested map.value / array.elem results are not necessarily indexable by the
-  // declaration we emitted (mapping values are often flattened to uint256 by
-  // TypePrinter).  Only a direct slot carries reliable container shape.
-  return {};
+  if (Name == "evm.storage.map.value" && Call->arg_size() >= 2) {
+    std::shared_ptr<StorageTypeShape> Base =
+        storageShapeForRef(*Call->getArgOperand(0));
+    if (Base != nullptr && Base->isMapping()) {
+      return Base->ValueShape;
+    }
+    return nullptr;
+  }
+  if ((Name == "evm.storage.dynamic_array.elem" ||
+       Name == "evm.storage.static_array.elem") &&
+      Call->arg_size() >= 2) {
+    std::shared_ptr<StorageTypeShape> Base =
+        storageShapeForRef(*Call->getArgOperand(0));
+    if (Base != nullptr && Base->isArray()) {
+      return Base->ValueShape;
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
+
+StorageContainerShape storageContainerShapeForRef(const llvm::Value &V) {
+  StorageContainerShape Shape;
+  std::shared_ptr<StorageTypeShape> StorageShape = storageShapeForRef(V);
+  if (StorageShape != nullptr) {
+    Shape.IsMapping = StorageShape->isMapping();
+    Shape.IsArray = StorageShape->isArray();
+  }
+  return Shape;
 }
 
 
 // A recovered expression that is exactly a container-typed state variable
 // (mapping/array) cannot be used as a word.  The unknown-shape fallbacks below
 // keep the base expression readable, so they have to reject that case.
+namespace {
+
+// Resolve the recovered storage shape of a rendered state-variable expression.
+// This keeps the "container cannot be used as a word" guard effective for
+// intermediate accesses such as `slot_1[k1]` whose value shape is still a
+// mapping or array, not only for a bare state-variable identifier.
+const StorageTypeShape *storageShapeForExprImpl(const ExprPtr &Expr,
+                                                unsigned Depth) {
+  if (Expr == nullptr || Depth > 16 ||
+      currentContext().StorageSlots == nullptr) {
+    return nullptr;
+  }
+  if (const auto *Identifier = std::get_if<IdentifierExpr>(&Expr->Node)) {
+    for (const auto &Entry : *currentContext().StorageSlots) {
+      if (Entry.second.Name == Identifier->Name) {
+        return Entry.second.Shape.get();
+      }
+    }
+    return nullptr;
+  }
+  if (const auto *Index = std::get_if<IndexAccessExpr>(&Expr->Node)) {
+    const StorageTypeShape *Base =
+        storageShapeForExprImpl(Index->Base, Depth + 1);
+    if (Base == nullptr) {
+      return nullptr;
+    }
+    if (Base->isMapping() || Base->isArray()) {
+      return Base->ValueShape.get();
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
+} // namespace
+
+
 bool rendersAsContainerStateVariable(const ExprPtr &Expr) {
+  const StorageTypeShape *Shape = storageShapeForExprImpl(Expr, 0);
+  if (Shape != nullptr) {
+    return Shape->isMapping() || Shape->isArray();
+  }
+  // Compatibility fallback for a slot description created without Shape.
   const auto *Identifier = std::get_if<IdentifierExpr>(&Expr->Node);
   if (Identifier == nullptr || currentContext().StorageSlots == nullptr) {
     return false;
@@ -290,8 +361,14 @@ std::optional<ExprPtr> storageHelperExpr(const llvm::CallBase &Call) {
         return makeExpr(MemberAccessExpr{*Base, "length"});
       }
       // A whole mapping slot has no word-valued Solidity expression; only an
-      // indexed access (evm.storage.map.value) can express it.
+      // indexed access (evm.storage.map.value) can express it.  If an
+      // intermediate container access still reaches a load, keep every key by
+      // falling back to its recursive slot address.
       if (Shape.IsMapping || rendersAsContainerStateVariable(*Base)) {
+        if (std::optional<ExprPtr> Load =
+                makeEvmSloadExpr(*Call.getArgOperand(0))) {
+          return *Load;
+        }
         return std::nullopt;
       }
       return *Base;
@@ -541,6 +618,7 @@ formatPackedStorageStore(const llvm::CallBase &Call) {
     if (std::optional<ExprPtr> LValue = storageHelperExpr(*RefCall);
         LValue.has_value() &&
         std::get_if<IndexAccessExpr>(&(*LValue)->Node) != nullptr &&
+        !rendersAsContainerStateVariable(*LValue) &&
         !containsUnresolvedValue(*LValue) &&
         !containsBareDynamicValue(*LValue)) {
       ExprPtr Left = *LValue;
@@ -592,6 +670,7 @@ formatStorageStore(const llvm::CallBase &Call) {
       if (std::optional<ExprPtr> LValue = storageHelperExpr(*RefCall);
           LValue.has_value()) {
         if (std::get_if<IndexAccessExpr>(&(*LValue)->Node) != nullptr &&
+            !rendersAsContainerStateVariable(*LValue) &&
             !containsUnresolvedValue(*LValue) &&
             !containsBareDynamicValue(*LValue)) {
           ExprPtr Value = wordOperandExpr(valueExpr(*Call.getArgOperand(1)),
