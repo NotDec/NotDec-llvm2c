@@ -6,9 +6,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <llvm/ADT/StringRef.h>
@@ -1606,6 +1610,602 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
 
 } // namespace
 
+namespace {
+
+// Three-level state-mutability lattice used for the conservative read-only
+// analysis: Pure (0) < View (1) < NonPayable (2).  A function whose body
+// touches state or the environment is raised to the corresponding level, and
+// callers inherit the maximum mutability of the helpers they call.
+enum class StateMutabilityLevel {
+  Pure = 0,
+  View = 1,
+  NonPayable = 2,
+};
+
+StateMutabilityLevel maxStateMutability(StateMutabilityLevel LHS,
+                                        StateMutabilityLevel RHS) {
+  return static_cast<int>(LHS) >= static_cast<int>(RHS) ? LHS : RHS;
+}
+
+StateMutabilityLevel mutabilityFromModifier(llvm::StringRef Modifier) {
+  if (Modifier == "pure") {
+    return StateMutabilityLevel::Pure;
+  }
+  if (Modifier == "view") {
+    return StateMutabilityLevel::View;
+  }
+  return StateMutabilityLevel::NonPayable;
+}
+
+std::string modifierFromStateMutability(StateMutabilityLevel Level) {
+  switch (Level) {
+  case StateMutabilityLevel::Pure:
+    return "pure";
+  case StateMutabilityLevel::View:
+    return "view";
+  case StateMutabilityLevel::NonPayable:
+    return "";
+  }
+  return "";
+}
+
+bool blockHasRecoverRemainingTodo(const Block &Body);
+
+bool statementHasRecoverRemainingTodo(const Statement &Stmt) {
+  return std::visit(
+      [](const auto &Node) -> bool {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, CommentStatement>) {
+          return Node.Text.find("TODO: recover remaining body") !=
+                 std::string::npos;
+        } else if constexpr (std::is_same_v<T, IfStatement>) {
+          return (Node.Then != nullptr &&
+                  blockHasRecoverRemainingTodo(*Node.Then)) ||
+                 (Node.Else != nullptr &&
+                  blockHasRecoverRemainingTodo(*Node.Else));
+        } else if constexpr (std::is_same_v<T, ForStatement>) {
+          return (Node.Init != nullptr &&
+                  statementHasRecoverRemainingTodo(*Node.Init)) ||
+                 (Node.Body != nullptr &&
+                  statementHasRecoverRemainingTodo(*Node.Body));
+        } else if constexpr (std::is_same_v<T, WhileStatement>) {
+          return Node.Body != nullptr &&
+                 blockHasRecoverRemainingTodo(*Node.Body);
+        } else if constexpr (std::is_same_v<T, DoWhileStatement>) {
+          return Node.Body != nullptr &&
+                 statementHasRecoverRemainingTodo(*Node.Body);
+        } else if constexpr (std::is_same_v<T, TryStatement>) {
+          if (Node.Body != nullptr &&
+              blockHasRecoverRemainingTodo(*Node.Body)) {
+            return true;
+          }
+          for (const TryCatchClause &Clause : Node.Catches) {
+            if (Clause.Body != nullptr &&
+                blockHasRecoverRemainingTodo(*Clause.Body)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, UncheckedBlockStatement> ||
+                             std::is_same_v<T, BlockStatement>) {
+          return Node.Body != nullptr &&
+                 blockHasRecoverRemainingTodo(*Node.Body);
+        }
+        return false;
+      },
+      Stmt.Node);
+}
+
+bool blockHasRecoverRemainingTodo(const Block &Body) {
+  for (const Statement &Stmt : Body.Statements) {
+    if (statementHasRecoverRemainingTodo(Stmt)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isKnownPureBuiltinName(llvm::StringRef Name) {
+  return Name == "require" || Name == "revert" || Name == "assert" ||
+         Name == "keccak256" || Name == "sha256" || Name == "ripemd160" ||
+         Name == "ecrecover" || Name == "addmod" || Name == "mulmod";
+}
+
+bool isSolidityTypeCastName(llvm::StringRef Name) {
+  if (Name == "address" || Name == "payable" || Name == "bool" ||
+      Name == "string" || Name == "bytes" || Name == "byte") {
+    return true;
+  }
+  llvm::StringRef Suffix;
+  if (Name.starts_with("uint")) {
+    Suffix = Name.drop_front(4);
+  } else if (Name.starts_with("int")) {
+    Suffix = Name.drop_front(3);
+  } else if (Name.starts_with("bytes")) {
+    Suffix = Name.drop_front(5);
+  } else {
+    return false;
+  }
+  if (Suffix.empty()) {
+    return true;
+  }
+  return std::all_of(Suffix.begin(), Suffix.end(),
+                     [](char C) { return C >= '0' && C <= '9'; });
+}
+
+bool isMemoryAllocationNewType(const TypeRef &Type) {
+  std::string Name = Type.Name;
+  if (Name.empty() && Type.Syntax != nullptr) {
+    if (const auto *Elementary =
+            std::get_if<ElementaryTypeName>(&Type.Syntax->Node)) {
+      Name = Elementary->Name;
+    } else if (std::holds_alternative<ArrayTypeName>(Type.Syntax->Node)) {
+      return true;
+    }
+  }
+  if (Name == "bytes" || Name == "string" ||
+      llvm::StringRef(Name).starts_with("bytes")) {
+    return true;
+  }
+  return Name.find('[') != std::string::npos;
+}
+
+struct FunctionMutabilityWalker {
+  const std::map<std::string, std::vector<std::size_t>> &FunctionsByName;
+  const std::set<std::string> &StorageNames;
+  std::set<std::string> LocalNames;
+  std::set<std::string> &Callees;
+  StateMutabilityLevel Level = StateMutabilityLevel::Pure;
+
+  FunctionMutabilityWalker(
+      const std::map<std::string, std::vector<std::size_t>> &FunctionsByName_,
+      const std::set<std::string> &StorageNames_, const Function &Fn,
+      std::set<std::string> &Callees_)
+      : FunctionsByName(FunctionsByName_), StorageNames(StorageNames_),
+        Callees(Callees_) {
+    for (const Parameter &Param : Fn.Parameters) {
+      if (!Param.Name.empty()) {
+        LocalNames.insert(Param.Name);
+      }
+    }
+    for (const Parameter &Param : Fn.Returns) {
+      if (!Param.Name.empty()) {
+        LocalNames.insert(Param.Name);
+      }
+    }
+  }
+
+  void raise(StateMutabilityLevel NewLevel) {
+    Level = maxStateMutability(Level, NewLevel);
+  }
+
+  bool isStorageIdentifier(const std::string &Name) const {
+    return StorageNames.count(Name) != 0 && LocalNames.count(Name) == 0;
+  }
+
+  bool isStorageRooted(const Expression &Expr) const {
+    if (const auto *Identifier = std::get_if<IdentifierExpr>(&Expr.Node)) {
+      return isStorageIdentifier(Identifier->Name);
+    }
+    if (const auto *Index = std::get_if<IndexAccessExpr>(&Expr.Node)) {
+      return Index->Base != nullptr && isStorageRooted(*Index->Base);
+    }
+    if (const auto *Range = std::get_if<IndexRangeAccessExpr>(&Expr.Node)) {
+      return Range->Base != nullptr && isStorageRooted(*Range->Base);
+    }
+    if (const auto *Member = std::get_if<MemberAccessExpr>(&Expr.Node)) {
+      return Member->Base != nullptr && isStorageRooted(*Member->Base);
+    }
+    if (const auto *Tuple = std::get_if<TupleExpr>(&Expr.Node)) {
+      for (const ExprPtr &Element : Tuple->Elements) {
+        if (Element != nullptr && isStorageRooted(*Element)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  void visitBlock(const Block &Body) {
+    std::set<std::string> SavedLocals = LocalNames;
+    for (const Statement &Stmt : Body.Statements) {
+      visitStatement(Stmt);
+    }
+    LocalNames = std::move(SavedLocals);
+  }
+
+  void visitExprPtr(const ExprPtr &Expr) {
+    if (Expr != nullptr) {
+      visitExpr(*Expr);
+    }
+  }
+
+  void visitExpr(const Expression &Expr) {
+    std::visit(
+        [this](const auto &Node) {
+          using T = std::decay_t<decltype(Node)>;
+          if constexpr (std::is_same_v<T, IdentifierExpr>) {
+            if (Node.Name == "this" || isStorageIdentifier(Node.Name)) {
+              raise(StateMutabilityLevel::View);
+            }
+          } else if constexpr (std::is_same_v<T, TypeNameExpr> ||
+                               std::is_same_v<T, LiteralExpr> ||
+                               std::is_same_v<T, MetaTypeExpr>) {
+            // Pure expression.
+          } else if constexpr (std::is_same_v<T, UnresolvedValueExpr> ||
+                               std::is_same_v<T, TodoConditionExpr>) {
+            // Such functions are filtered out before analysis; keep the
+            // conservative fallback so a recovery gap is never mislabelled
+            // view/pure.
+            raise(StateMutabilityLevel::NonPayable);
+          } else if constexpr (std::is_same_v<T, MemberAccessExpr>) {
+            visitMemberAccessExpr(Node);
+          } else if constexpr (std::is_same_v<T, IndexAccessExpr>) {
+            visitExprPtr(Node.Base);
+            visitExprPtr(Node.Index);
+          } else if constexpr (std::is_same_v<T, IndexRangeAccessExpr>) {
+            visitExprPtr(Node.Base);
+            visitExprPtr(Node.Start);
+            visitExprPtr(Node.End);
+          } else if constexpr (std::is_same_v<T, FunctionCallOptionsExpr>) {
+            for (const NamedArgument &Option : Node.Options) {
+              raise(StateMutabilityLevel::NonPayable);
+              visitExprPtr(Option.Value);
+            }
+            visitExprPtr(Node.Callee);
+          } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+            if ((Node.Operator == "++" || Node.Operator == "--" ||
+                 Node.Operator == "delete") &&
+                Node.Operand != nullptr && isStorageRooted(*Node.Operand)) {
+              raise(StateMutabilityLevel::NonPayable);
+            }
+            visitExprPtr(Node.Operand);
+          } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+            visitExprPtr(Node.Left);
+            visitExprPtr(Node.Right);
+          } else if constexpr (std::is_same_v<T, ConditionalExpr>) {
+            visitExprPtr(Node.Condition);
+            visitExprPtr(Node.TrueValue);
+            visitExprPtr(Node.FalseValue);
+          } else if constexpr (std::is_same_v<T, AssignmentExpr>) {
+            if (Node.Left != nullptr && isStorageRooted(*Node.Left)) {
+              raise(StateMutabilityLevel::NonPayable);
+            }
+            visitExprPtr(Node.Left);
+            visitExprPtr(Node.Right);
+          } else if constexpr (std::is_same_v<T, CallExpr>) {
+            visitCallExpr(Node);
+          } else if constexpr (std::is_same_v<T, NewExpr>) {
+            if (!isMemoryAllocationNewType(Node.Type)) {
+              raise(StateMutabilityLevel::NonPayable);
+            }
+          } else if constexpr (std::is_same_v<T, TupleExpr> ||
+                               std::is_same_v<T, InlineArrayExpr>) {
+            for (const ExprPtr &Element : Node.Elements) {
+              visitExprPtr(Element);
+            }
+          }
+        },
+        Expr.Node);
+  }
+
+  void visitMemberAccessExpr(const MemberAccessExpr &Node) {
+    const std::string &Member = Node.Member;
+    std::string BaseName;
+    if (Node.Base != nullptr) {
+      if (const auto *Identifier =
+              std::get_if<IdentifierExpr>(&Node.Base->Node)) {
+        BaseName = Identifier->Name;
+      }
+    }
+    if (BaseName == "msg") {
+      if (Member == "value") {
+        // solc 0.8 forbids reading msg.value from view/pure.
+        raise(StateMutabilityLevel::NonPayable);
+      } else if (Member == "sender") {
+        raise(StateMutabilityLevel::View);
+      } else if (Member == "data" || Member == "sig") {
+        // Verified with solcv8.25: msg.data / msg.sig compile as pure.
+      } else {
+        raise(StateMutabilityLevel::View);
+      }
+    } else if (BaseName == "tx" || BaseName == "block") {
+      raise(StateMutabilityLevel::View);
+    } else if (BaseName == "abi") {
+      // abi.encode* / abi.decode are pure.
+    } else if ((BaseName == "bytes" || BaseName == "string") &&
+               Member == "concat") {
+      // Pure.
+    } else if (Member == "balance" || Member == "code" ||
+               Member == "codehash") {
+      raise(StateMutabilityLevel::View);
+    } else if (Member == "call" || Member == "callcode" ||
+               Member == "delegatecall" || Member == "send" ||
+               Member == "transfer") {
+      raise(StateMutabilityLevel::NonPayable);
+    } else if (Member == "staticcall") {
+      raise(StateMutabilityLevel::View);
+    } else if (Member == "push" || Member == "pop") {
+      raise(StateMutabilityLevel::NonPayable);
+    }
+    visitExprPtr(Node.Base);
+  }
+
+  void visitCallExpr(const CallExpr &Node) {
+    const Expression *Callee = Node.Callee.get();
+    while (Callee != nullptr) {
+      const auto *Options = std::get_if<FunctionCallOptionsExpr>(&Callee->Node);
+      if (Options == nullptr) {
+        break;
+      }
+      for (const NamedArgument &Option : Options->Options) {
+        raise(StateMutabilityLevel::NonPayable);
+        visitExprPtr(Option.Value);
+      }
+      Callee = Options->Callee.get();
+    }
+    if (Callee != nullptr) {
+      if (const auto *Identifier =
+              std::get_if<IdentifierExpr>(&Callee->Node)) {
+        const std::string &Name = Identifier->Name;
+        if (FunctionsByName.count(Name) != 0) {
+          Callees.insert(Name);
+        } else if (Name == "selfdestruct") {
+          raise(StateMutabilityLevel::NonPayable);
+        } else if (isKnownPureBuiltinName(Name)) {
+          // Pure builtin.
+        } else if (Name == "gasleft" || Name == "blockhash" ||
+                   Name == "blobhash") {
+          raise(StateMutabilityLevel::View);
+        } else if (isSolidityTypeCastName(Name)) {
+          // Type conversion is pure.
+        } else {
+          // Unknown direct call target: conservatively non-payable.
+          raise(StateMutabilityLevel::NonPayable);
+        }
+      } else if (const auto *Member =
+                     std::get_if<MemberAccessExpr>(&Callee->Node)) {
+        visitMemberCall(*Member);
+      } else {
+        visitExpr(*Callee);
+        raise(StateMutabilityLevel::NonPayable);
+      }
+    }
+    for (const ExprPtr &Arg : Node.Arguments) {
+      visitExprPtr(Arg);
+    }
+    for (const NamedArgument &Arg : Node.NamedArguments) {
+      visitExprPtr(Arg.Value);
+    }
+  }
+
+  void visitMemberCall(const MemberAccessExpr &Member) {
+    std::string BaseName;
+    if (Member.Base != nullptr) {
+      if (const auto *Identifier =
+              std::get_if<IdentifierExpr>(&Member.Base->Node)) {
+        BaseName = Identifier->Name;
+      }
+    }
+    const std::string &Name = Member.Member;
+    if (Name == "call" || Name == "callcode" || Name == "delegatecall" ||
+        Name == "send" || Name == "transfer") {
+      raise(StateMutabilityLevel::NonPayable);
+    } else if (Name == "staticcall") {
+      raise(StateMutabilityLevel::View);
+    } else if (Name == "push" || Name == "pop") {
+      raise(StateMutabilityLevel::NonPayable);
+    } else if (BaseName == "abi") {
+      // abi.encode* / abi.decode are pure.
+    } else if ((BaseName == "bytes" || BaseName == "string") &&
+               Name == "concat") {
+      // Pure.
+    } else {
+      // Unknown member call (e.g. an external contract call): be
+      // conservative.
+      raise(StateMutabilityLevel::NonPayable);
+    }
+    visitExprPtr(Member.Base);
+  }
+
+  void visitStatement(const Statement &Stmt) {
+    std::visit(
+        [this](const auto &Node) {
+          using T = std::decay_t<decltype(Node)>;
+          if constexpr (std::is_same_v<T, CommentStatement> ||
+                        std::is_same_v<T, BreakStatement> ||
+                        std::is_same_v<T, ContinueStatement>) {
+            // No state effect.
+          } else if constexpr (std::is_same_v<T, AssemblyStatement>) {
+            // Only __evm_* intrinsic bodies contain assembly and those are
+            // never rewritten; any user assembly is conservatively
+            // non-payable.
+            raise(StateMutabilityLevel::NonPayable);
+          } else if constexpr (std::is_same_v<T, EmitStatement>) {
+            raise(StateMutabilityLevel::NonPayable);
+            visitExprPtr(Node.Event);
+            for (const ExprPtr &Arg : Node.Arguments) {
+              visitExprPtr(Arg);
+            }
+          } else if constexpr (std::is_same_v<T, TryStatement>) {
+            raise(StateMutabilityLevel::NonPayable);
+            std::set<std::string> SavedLocals = LocalNames;
+            for (const Parameter &Param : Node.Returns) {
+              if (!Param.Name.empty()) {
+                LocalNames.insert(Param.Name);
+              }
+            }
+            visitExprPtr(Node.ExternalCall);
+            if (Node.Body != nullptr) {
+              visitBlock(*Node.Body);
+            }
+            for (const TryCatchClause &Clause : Node.Catches) {
+              std::set<std::string> ClauseLocals = LocalNames;
+              for (const Parameter &Param : Clause.Parameters) {
+                if (!Param.Name.empty()) {
+                  LocalNames.insert(Param.Name);
+                }
+              }
+              if (Clause.Body != nullptr) {
+                visitBlock(*Clause.Body);
+              }
+              LocalNames = std::move(ClauseLocals);
+            }
+            LocalNames = std::move(SavedLocals);
+          } else if constexpr (std::is_same_v<T, ReturnStatement> ||
+                               std::is_same_v<T, ExpressionStatement>) {
+            visitExprPtr(Node.Value);
+          } else if constexpr (std::is_same_v<T,
+                                               VariableDeclarationStatement>) {
+            visitExprPtr(Node.InitialValue);
+            for (const std::optional<VariableDeclaration> &Var :
+                 Node.Variables) {
+              if (Var.has_value() && !Var->Name.empty()) {
+                LocalNames.insert(Var->Name);
+              }
+            }
+          } else if constexpr (std::is_same_v<T, RevertStatement>) {
+            visitExprPtr(Node.Error);
+            for (const ExprPtr &Arg : Node.Arguments) {
+              visitExprPtr(Arg);
+            }
+          } else if constexpr (std::is_same_v<T, RequireStatement>) {
+            visitExprPtr(Node.Condition);
+            for (const ExprPtr &Arg : Node.Arguments) {
+              visitExprPtr(Arg);
+            }
+          } else if constexpr (std::is_same_v<T, IfStatement>) {
+            visitExprPtr(Node.Condition);
+            if (Node.Then != nullptr) {
+              visitBlock(*Node.Then);
+            }
+            if (Node.Else != nullptr) {
+              visitBlock(*Node.Else);
+            }
+          } else if constexpr (std::is_same_v<T, ForStatement>) {
+            std::set<std::string> SavedLocals = LocalNames;
+            if (Node.Init != nullptr) {
+              visitStatement(*Node.Init);
+            }
+            visitExprPtr(Node.Condition);
+            visitExprPtr(Node.Loop);
+            if (Node.Body != nullptr) {
+              visitStatement(*Node.Body);
+            }
+            LocalNames = std::move(SavedLocals);
+          } else if constexpr (std::is_same_v<T, WhileStatement>) {
+            visitExprPtr(Node.Condition);
+            if (Node.Body != nullptr) {
+              visitBlock(*Node.Body);
+            }
+          } else if constexpr (std::is_same_v<T, DoWhileStatement>) {
+            if (Node.Body != nullptr) {
+              visitStatement(*Node.Body);
+            }
+            visitExprPtr(Node.Condition);
+          } else if constexpr (std::is_same_v<T, UncheckedBlockStatement> ||
+                               std::is_same_v<T, BlockStatement>) {
+            if (Node.Body != nullptr) {
+              visitBlock(*Node.Body);
+            }
+          }
+        },
+        Stmt.Node);
+  }
+};
+
+bool functionIsRewritable(const Function &Fn) {
+  if (Fn.Kind == FunctionKind::Fallback || Fn.Kind == FunctionKind::Receive ||
+      Fn.Kind == FunctionKind::Constructor ||
+      Fn.Kind == FunctionKind::Modifier) {
+    return false;
+  }
+  if (Fn.Name == "fallback" || Fn.Name == "receive") {
+    return false;
+  }
+  if (Fn.StateMutability == "payable") {
+    return false;
+  }
+  if (llvm::StringRef(Fn.Name).starts_with("__evm_")) {
+    return false;
+  }
+  if (!Fn.Body.has_value()) {
+    return false;
+  }
+  if (!BodyBuilder::blockIsFullyRecovered(*Fn.Body)) {
+    return false;
+  }
+  if (blockHasRecoverRemainingTodo(*Fn.Body)) {
+    return false;
+  }
+  return true;
+}
+
+void inferFunctionStateMutability(Contract &Result) {
+  std::set<std::string> StorageNames;
+  for (const StateVariable &Var : Result.StateVariables) {
+    StorageNames.insert(Var.Name);
+  }
+
+  std::map<std::string, std::vector<std::size_t>> FunctionsByName;
+  for (std::size_t I = 0; I < Result.Functions.size(); ++I) {
+    FunctionsByName[Result.Functions[I].Name].push_back(I);
+  }
+
+  std::vector<bool> Rewritable(Result.Functions.size(), false);
+  std::vector<StateMutabilityLevel> Levels(
+      Result.Functions.size(), StateMutabilityLevel::NonPayable);
+  std::vector<std::set<std::string>> Callees(Result.Functions.size());
+
+  for (std::size_t I = 0; I < Result.Functions.size(); ++I) {
+    Function &Fn = Result.Functions[I];
+    Levels[I] = mutabilityFromModifier(Fn.StateMutability);
+    if (!functionIsRewritable(Fn)) {
+      continue;
+    }
+    Rewritable[I] = true;
+    FunctionMutabilityWalker Walker(FunctionsByName, StorageNames, Fn,
+                                    Callees[I]);
+    Walker.visitBlock(*Fn.Body);
+    Levels[I] = Walker.Level;
+  }
+
+  // Propagate mutability through the call graph to a fixed point:
+  // Mut[Caller] = max(Mut[Caller], max over callees Mut[Callee]).
+  bool Changed = true;
+  while (Changed) {
+    Changed = false;
+    for (std::size_t I = 0; I < Result.Functions.size(); ++I) {
+      if (!Rewritable[I]) {
+        continue;
+      }
+      StateMutabilityLevel Combined = Levels[I];
+      for (const std::string &Callee : Callees[I]) {
+        auto It = FunctionsByName.find(Callee);
+        if (It == FunctionsByName.end()) {
+          continue;
+        }
+        for (std::size_t CalleeIndex : It->second) {
+          Combined = maxStateMutability(Combined, Levels[CalleeIndex]);
+        }
+      }
+      if (static_cast<int>(Combined) > static_cast<int>(Levels[I])) {
+        Levels[I] = Combined;
+        Changed = true;
+      }
+    }
+  }
+
+  for (std::size_t I = 0; I < Result.Functions.size(); ++I) {
+    if (Rewritable[I]) {
+      Result.Functions[I].StateMutability =
+          modifierFromStateMutability(Levels[I]);
+    }
+  }
+}
+
+} // namespace
+
 Contract Reader::readContract(const llvm::Module &M,
                               const ::notdec::llvm2c::HTypeResult *HT) {
   Contract Result;
@@ -1890,6 +2490,8 @@ Contract Reader::readContract(const llvm::Module &M,
       Result.Functions.push_back(std::move(Prelude));
     }
   }
+
+  inferFunctionStateMutability(Result);
 
   return Result;
 }
