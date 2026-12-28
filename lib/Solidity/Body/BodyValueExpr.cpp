@@ -641,15 +641,29 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
             annotatedAbiArgumentExpr(*Extract)) {
       return *Argument;
     }
-    // A word destructured out of a multi-word helper call reads its local.
-    if (currentContext().StructReturns != nullptr && Extract->getNumIndices() == 1) {
-      if (const auto *Call =
-              llvm::dyn_cast_or_null<llvm::CallBase>(Extract->getAggregateOperand())) {
-        auto It = currentContext().StructReturns->find(Call);
-        if (It != currentContext().StructReturns->end()) {
+    if (Extract->getNumIndices() == 1) {
+      // A word destructured out of a multi-word helper call reads its local.
+      if (currentContext().StructReturns != nullptr) {
+        if (const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(
+                Extract->getAggregateOperand())) {
+          auto It = currentContext().StructReturns->find(Call);
+          if (It != currentContext().StructReturns->end()) {
+            unsigned Index = Extract->getIndices().front();
+            if (Index < It->second.size()) {
+              return makeExpr(IdentifierExpr{It->second[Index]});
+            }
+          }
+        }
+      }
+      // A word destructured out of a demoted multi-word struct slot reads its
+      // field local (independent of StructReturns).
+      if (const auto *Load = llvm::dyn_cast_or_null<llvm::LoadInst>(
+              Extract->getAggregateOperand())) {
+        if (const std::vector<std::string> *Names =
+                demotedStructSlotNames(Load->getPointerOperand())) {
           unsigned Index = Extract->getIndices().front();
-          if (Index < It->second.size()) {
-            return makeExpr(IdentifierExpr{It->second[Index]});
+          if (Index < Names->size()) {
+            return makeExpr(IdentifierExpr{(*Names)[Index]});
           }
         }
       }

@@ -210,6 +210,12 @@ multiWordReturnElements(const llvm::Value &V, std::size_t Count,
     }
     Current = Insert->getAggregateOperand();
   }
+  // Fields the source never overrode can come from an aggregate base that is
+  // not a literal constant: a multi-word helper call, a demoted struct slot
+  // load, or a select over those.  Those bases already yield word-typed
+  // expressions, so they are kept separate from the insertvalue operands that
+  // still need wordOperandExpr().
+  std::vector<ExprPtr> BaseValues(Count, nullptr);
   if (const auto *ConstStruct = llvm::dyn_cast<llvm::ConstantStruct>(Current)) {
     if (ConstStruct->getNumOperands() != Count) {
       return std::nullopt;
@@ -222,23 +228,66 @@ multiWordReturnElements(const llvm::Value &V, std::size_t Count,
         }
       }
     }
-  } else if (!llvm::isa<llvm::UndefValue, llvm::PoisonValue,
+  } else if (llvm::isa<llvm::UndefValue, llvm::PoisonValue,
                         llvm::ConstantAggregateZero>(Current)) {
+    // A field the source never set stays zero.
+  } else if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(Current)) {
+    if (currentContext().StructReturns == nullptr) {
+      return std::nullopt;
+    }
+    auto It = currentContext().StructReturns->find(Call);
+    const auto *Struct = llvm::dyn_cast<llvm::StructType>(Call->getType());
+    if (It == currentContext().StructReturns->end() || Struct == nullptr ||
+        Struct->getNumElements() != Count || It->second.size() != Count) {
+      return std::nullopt;
+    }
+    for (std::size_t I = 0; I < Count; ++I) {
+      if (Elements[I] == nullptr) {
+        BaseValues[I] = makeExpr(IdentifierExpr{It->second[I]});
+      }
+    }
+  } else if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(Current)) {
+    const std::vector<std::string> *Names =
+        demotedStructSlotNames(Load->getPointerOperand());
+    if (Names == nullptr || Names->size() != Count) {
+      return std::nullopt;
+    }
+    for (std::size_t I = 0; I < Count; ++I) {
+      if (Elements[I] == nullptr) {
+        BaseValues[I] = makeExpr(IdentifierExpr{(*Names)[I]});
+      }
+    }
+  } else if (llvm::isa<llvm::SelectInst>(Current)) {
+    auto Base = multiWordReturnElements(*Current, Count, Depth + 1);
+    if (!Base) {
+      return std::nullopt;
+    }
+    for (std::size_t I = 0; I < Count; ++I) {
+      if (Elements[I] == nullptr) {
+        BaseValues[I] = std::move((*Base)[I]);
+      }
+    }
+  } else {
     return std::nullopt;
   }
   std::vector<ExprPtr> Values;
   Values.reserve(Count);
-  for (const llvm::Value *Element : Elements) {
-    if (Element == nullptr) {
-      // A field the source never set stays zero.
+  for (std::size_t I = 0; I < Count; ++I) {
+    if (Elements[I] != nullptr) {
+      ExprPtr Expr = wordOperandExpr(valueExpr(*Elements[I]), *Elements[I]);
+      if (containsUnresolvedValue(Expr) || containsBareDynamicValue(Expr)) {
+        return std::nullopt;
+      }
+      Values.push_back(std::move(Expr));
+    } else if (BaseValues[I] != nullptr) {
+      if (containsUnresolvedValue(BaseValues[I]) ||
+          containsBareDynamicValue(BaseValues[I])) {
+        return std::nullopt;
+      }
+      Values.push_back(std::move(BaseValues[I]));
+    } else {
       Values.push_back(makeExpr(LiteralExpr{"0", ""}));
-      continue;
     }
-    ExprPtr Expr = wordOperandExpr(valueExpr(*Element), *Element);
-    if (containsUnresolvedValue(Expr) || containsBareDynamicValue(Expr)) {
-      return std::nullopt;
-    }
-    Values.push_back(std::move(Expr));
   }
   return Values;
 }

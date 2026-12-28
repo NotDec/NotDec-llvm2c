@@ -50,6 +50,13 @@ using StructReturnValueMap =
 // loads become references.
 using DemotedValueMap = std::map<const llvm::Value *, std::string>;
 
+// Multi-word struct values demoted back to memory by demoteSSA(): the value
+// lives in a { i256, ... } alloca and every read is a whole-struct load (and
+// every write a whole-struct store).  Each field is rendered as an ordinary
+// uint256 local so the struct can cross merge points.
+using DemotedStructValueMap =
+    std::map<const llvm::Value *, std::vector<std::string>>;
+
 // Arithmetic nodes whose checked/unchecked provenance is known from the
 // CheckedBoundsPass semantic markers or from native EVM wrapping semantics.
 // The role is attached to the rendered Expression node in a side table so the
@@ -90,6 +97,7 @@ struct BodyBuilderContext {
   const PhiValueNameMap *PhiValueNames = nullptr;
   const StructReturnValueMap *StructReturns = nullptr;
   const DemotedValueMap *DemotedValues = nullptr;
+  const DemotedStructValueMap *DemotedStructValues = nullptr;
   const HelperRenderMap *Helpers = nullptr;
   std::unordered_map<const llvm::Value *, ExprPtr> *ValueExprCache = nullptr;
   const CheckedArithValues *CheckedArith = nullptr;
@@ -285,6 +293,31 @@ public:
                       std::set<std::string> *ReservedTempNames = nullptr,
                       unsigned *NextTempIndex = nullptr,
                       bool IsPayable = false)
+      : FunctionRenderScope(StorageSlots, ArgumentNames, ParameterTypes,
+                            ReturnTypes, EventParamTypes, MaterializedValues,
+                            PhiValueNames, StructReturns, DemotedValues,
+                            nullptr, Helpers, CheckedArith,
+                            CheckedSubFromAddNeg, ExprRoles, PayloadRootRoles,
+                            ReservedTempNames, NextTempIndex, IsPayable) {}
+
+  FunctionRenderScope(const StorageSlotMap *StorageSlots,
+                      const std::vector<std::string> *ArgumentNames,
+                      const ParameterTypeMap *ParameterTypes,
+                      const std::vector<std::string> *ReturnTypes,
+                      const EventParamTypeMap *EventParamTypes,
+                      const MaterializedValueMap *MaterializedValues,
+                      const PhiValueNameMap *PhiValueNames,
+                      const StructReturnValueMap *StructReturns,
+                      const DemotedValueMap *DemotedValues,
+                      const DemotedStructValueMap *DemotedStructValues,
+                      const HelperRenderMap *Helpers,
+                      const CheckedArithValues *CheckedArith = nullptr,
+                      const CheckedSubAddNegMap *CheckedSubFromAddNeg = nullptr,
+                      ExprRoleMap *ExprRoles = nullptr,
+                      PayloadRootRoleMap *PayloadRootRoles = nullptr,
+                      std::set<std::string> *ReservedTempNames = nullptr,
+                      unsigned *NextTempIndex = nullptr,
+                      bool IsPayable = false)
       : PreviousStorageSlots(currentContext().StorageSlots),
         PreviousArgumentNames(currentContext().ArgumentNames),
         PreviousParameterTypes(currentContext().ParameterTypes),
@@ -295,6 +328,7 @@ public:
         PreviousPhiValueNames(currentContext().PhiValueNames),
         PreviousStructReturns(currentContext().StructReturns),
         PreviousDemotedValues(currentContext().DemotedValues),
+        PreviousDemotedStructValues(currentContext().DemotedStructValues),
         PreviousHelpers(currentContext().Helpers),
         PreviousCheckedArith(currentContext().CheckedArith),
         PreviousCheckedSubFromAddNeg(currentContext().CheckedSubFromAddNeg),
@@ -313,6 +347,7 @@ public:
     Context.PhiValueNames = PhiValueNames;
     Context.StructReturns = StructReturns;
     Context.DemotedValues = DemotedValues;
+    Context.DemotedStructValues = DemotedStructValues;
     Context.Helpers = Helpers;
     Context.CheckedArith = CheckedArith;
     Context.CheckedSubFromAddNeg = CheckedSubFromAddNeg;
@@ -334,6 +369,7 @@ public:
     Context.PhiValueNames = PreviousPhiValueNames;
     Context.StructReturns = PreviousStructReturns;
     Context.DemotedValues = PreviousDemotedValues;
+    Context.DemotedStructValues = PreviousDemotedStructValues;
     Context.Helpers = PreviousHelpers;
     Context.CheckedArith = PreviousCheckedArith;
     Context.CheckedSubFromAddNeg = PreviousCheckedSubFromAddNeg;
@@ -357,6 +393,7 @@ private:
   const PhiValueNameMap *PreviousPhiValueNames;
   const StructReturnValueMap *PreviousStructReturns;
   const DemotedValueMap *PreviousDemotedValues;
+  const DemotedStructValueMap *PreviousDemotedStructValues;
   const HelperRenderMap *PreviousHelpers;
   const CheckedArithValues *PreviousCheckedArith;
   const CheckedSubAddNegMap *PreviousCheckedSubFromAddNeg;

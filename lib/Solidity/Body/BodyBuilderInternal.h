@@ -349,6 +349,11 @@ bool nameIsTaken(llvm::StringRef Name,
 const std::string *demotedSlotName(const llvm::Value *Pointer);
 bool demotedSlotStoresRecovered(const llvm::Value &Slot);
 bool isDemotedSlotCandidate(const llvm::AllocaInst &Alloca);
+const std::vector<std::string> *
+demotedStructSlotNames(const llvm::Value *Pointer);
+bool demotedStructSlotStoresRecovered(const llvm::Value &Slot,
+                                      std::size_t Count);
+bool isDemotedStructSlotCandidate(const llvm::AllocaInst &Alloca);
 std::string demotedSlotLocalName(const llvm::AllocaInst &Alloca,
                                  unsigned &TempCount,
                                  const ParameterTypeMap *ParameterTypes,

@@ -46,6 +46,22 @@ const std::string *demotedSlotName(const llvm::Value *Pointer) {
   return It == currentContext().DemotedValues->end() ? nullptr : &It->second;
 }
 
+// The field locals a demoted multi-word struct slot is rendered as, or null
+// when the slot is not rendered (see DemotedStructValueMap).
+const std::vector<std::string> *
+demotedStructSlotNames(const llvm::Value *Pointer) {
+  if (currentContext().DemotedStructValues == nullptr) {
+    return nullptr;
+  }
+  const auto *Alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(Pointer);
+  if (Alloca == nullptr) {
+    return nullptr;
+  }
+  auto It = currentContext().DemotedStructValues->find(Alloca);
+  return It == currentContext().DemotedStructValues->end() ? nullptr
+                                                           : &It->second;
+}
+
 
 // A slot is only rendered as a local while every store into it is recovered: a
 // half-recovered slot would turn its reads into a silent reference to an
@@ -112,6 +128,108 @@ bool isDemotedSlotCandidate(const llvm::AllocaInst &Alloca) {
     return false;
   }
   return true;
+}
+
+// Multi-word struct slots demoted to memory: a { i256, ... } alloca whose uses
+// are plain whole-struct loads and stores.  Each field becomes a uint256 local.
+bool isDemotedStructSlotCandidate(const llvm::AllocaInst &Alloca) {
+  if (!isMultiWordStructType(Alloca.getAllocatedType())) {
+    return false;
+  }
+  auto LoadUsersRendered = [](const llvm::LoadInst &Load) {
+    llvm::SmallVector<std::pair<const llvm::Value *, unsigned>, 8> Worklist;
+    llvm::SmallPtrSet<const llvm::Value *, 16> Visited;
+    Worklist.push_back({&Load, 0});
+    Visited.insert(&Load);
+    unsigned NodeCount = 0;
+    while (!Worklist.empty()) {
+      auto [Value, Depth] = Worklist.pop_back_val();
+      if (Depth > 64 || ++NodeCount > 64) {
+        return false;
+      }
+      for (const llvm::User *User : Value->users()) {
+        if (const auto *Extract = llvm::dyn_cast<llvm::ExtractValueInst>(User)) {
+          if (Extract->getNumIndices() != 1) {
+            return false;
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::ReturnInst>(User)) {
+          continue;
+        }
+        if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(User)) {
+          if (Store->getValueOperand() != Value) {
+            return false;
+          }
+          const auto *Dest =
+              llvm::dyn_cast<llvm::AllocaInst>(Store->getPointerOperand());
+          if (Dest == nullptr ||
+              !isMultiWordStructType(Dest->getAllocatedType())) {
+            return false;
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::InsertValueInst, llvm::SelectInst>(User)) {
+          if (Visited.insert(User).second) {
+            Worklist.push_back({User, Depth + 1});
+          }
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  };
+  for (const llvm::User *User : Alloca.users()) {
+    if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(User)) {
+      if (Store->getPointerOperand() != &Alloca) {
+        return false;
+      }
+      continue;
+    }
+    if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(User)) {
+      if (!LoadUsersRendered(*Load)) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+// A struct slot is only rendered as field locals while every concrete store
+// into it can be expanded into word elements by multiWordReturnElements().
+bool demotedStructSlotStoresRecovered(const llvm::Value &Slot,
+                                      std::size_t Count) {
+  bool HasStore = false;
+  bool HasConcreteStore = false;
+  for (const llvm::User *User : Slot.users()) {
+    const auto *Store = llvm::dyn_cast<llvm::StoreInst>(User);
+    if (Store == nullptr) {
+      continue;
+    }
+    HasStore = true;
+    const llvm::Value *Val = Store->getValueOperand();
+    if (llvm::isa<llvm::UndefValue, llvm::PoisonValue>(Val)) {
+      continue;
+    }
+    HasConcreteStore = true;
+    auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+    auto SavedAllocBases = currentContext().AllocBases;
+    const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+    auto SavedAllocState = saveAllocLocalState();
+    std::optional<std::vector<ExprPtr>> Values =
+        multiWordReturnElements(*Val, Count);
+    restoreAllocLocalState(std::move(SavedAllocState));
+    currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+    currentContext().AllocBases = std::move(SavedAllocBases);
+    currentContext().NextAllocBase = SavedNextAllocBase;
+    if (!Values) {
+      return false;
+    }
+  }
+  return !HasStore || HasConcreteStore;
 }
 
 

@@ -38,7 +38,8 @@ bool isDroppedStoreSoleUser(const llvm::CallBase &Call) {
   if (Store == nullptr) {
     return false;
   }
-  return demotedSlotName(Store->getPointerOperand()) == nullptr;
+  return demotedSlotName(Store->getPointerOperand()) == nullptr &&
+         demotedStructSlotNames(Store->getPointerOperand()) == nullptr;
 }
 
 bool externalCallHasInterveningSideEffect(const llvm::Instruction &Inst,
@@ -127,7 +128,8 @@ bool isExternalCallInlineSafe(const llvm::CallBase &Call,
       return false;
     }
     if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(UserInst)) {
-      return demotedSlotName(Store->getPointerOperand()) != nullptr;
+      return demotedSlotName(Store->getPointerOperand()) != nullptr ||
+             demotedStructSlotNames(Store->getPointerOperand()) != nullptr;
     }
     if (UserInst->isTerminator()) {
       return llvm::isa<llvm::BranchInst>(UserInst) ||
@@ -2230,6 +2232,7 @@ Block readBody(const llvm::Function &F,
   PhiValueNameMap PhiValueNames;
   StructReturnValueMap StructReturns;
   DemotedValueMap DemotedValues;
+  DemotedStructValueMap DemotedStructValues;
   std::vector<std::string> HoistedNames;
   llvm::DominatorTree DT(const_cast<llvm::Function &>(F));
   CheckedSubAddNegMap CheckedSubFromAddNeg;
@@ -2240,8 +2243,9 @@ Block readBody(const llvm::Function &F,
   FunctionRenderScope StorageScope(
       StorageSlots, ArgumentNames, ParameterTypes, ReturnTypes,
       EventParamTypes, &MaterializedValues, &PhiValueNames, &StructReturns,
-      &DemotedValues, Helpers, &CheckedArith, &CheckedSubFromAddNeg,
-      &ExprRoles, &PayloadRootRoles, nullptr, nullptr, IsPayable);
+      &DemotedValues, &DemotedStructValues, Helpers, &CheckedArith,
+      &CheckedSubFromAddNeg, &ExprRoles, &PayloadRootRoles, nullptr, nullptr,
+      IsPayable);
   // Previews during the fixed point / discovery passes may reference
   // intrinsics (notably __evm_alloc_base) that the final rendered body never
   // uses.  Save the contract-level set and restore it before final rendering
@@ -2498,6 +2502,56 @@ Block readBody(const llvm::Function &F,
       }
     }
 
+    // Multi-word struct slots demoted to memory: each field becomes a
+    // uint256 local named after the slot ("<base>_0".."<base>_{N-1}"), or a
+    // temp_N when that name is unusable or already taken.
+    std::vector<std::pair<const llvm::Value *, std::vector<std::string>>>
+        PendingDemotedStructs;
+    for (const llvm::BasicBlock &BB : F) {
+      for (const llvm::Instruction &I : BB) {
+        const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(&I);
+        if (Alloca == nullptr || !isDemotedStructSlotCandidate(*Alloca)) {
+          continue;
+        }
+        const auto *StructTy =
+            llvm::dyn_cast<llvm::StructType>(Alloca->getAllocatedType());
+        if (StructTy == nullptr) {
+          continue;
+        }
+        const unsigned FieldCount = StructTy->getNumElements();
+        llvm::StringRef Base = Alloca->getName();
+        Base.consume_back(".reg2mem");
+        const std::string BaseStr = Base.str();
+        const bool UsableBase =
+            !BaseStr.empty() && isIdentifierName(BaseStr);
+        std::vector<std::string> Names;
+        Names.reserve(FieldCount);
+        for (unsigned Index = 0; Index < FieldCount; ++Index) {
+          std::string Name;
+          if (UsableBase) {
+            std::string Candidate = BaseStr + "_" + std::to_string(Index);
+            if (isIdentifierName(Candidate) &&
+                !nameIsTaken(Candidate, ParameterTypes, ArgumentNames,
+                             StorageSlots) &&
+                ReservedNames.insert(Candidate).second) {
+              Name = std::move(Candidate);
+            }
+          }
+          if (Name.empty()) {
+            do {
+              Name = "temp_" + std::to_string(TempCount++);
+            } while (nameIsTaken(Name, ParameterTypes, ArgumentNames,
+                                 StorageSlots) ||
+                     !ReservedNames.insert(Name).second);
+          }
+          Names.push_back(std::move(Name));
+        }
+        auto &PendingEntry =
+            PendingDemotedStructs.emplace_back(Alloca, std::move(Names));
+        DemotedStructValues.emplace(Alloca, PendingEntry.second);
+      }
+    }
+
     // A call to a helper that returns several words is destructured into locals
     // at the call position ("(t0, t1) = helper(...);"): Solidity cannot project
     // a tuple inside an expression, so the extractvalue uses read the locals.
@@ -2559,6 +2613,16 @@ Block readBody(const llvm::Function &F,
         It = DemotedValues.erase(It);
         Changed = true;
       }
+      for (auto It = DemotedStructValues.begin();
+           It != DemotedStructValues.end();) {
+        if (demotedStructSlotStoresRecovered(*It->first,
+                                             It->second.size())) {
+          ++It;
+          continue;
+        }
+        It = DemotedStructValues.erase(It);
+        Changed = true;
+      }
       for (auto It = StructReturns.begin(); It != StructReturns.end();) {
         const auto *Call = llvm::cast<llvm::CallBase>(It->first);
         if (renderedHelperCallExpr(*Call).has_value()) {
@@ -2580,6 +2644,14 @@ Block readBody(const llvm::Function &F,
     for (const auto &Entry : Pending) {
       if (DemotedValues.count(Entry.first) != 0) {
         HoistedNames.push_back(Entry.second);
+      }
+    }
+    for (const auto &Entry : PendingDemotedStructs) {
+      if (DemotedStructValues.count(Entry.first) == 0) {
+        continue;
+      }
+      for (const std::string &Name : Entry.second) {
+        HoistedNames.push_back(Name);
       }
     }
 
@@ -2662,7 +2734,8 @@ Block readBody(const llvm::Function &F,
               MaterializedValues.count(Call) != 0) {
             continue;
           }
-          if (!hasInterveningSideEffectBeforeSoleUse(*Call) &&
+          if (core::onlyUsedInCurrentBlock(*Call) &&
+              !hasInterveningSideEffectBeforeSoleUse(*Call) &&
               !isDroppedStoreSoleUser(*Call)) {
             continue;
           }
@@ -2832,6 +2905,11 @@ Block readBody(const llvm::Function &F,
   }
   for (const auto &Entry : DemotedValues) {
     TempNameReserved.insert(Entry.second);
+  }
+  for (const auto &Entry : DemotedStructValues) {
+    for (const std::string &Name : Entry.second) {
+      TempNameReserved.insert(Name);
+    }
   }
   for (const std::string &Name : HoistedNames) {
     TempNameReserved.insert(Name);
@@ -3010,6 +3088,27 @@ Block readBody(const llvm::Function &F,
                 Payloads,
                 makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
                     makeExpr(IdentifierExpr{*Slot}), "=", std::move(Value)})})));
+            continue;
+          }
+          // A write into a demoted multi-word struct slot expands to one
+          // assignment per field.  Never let it fall through to raw mstore.
+          if (const std::vector<std::string> *Names =
+                  demotedStructSlotNames(Store->getPointerOperand())) {
+            if (!llvm::isa<llvm::UndefValue, llvm::PoisonValue>(
+                    Store->getValueOperand())) {
+              std::optional<std::vector<ExprPtr>> Values =
+                  multiWordReturnElements(*Store->getValueOperand(),
+                                          Names->size());
+              if (Values) {
+                for (std::size_t I = 0; I < Names->size(); ++I) {
+                  Out.push_back(addPayload(
+                      Payloads,
+                      makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+                          makeExpr(IdentifierExpr{(*Names)[I]}), "=",
+                          std::move((*Values)[I])})})));
+                }
+              }
+            }
             continue;
           }
           // A low-level memory store with a real consumer (call/create/sha3/
