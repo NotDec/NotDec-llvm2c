@@ -12,6 +12,7 @@
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Operator.h>
 
 #include "notdec-llvm2c/CBackendHelpers.h"
@@ -745,7 +746,16 @@ void CFGBuilder::visitCallInst(llvm::CallInst &I) {
     Ret = FD->getReturnType();
 
     if (Callee->isIntrinsic()) {
-      if (FD->param_size() < Args.size()) {
+      const auto IntrinsicID = Callee->getIntrinsicID();
+      if (IntrinsicID == llvm::Intrinsic::memset ||
+          IntrinsicID == llvm::Intrinsic::memcpy ||
+          IntrinsicID == llvm::Intrinsic::memmove) {
+        // memset/memcpy/memmove 的 IR 签名第 4 个参数是 isvolatile，C 原型
+        // 只有 3 个参数；固定裁剪掉多余的 volatile 实参，避免参数错位。
+        if (Args.size() > 3) {
+          Args.resize(3);
+        }
+      } else if (FD->param_size() < Args.size()) {
         Args.resize(FD->param_size());
       }
     }
@@ -754,6 +764,10 @@ void CFGBuilder::visitCallInst(llvm::CallInst &I) {
     auto *FT = llvm::cast<clang::FunctionProtoType>(FunctionType);
     auto Params = FT->getParamTypes();
     for (unsigned i = 0; i < Params.size(); i++) {
+      // Params 可能比裁剪后的 Args 多，越界读取 Args[i] 会触发 UB。
+      if (i >= Args.size()) {
+        break;
+      }
       auto ParamTy = Params[i];
       auto &TB = FCtx.getTypeBuilder();
       // 常量实参在 visitValue 时通常按自身的恢复类型（如 i64 -> long）生成

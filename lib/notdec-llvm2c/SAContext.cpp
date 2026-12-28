@@ -309,36 +309,75 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
 
   auto *TUD = AM->getFunctionDeclarations();
   clang::FunctionDecl *FD = nullptr;
-  if (F.getIntrinsicID() == llvm::Intrinsic::memset) {
-    if (auto F1 = AM->getFuncDeclaration("memset")) {
-      return F1;
+  // M2/M6/M3: memset/memcpy/memmove 的统一声明逻辑。
+  // - 第 3 参数用 size_t（getSizeType()），随目标位宽变化（x86_64 ->
+  //   unsigned long，i386 -> unsigned int），避免截断/错位；
+  // - memcpy/memmove 第 2 参数按 pointee const 构造 `const void *`，避免
+  //   VoidPtrTy.withConst() 打印成 `void *const source` 触发 clang
+  //   -Wincompatible-library-redeclaration；
+  // - 仅当既有同名声明恰好 3 个非变参参数时才复用；否则记录降级 warning，
+  //   并用 escapeName(llvm.<name>)[_N] 创建独立声明，避免同名冲突/参数错位。
+  auto buildMemDecl = [&](const char *DeclName, llvm::Intrinsic::ID ID)
+      -> clang::FunctionDecl * {
+    // getSizeType() 返回 clang 内部 typedef `__size_t`，直接打印会生成
+    // 未定义类型名。取 canonical type 得到目标字宽对应的无符号内建类型：
+    // x86_64 -> unsigned long，i386 -> unsigned int。
+    QualType SizeTy = getASTContext().getSizeType().getCanonicalType();
+    if (ID == llvm::Intrinsic::memset) {
+      // void *memset(void *ptr, int value, size_t num);
+      const char *Names[] = {"ptr", "value", "num"};
+      QualType ParamTys[3] = {getASTContext().VoidPtrTy, getASTContext().IntTy,
+                              SizeTy};
+      QualType RetTy = getASTContext().VoidPtrTy;
+      return createFunctionDecl(TUD, DeclName, Names, ParamTys, RetTy);
     }
-    // create a declaration
-    // void * memset ( void * ptr, int value, size_t num );
-    // const int ParamSize = 3;
-    const char *Names[] = {"ptr", "value", "num"};
-    QualType ParamTys[3] = {getASTContext().VoidPtrTy, getASTContext().IntTy,
-                            getASTContext().UnsignedLongTy};
+    // void *memcpy/memmove(void *destination, const void *source, size_t num);
+    const char *Names[] = {"destination", "source", "num"};
+    QualType ParamTys[3] = {
+        getASTContext().VoidPtrTy,
+        getASTContext().getPointerType(getASTContext().VoidTy.withConst()),
+        SizeTy};
     QualType RetTy = getASTContext().VoidPtrTy;
+    return createFunctionDecl(TUD, DeclName, Names, ParamTys, RetTy);
+  };
+  auto resolveMemDecl = [&](const char *LibcName,
+                            llvm::Intrinsic::ID ID) -> clang::FunctionDecl * {
+    if (auto *F1 = AM->getFuncDeclaration(LibcName)) {
+      if (F1->getNumParams() == 3 && !F1->isVariadic()) {
+        return F1;
+      }
+      Diags.warning(
+          "", F.getName(),
+          "existing declaration has incompatible signature; creating a "
+          "distinct fallback declaration for the intrinsic");
+      std::string Base = escapeName(F.getName().str());
+      std::string Candidate = Base;
+      for (unsigned Suffix = 1;
+           AM->getFuncDeclaration(Candidate.c_str()) != nullptr; ++Suffix) {
+        Candidate = Base + "_" + std::to_string(Suffix);
+      }
+      auto *NewDecl = buildMemDecl(Candidate.c_str(), ID);
+      TUD->addDecl(NewDecl);
+      return NewDecl;
+    }
+    auto *NewDecl = buildMemDecl(LibcName, ID);
+    TUD->addDecl(NewDecl);
+    return NewDecl;
+  };
 
-    FD = createFunctionDecl(TUD, "memset", Names, ParamTys, RetTy);
-    TUD->addDecl(FD);
+  if (F.getIntrinsicID() == llvm::Intrinsic::memset) {
+    // void * memset ( void * ptr, int value, size_t num );
+    FD = resolveMemDecl("memset", llvm::Intrinsic::memset);
   } else if (F.getIntrinsicID() == llvm::Intrinsic::memcpy) {
     // call void @llvm.memcpy.p0i8.p0i8.i64(i8* %6, i8* inttoptr (i32 1136 to
     // i8*), i64 44, i1 false)
-
-    if (auto F1 = AM->getFuncDeclaration("memcpy")) {
-      return F1;
-    }
     // void *memcpy(void *destination, const void *source, size_t num);
-    const char *Names[] = {"destination", "source", "num"};
-    QualType ParamTys[3] = {getASTContext().VoidPtrTy,
-                            getASTContext().VoidPtrTy.withConst(),
-                            getASTContext().UnsignedLongTy};
-    QualType RetTy = getASTContext().VoidPtrTy;
-
-    FD = createFunctionDecl(TUD, "memcpy", Names, ParamTys, RetTy);
-    TUD->addDecl(FD);
+    FD = resolveMemDecl("memcpy", llvm::Intrinsic::memcpy);
+  } else if (F.getIntrinsicID() == llvm::Intrinsic::memmove) {
+    // call void @llvm.memmove.p0.p0.i64(ptr %dst, ptr %src, i64 44,
+    //                                   i1 false)
+    // void *memmove(void *destination, const void *source, size_t num);
+    FD = resolveMemDecl("memmove", llvm::Intrinsic::memmove);
   } else if (F.getIntrinsicID() == llvm::Intrinsic::fabs) {
     if (auto F1 = AM->getFuncDeclaration("fabs")) {
       return F1;

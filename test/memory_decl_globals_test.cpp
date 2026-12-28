@@ -1794,6 +1794,459 @@ void testPackedNamedStackFrameInline() {
   }
 }
 
+std::string extractSection(const std::string &Text, const char *BeginMarker,
+                           const char *EndMarker) {
+  std::size_t Begin = Text.find(BeginMarker);
+  if (Begin == std::string::npos)
+    return std::string();
+  Begin += std::string(BeginMarker).size();
+  std::size_t End = Text.find(EndMarker, Begin);
+  if (End == std::string::npos)
+    return std::string();
+  return Text.substr(Begin, End - Begin);
+}
+
+std::size_t countOccurrences(const std::string &Haystack, const char *Needle) {
+  const std::string N(Needle);
+  std::size_t Count = 0;
+  std::size_t Pos = 0;
+  while ((Pos = Haystack.find(N, Pos)) != std::string::npos) {
+    ++Count;
+    Pos += N.size();
+  }
+  return Count;
+}
+
+// 校验 clang -fsyntax-only 0 error / 0 warning：同时检查退出码与 stderr 为空，
+// 并用 -Werror 将 warning 升级为错误，避免只检查返回码漏掉诊断。
+// Target 非空时追加 `-target <Target>`，用于 32-bit 等非宿主目标校验。
+bool clangSyntaxClean(const std::string &Path, std::string &DiagOut,
+                      const char *Target = nullptr) {
+  static int DiagCounter = 0;
+  ScopedTempFile Err("/tmp/notdec-clang-diag-" + std::to_string(::getpid()) +
+                     "-" + std::to_string(++DiagCounter) + ".txt");
+  std::string Cmd = std::string(ClangPath) + " -fsyntax-only -Werror";
+  if (Target != nullptr && *Target != '\0') {
+    Cmd += std::string(" -target ") + Target;
+  }
+  Cmd += " -x c " + Path + " 2> " + Err.Path;
+  int Rc = std::system(Cmd.c_str());
+  std::ifstream In(Err.Path);
+  DiagOut.assign((std::istreambuf_iterator<char>(In)),
+                 std::istreambuf_iterator<char>());
+  if (Rc != 0 || !DiagOut.empty()) {
+    llvm::errs() << "FAIL: clang -fsyntax-only -Werror reported diagnostics "
+                    "(rc="
+                 << Rc << ")\n"
+                 << DiagOut << "\n";
+    return false;
+  }
+  return true;
+}
+
+// 回归：llvm.memmove intrinsic 应映射为 C 的 memmove 调用与标准声明
+// `void *memmove(void *destination, const void *source, size_t num);`，
+// 且不把原始 llvm.memmove intrinsic 名称带进 C 产物。
+void testMemmoveIntrinsicDeclaration() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-memmove-intrinsic-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *VoidTy = llvm::Type::getVoidTy(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *CopyTy = llvm::FunctionType::get(VoidTy, {PtrTy, PtrTy},
+                                         /*isVarArg=*/false);
+  auto *Copy = llvm::Function::Create(
+      CopyTy, llvm::GlobalValue::ExternalLinkage, "copy_range", M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Copy);
+  llvm::IRBuilder<> Builder(Entry);
+  Builder.CreateMemMove(Copy->getArg(0), llvm::MaybeAlign(1), Copy->getArg(1),
+                        llvm::MaybeAlign(1), Builder.getInt64(8),
+                        /*isVolatile=*/false);
+  Builder.CreateRetVoid();
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  ScopedTempFile Temp("/tmp/notdec-memmove-intrinsic-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::decompileModule(M, MAM, Out, std::move(Opts), makeMemoryResult());
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("memmove-intrinsic: decompiled output is non-empty", !C.empty(), C);
+  const std::string FunctionMarker = "// ====== Function Definitions ======";
+  std::size_t FunctionPos = C.find(FunctionMarker);
+  check("memmove-intrinsic: output has function definitions section",
+        FunctionPos != std::string::npos, C);
+  std::string FunctionBody =
+      FunctionPos == std::string::npos ? std::string() : C.substr(FunctionPos);
+  std::string Decls = extractSection(
+      C, "// ====== Function Declarations ======",
+      "// ====== End of Function Declarations ======");
+  check("memmove-intrinsic: lowered to memmove call",
+        contains(FunctionBody, "memmove("), C);
+  check("memmove-intrinsic: standard memmove declaration emitted",
+        contains(Decls,
+                 "void *memmove(void *destination, const void *source, "
+                 "unsigned long num)"),
+        Decls);
+  check("memmove-intrinsic: raw llvm.memmove name absent",
+        !contains(C, "llvm.memmove"), C);
+  std::string ClangDiag;
+  check("memmove-intrinsic: generated C passes clang -fsyntax-only with 0 "
+        "error / 0 warning",
+        clangSyntaxClean(Path, ClangDiag), ClangDiag);
+}
+
+// 回归：模块里已存在非 intrinsic 的 `memmove` 声明时，llvm.memmove intrinsic
+// 应复用该声明，不重复生成第二个 memmove 声明。
+void testMemmoveIntrinsicReusesExistingDeclaration() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-memmove-reuse-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *VoidTy = llvm::Type::getVoidTy(Ctx);
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *ExistingMemmoveTy =
+      llvm::FunctionType::get(PtrTy, {PtrTy, PtrTy, I64},
+                              /*isVarArg=*/false);
+  auto *ExistingMemmove = llvm::Function::Create(
+      ExistingMemmoveTy, llvm::GlobalValue::ExternalLinkage, "memmove", M);
+
+  auto *CopyTy = llvm::FunctionType::get(VoidTy, {PtrTy, PtrTy},
+                                         /*isVarArg=*/false);
+  auto *Copy = llvm::Function::Create(
+      CopyTy, llvm::GlobalValue::ExternalLinkage, "copy_range", M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Copy);
+  llvm::IRBuilder<> Builder(Entry);
+  Builder.CreateMemMove(Copy->getArg(0), llvm::MaybeAlign(1), Copy->getArg(1),
+                        llvm::MaybeAlign(1), Builder.getInt64(8),
+                        /*isVolatile=*/false);
+  Builder.CreateRetVoid();
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  ScopedTempFile Temp("/tmp/notdec-memmove-reuse-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  // 让既有外部声明 memmove 的恢复原型与 C 标准 memmove 一致，避免 clang
+  // 对不兼容的库函数重声明告警；既有声明仍来自非 intrinsic 的 IR 函数，
+  // intrinsic 调用应复用它而不是新建 destination/source/num 声明。
+  std::unique_ptr<llvm2c::HTypeResult> Result = makeMemoryResult();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *VoidPtr = HTCtx->getPointerType(false, 64, nullptr);
+  auto *ConstVoidPtr =
+      HTCtx->getPointerType(false, 64, nullptr, /*PointeeConst=*/true);
+  auto *U64 = HTCtx->getIntegerType(false, 64, /*IsUnsigned=*/true);
+  llvm2c::ExternalDeclPrototypeOverride Override;
+  Override.ParamTypeOverrides = {VoidPtr, ConstVoidPtr, U64};
+  Result->ExternalDeclPrototypes[ExistingMemmove] = Override;
+  llvm2c::decompileModule(M, MAM, Out, std::move(Opts), std::move(Result));
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("memmove-reuse: decompiled output is non-empty", !C.empty(), C);
+  const std::string FunctionMarker = "// ====== Function Definitions ======";
+  std::size_t FunctionPos = C.find(FunctionMarker);
+  check("memmove-reuse: output has function definitions section",
+        FunctionPos != std::string::npos, C);
+  std::string FunctionBody =
+      FunctionPos == std::string::npos ? std::string() : C.substr(FunctionPos);
+  std::string Decls = extractSection(
+      C, "// ====== Function Declarations ======",
+      "// ====== End of Function Declarations ======");
+  check("memmove-reuse: lowered to memmove call",
+        contains(FunctionBody, "memmove("), C);
+  check("memmove-reuse: exactly one memmove declaration emitted",
+        countOccurrences(Decls, "memmove(") == 1, Decls);
+  check("memmove-reuse: existing non-intrinsic declaration reused",
+        contains(Decls, "void *memmove(void *arg0, const void *arg1, "
+                        "unsigned long arg2)") &&
+            !contains(Decls, "destination"),
+        Decls);
+  check("memmove-reuse: raw llvm.memmove name absent",
+        !contains(C, "llvm.memmove"), C);
+  std::string ClangDiag;
+  check("memmove-reuse: generated C passes clang -fsyntax-only with 0 "
+        "error / 0 warning",
+        clangSyntaxClean(Path, ClangDiag), ClangDiag);
+}
+
+// 回归：llvm.memcpy intrinsic 应映射为标准 C 声明
+// `void *memcpy(void *destination, const void *source, size_t num);`，
+// 第 2 参数必须是 pointee-const（`const void *`）而非 `void *const`，
+// 且 length 参数随目标字长映射为 size_t（x86_64 -> unsigned long）。
+void testMemcpyIntrinsicDeclaration() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-memcpy-intrinsic-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *VoidTy = llvm::Type::getVoidTy(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *CopyTy = llvm::FunctionType::get(VoidTy, {PtrTy, PtrTy},
+                                         /*isVarArg=*/false);
+  auto *Copy = llvm::Function::Create(
+      CopyTy, llvm::GlobalValue::ExternalLinkage, "copy_range", M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Copy);
+  llvm::IRBuilder<> Builder(Entry);
+  Builder.CreateMemCpy(Copy->getArg(0), llvm::MaybeAlign(1), Copy->getArg(1),
+                       llvm::MaybeAlign(1), Builder.getInt64(8),
+                       /*isVolatile=*/false);
+  Builder.CreateRetVoid();
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  ScopedTempFile Temp("/tmp/notdec-memcpy-intrinsic-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::decompileModule(M, MAM, Out, std::move(Opts), makeMemoryResult());
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("memcpy-intrinsic: decompiled output is non-empty", !C.empty(), C);
+  const std::string FunctionMarker = "// ====== Function Definitions ======";
+  std::size_t FunctionPos = C.find(FunctionMarker);
+  check("memcpy-intrinsic: output has function definitions section",
+        FunctionPos != std::string::npos, C);
+  std::string FunctionBody =
+      FunctionPos == std::string::npos ? std::string() : C.substr(FunctionPos);
+  std::string Decls = extractSection(
+      C, "// ====== Function Declarations ======",
+      "// ====== End of Function Declarations ======");
+  check("memcpy-intrinsic: lowered to memcpy call",
+        contains(FunctionBody, "memcpy("), C);
+  check("memcpy-intrinsic: standard memcpy declaration emitted",
+        contains(Decls,
+                 "void *memcpy(void *destination, const void *source, "
+                 "unsigned long num)"),
+        Decls);
+  check("memcpy-intrinsic: source is pointee-const, not void *const",
+        !contains(C, "void *const source"), C);
+  check("memcpy-intrinsic: raw llvm.memcpy name absent",
+        !contains(C, "llvm.memcpy"), C);
+  std::string ClangDiag;
+  check("memcpy-intrinsic: generated C passes clang -fsyntax-only with 0 "
+        "error / 0 warning",
+        clangSyntaxClean(Path, ClangDiag), ClangDiag);
+}
+
+// 回归：32-bit 目标下 llvm.memmove.p0.p0.i32 的 length 参数是 size_t，
+// 应映射为 unsigned int（而非固定 unsigned long），并且 C 能在 i386 clang
+// 下 0 error / 0 warning 通过。
+void testMemmoveIntrinsic32BitSizeType() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-memmove-i386-test", Ctx);
+  M.setTargetTriple(llvm::Triple("i386-unknown-linux-gnu"));
+  M.setDataLayout("e-p:32:32");
+
+  auto *VoidTy = llvm::Type::getVoidTy(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *CopyTy = llvm::FunctionType::get(VoidTy, {PtrTy, PtrTy},
+                                         /*isVarArg=*/false);
+  auto *Copy = llvm::Function::Create(
+      CopyTy, llvm::GlobalValue::ExternalLinkage, "copy_range", M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Copy);
+  llvm::IRBuilder<> Builder(Entry);
+  Builder.CreateMemMove(Copy->getArg(0), llvm::MaybeAlign(1), Copy->getArg(1),
+                        llvm::MaybeAlign(1), Builder.getInt32(8),
+                        /*isVolatile=*/false);
+  Builder.CreateRetVoid();
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  ScopedTempFile Temp("/tmp/notdec-memmove-i386-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::decompileModule(M, MAM, Out, std::move(Opts), makeMemoryResult());
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("memmove-i386: decompiled output is non-empty", !C.empty(), C);
+  const std::string FunctionMarker = "// ====== Function Definitions ======";
+  std::size_t FunctionPos = C.find(FunctionMarker);
+  check("memmove-i386: output has function definitions section",
+        FunctionPos != std::string::npos, C);
+  std::string FunctionBody =
+      FunctionPos == std::string::npos ? std::string() : C.substr(FunctionPos);
+  std::string Decls = extractSection(
+      C, "// ====== Function Declarations ======",
+      "// ====== End of Function Declarations ======");
+  check("memmove-i386: lowered to memmove call",
+        contains(FunctionBody, "memmove("), C);
+  check("memmove-i386: 32-bit size_t in standard memmove declaration",
+        contains(Decls,
+                 "void *memmove(void *destination, const void *source, "
+                 "unsigned int num)"),
+        Decls);
+  check("memmove-i386: raw llvm.memmove name absent",
+        !contains(C, "llvm.memmove"), C);
+  std::string ClangDiag;
+  check("memmove-i386: generated C passes i386 clang -fsyntax-only with 0 "
+        "error / 0 warning",
+        clangSyntaxClean(Path, ClangDiag, "i386-unknown-linux-gnu"), ClangDiag);
+}
+
+// 回归：llvm.memmove 的常量全局地址实参（inttoptr i64 41040 -> global_2）
+// 在参数强转阶段应解析为 &global_2，且裁剪 isvolatile 后参数不错位。
+void testMemmoveIntrinsicConstantGlobalAddress() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-memmove-global-arg-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *VoidTy = llvm::Type::getVoidTy(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *CopyTy =
+      llvm::FunctionType::get(VoidTy, {PtrTy}, /*isVarArg=*/false);
+  auto *Copy = llvm::Function::Create(
+      CopyTy, llvm::GlobalValue::ExternalLinkage, "copy_to_global", M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Copy);
+  llvm::IRBuilder<> Builder(Entry);
+  auto *Dst =
+      Builder.CreateIntToPtr(Builder.getInt64(41040), Builder.getPtrTy());
+  Builder.CreateMemMove(Dst, llvm::MaybeAlign(1), Copy->getArg(0),
+                        llvm::MaybeAlign(1), Builder.getInt64(8),
+                        /*isVolatile=*/false);
+  Builder.CreateRetVoid();
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  ScopedTempFile Temp("/tmp/notdec-memmove-global-arg-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::decompileModule(M, MAM, Out, std::move(Opts), makeMemoryResult());
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("memmove-global-arg: decompiled output is non-empty", !C.empty(), C);
+  const std::string FunctionMarker = "// ====== Function Definitions ======";
+  std::size_t FunctionPos = C.find(FunctionMarker);
+  check("memmove-global-arg: output has function definitions section",
+        FunctionPos != std::string::npos, C);
+  std::string FunctionBody =
+      FunctionPos == std::string::npos ? std::string() : C.substr(FunctionPos);
+  check("memmove-global-arg: lowered to memmove call",
+        contains(FunctionBody, "memmove("), C);
+  check("memmove-global-arg: constant address 41040 resolves to &global_2",
+        contains(FunctionBody, "&global_2"), C);
+  check("memmove-global-arg: raw 41040L integer cast absent",
+        !contains(FunctionBody, "41040L"), C);
+  std::string ClangDiag;
+  check("memmove-global-arg: generated C passes clang -fsyntax-only with 0 "
+        "error / 0 warning",
+        clangSyntaxClean(Path, ClangDiag), ClangDiag);
+}
+
 } // namespace
  
 int main() {
@@ -1814,6 +2267,11 @@ int main() {
     testMarkedStackFrameDefaultNamesInline();
     testOrdinaryNamedFrameVarStaysTopLevel();
     testPackedNamedStackFrameInline();
+    testMemmoveIntrinsicDeclaration();
+    testMemmoveIntrinsicReusesExistingDeclaration();
+    testMemcpyIntrinsicDeclaration();
+    testMemmoveIntrinsic32BitSizeType();
+    testMemmoveIntrinsicConstantGlobalAddress();
   } catch (const std::exception &E) {
     llvm::errs() << "memory-decl-globals-test: FAILED: " << E.what() << "\n";
     return 1;
