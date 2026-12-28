@@ -392,6 +392,8 @@ getEventTopicArguments(const llvm::Instruction &I);
 Statement formatRevertStatement(
     const llvm::Instruction &I, llvm::StringRef Kind,
     std::set<const llvm::StoreInst *> *ConsumedStores = nullptr);
+std::optional<Statement> formatEvmRevertEscape(
+    const llvm::CallBase &Call, bool EmptyKind = false);
 Statement formatEventStatement(
     const llvm::Instruction &I, llvm::StringRef Kind,
     std::set<const llvm::StoreInst *> *ConsumedStores = nullptr);

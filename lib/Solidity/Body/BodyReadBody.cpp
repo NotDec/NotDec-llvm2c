@@ -557,6 +557,20 @@ const llvm::Value *memoryRegionBaseKey(const llvm::Value *V,
     }
     return nullptr;
   }
+  // Canonicalize constant integer addresses and null so a store through
+  // `inttoptr(0)`/`ptr null` and a consumer passing integer constant 0 share
+  // one base key.
+  if (llvm::isa<llvm::ConstantPointerNull>(V)) {
+    return llvm::ConstantInt::get(
+        llvm::Type::getIntNTy(V->getContext(), 256), 0);
+  }
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    if (CI->getBitWidth() <= 256) {
+      return llvm::ConstantInt::get(
+          llvm::Type::getIntNTy(CI->getContext(), 256),
+          CI->getValue().zextOrTrunc(256));
+    }
+  }
   return V;
 }
 
@@ -731,7 +745,7 @@ EscapedMemoryInfo computeEscapedMemoryInfo(
       } else if (Name == "evm_revert") {
         if (!HighLevelReverts.count(Call) && Call->arg_size() >= 3 &&
             NonZeroLength(2)) {
-          MarkWord(1, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/false);
+          MarkWord(1, /*RawIfEmpty=*/true, /*LowLevelConsumer=*/true);
         }
       } else if (Name.starts_with("evm_log") && Name.size() == 8) {
         if (Call->arg_size() >= 3 && NonZeroLength(2)) {
@@ -1355,7 +1369,9 @@ bool statementUnconditionallyTerminates(const Statement &Stmt) {
             return false;
           }
           const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
-          return Callee != nullptr && Callee->Name == "__evm_return";
+          return Callee != nullptr &&
+                 (Callee->Name == "__evm_return" ||
+                  Callee->Name == "__evm_revert");
         } else if constexpr (std::is_same_v<T, BlockStatement> ||
                              std::is_same_v<T, UncheckedBlockStatement>) {
           return blockUnconditionallyTerminates(Node.Body);
@@ -3451,9 +3467,14 @@ Block readBody(const llvm::Function &F,
         }
         if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
             Call != nullptr && isEvmRevertCall(*Call)) {
-          Out.push_back(addPayload(
-              Payloads,
-              makeStmt(RevertStatement{nullptr, {}, "unannotated_revert"})));
+          if (std::optional<Statement> Escape =
+                  formatEvmRevertEscape(*Call)) {
+            Out.push_back(addPayload(Payloads, std::move(*Escape)));
+          } else {
+            Out.push_back(addPayload(
+                Payloads,
+                makeStmt(RevertStatement{nullptr, {}, "unannotated_revert"})));
+          }
           continue;
         }
         if (std::optional<std::string> Kind =

@@ -556,16 +556,18 @@ bool isTerminalStatement(const Statement &Stmt) {
                   std::is_same_v<T, RequireStatement>) {
       return true;
     } else if constexpr (std::is_same_v<T, ExpressionStatement>) {
-      // __evm_return(offset, length) executes the EVM RETURN opcode inside
-      // its assembly body, so a function ending in that escape is terminal
-      // and must not get a bogus "recover remaining body" marker.
+      // __evm_return(offset, length) and __evm_revert(offset, length) execute
+      // the EVM RETURN / REVERT opcodes inside their assembly bodies, so a
+      // function ending in either escape is terminal and must not get a bogus
+      // "recover remaining body" marker.
       if (Node.Value != nullptr) {
         if (const auto *Call = std::get_if<CallExpr>(&Node.Value->Node);
             Call != nullptr && Call->Callee != nullptr) {
           if (const auto *Callee =
                   std::get_if<IdentifierExpr>(&Call->Callee->Node);
               Callee != nullptr) {
-            return Callee->Name == "__evm_return";
+            return Callee->Name == "__evm_return" ||
+                   Callee->Name == "__evm_revert";
           }
         }
       }

@@ -3,6 +3,45 @@
 namespace notdec::backend::solidity::detail {
 
 
+// Render an un-restored non-empty evm_revert as the __evm_revert(offset, size)
+// escape, keeping the payload memory writes that precede it in the body.  An
+// empty revert (kind "empty" or a constant zero size) returns nullopt so the
+// caller keeps `revert(); // empty`, whose require() folding depends on the
+// comment.  Unresolved operands also return nullopt: the conservative fallback
+// comment never adds a new unresolved value to the compile ratchet.
+std::optional<Statement> formatEvmRevertEscape(const llvm::CallBase &Call,
+                                               bool EmptyKind) {
+  if (EmptyKind || Call.arg_size() < 3) {
+    return std::nullopt;
+  }
+  if (std::optional<llvm::APInt> Size =
+          constantIntValue(Call.getArgOperand(2));
+      Size.has_value() && Size->isZero()) {
+    return std::nullopt;
+  }
+  auto SavedAllocBases = currentContext().AllocBases;
+  const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+  auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+  auto SavedAllocState = saveAllocLocalState();
+  ExprPtr Offset = wordOperandExpr(valueExpr(*Call.getArgOperand(1)),
+                                   *Call.getArgOperand(1));
+  ExprPtr Size = wordOperandExpr(valueExpr(*Call.getArgOperand(2)),
+                                 *Call.getArgOperand(2));
+  if (containsUnresolvedValue(Offset) || containsBareDynamicValue(Offset) ||
+      containsUnresolvedValue(Size) || containsBareDynamicValue(Size)) {
+    currentContext().AllocBases = std::move(SavedAllocBases);
+    currentContext().NextAllocBase = SavedNextAllocBase;
+    currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+    restoreAllocLocalState(std::move(SavedAllocState));
+    return std::nullopt;
+  }
+  recordIntrinsicUse("__evm_revert");
+  return makeStmt(ExpressionStatement{makeExpr(CallExpr{
+      makeExpr(IdentifierExpr{"__evm_revert"}),
+      {std::move(Offset), std::move(Size)}, {}})});
+}
+
+
 
 Statement formatRevertStatement(
     const llvm::Instruction &I, llvm::StringRef Kind,
@@ -959,6 +998,13 @@ Statement formatRevertStatement(
   if (std::optional<std::string> Length =
           getStringMetadata(I, "notdec.solidity_revert.error_string_length")) {
     Comment += ", string_length=" + *Length;
+  }
+
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+    if (std::optional<Statement> Escape =
+            formatEvmRevertEscape(*Call, Kind == "empty")) {
+      return std::move(*Escape);
+    }
   }
 
   return makeStmt(RevertStatement{nullptr, {}, std::move(Comment)});

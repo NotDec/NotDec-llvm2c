@@ -1591,6 +1591,11 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "length", "", false});
     Asm.Body = "return(offset, length)";
+  } else if (Name == "__evm_revert") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "length", "", false});
+    Asm.Body = "revert(offset, length)";
   } else {
     return Fn;
   }
