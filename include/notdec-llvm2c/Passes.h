@@ -6,13 +6,12 @@
 // 从 Utils.h 拆出来的：这些是"改 IR"的 pass，和 Utils.h 里的表达式/优先级
 // 工具没有关系。实现在 lib/notdec-llvm2c/Passes.cpp。
 
-#include <functional>
-#include <utility>
-
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
+
+#include "notdec-llvm2c/SSADemotion.h"
 
 namespace notdec::llvm2c {
 
@@ -51,9 +50,6 @@ struct ColdTailDupPass : llvm::PassInfoMixin<ColdTailDupPass> {
   static bool isRequired() { return true; }
 };
 
-using PhiCoalesceFn =
-    std::function<bool(const llvm::PHINode *, const llvm::PHINode *)>;
-
 // Demote phi to stack like Reg2mem pass. The difference is not demoting values
 // that escape the basic block, but only demote phis.
 struct DemotePhiPass : llvm::PassInfoMixin<DemotePhiPass> {
@@ -85,18 +81,8 @@ struct CanonicalizeGEPPass : llvm::PassInfoMixin<CanonicalizeGEPPass> {
   static bool isRequired() { return true; }
 };
 
-// Run the C backend's IR preparation passes: CFG cleanup, return/cold-tail
-// duplication, PHI-web demotion and a final CFG cleanup.
-void demoteSSA(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
-               PhiCoalesceFn CanCoalesce);
-
-// Keep a defaulted entry point without making two-argument calls ambiguous
-// with Interface.h's legacy `demoteSSA(M, MAM)` declaration.
-template <typename Fn = PhiCoalesceFn>
-inline void demoteSSA(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
-                      Fn &&CanCoalesce = nullptr) {
-  demoteSSA(M, MAM, PhiCoalesceFn(std::forward<Fn>(CanCoalesce)));
-}
+// 共享判定：模块目标三线以 evm 开头或带 notdec.evm 元数据即视为 EVM 模块。
+bool isEvmModule(const llvm::Module &M);
 
 } // namespace notdec::llvm2c
 

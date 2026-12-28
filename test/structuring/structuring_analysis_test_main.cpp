@@ -346,6 +346,8 @@ void testRegionSimplifierDuplicatesSmallTerminalExit();
 void testRegionSimplifierKeepsNonTerminalExit();
 void testRegionSimplifierKeepsLargeExit();
 void testRegionSimplifierKeepsTodoExit();
+void testRegionSimplifierKeepsSideEffectExit();
+void testRegionSimplifierDuplicatesPureExitWithFalseSideEffectHook();
 void testReduceIfPreservesStructuredHeaderRoot();
 void testReduceSwitchPreservesStructuredHeaderRoot();
 void testReduceIfSkipsAlreadyRenderedHeaderBranch();
@@ -726,6 +728,8 @@ int main() {
   testRegionSimplifierKeepsNonTerminalExit();
   testRegionSimplifierKeepsLargeExit();
   testRegionSimplifierKeepsTodoExit();
+  testRegionSimplifierKeepsSideEffectExit();
+  testRegionSimplifierDuplicatesPureExitWithFalseSideEffectHook();
   testReduceIfPreservesStructuredHeaderRoot();
   testReduceSwitchPreservesStructuredHeaderRoot();
   testReduceIfSkipsAlreadyRenderedHeaderBranch();

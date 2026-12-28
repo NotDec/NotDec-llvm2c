@@ -6,6 +6,7 @@ add_library(notdec-backend-c SHARED STATIC
     SAContext.cpp
     SAFuncContext.cpp
     CBackend.cpp
+    SSADemotion.cpp
     CBackendHelpers.cpp
     CFG.cpp
     CFGBuilder.cpp

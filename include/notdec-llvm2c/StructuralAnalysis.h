@@ -46,6 +46,7 @@
 #include "notdec-llvm2c/CCodeTransform.h"
 #include "notdec-llvm2c/CFG.h"
 #include "notdec-llvm2c/Interface.h"
+#include "notdec-llvm2c/SSADemotion.h"
 #include "notdec-llvm2c/StmtCFGPass.h"
 #include "notdec-llvm2c/TypeManager.h"
 #include "notdec-llvm2c/Utils.h"
@@ -53,9 +54,6 @@
 namespace notdec::llvm2c {
 class ExprBuilder;
 class CFGBuilder;
-
-void demoteSSAFixHT(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
-                    HTypeResult &HT, const char *DebugDir);
 
 // remove all array types within.
 clang::QualType removeArrayType(clang::ASTContext &Ctx, clang::QualType Ty);

@@ -34,31 +34,6 @@ namespace notdec::llvm2c {
 // demoteSSA 把 PHI 降到分配槽，CanonicalizeGEPPass 把不可读的 GEP 折叠成字节
 // 偏移，AdjustCFGPass 清理 CFG 形状，RetDupPass 复制返回块。
 
-/// Run the RegToMemPass to demote SSA to memory, i.e., eliminate Phi nodes.
-void demoteSSA(llvm::Module &M, llvm::ModuleAnalysisManager &MAM) {
-  demoteSSA(M, MAM, PhiCoalesceFn());
-}
-
-void demoteSSA(llvm::Module &M, llvm::ModuleAnalysisManager &MAM,
-               PhiCoalesceFn CanCoalesce) {
-  // llvm::errs() << "demoteSSA\n";
-  using namespace llvm;
-
-  ModulePassManager MPM;
-
-  MPM.addPass(createModuleToFunctionPassAdaptor(AdjustCFGPass()));
-  // MPM.addPass(VerifierPass());
-  MPM.addPass(createModuleToFunctionPassAdaptor(RetDupPass()));
-  // MPM.addPass(VerifierPass());
-  MPM.addPass(createModuleToFunctionPassAdaptor(ColdTailDupPass()));
-  // MPM.addPass(VerifierPass());
-  MPM.addPass(
-      createModuleToFunctionPassAdaptor(DemotePhiPass(std::move(CanCoalesce))));
-  // MPM.addPass(VerifierPass());
-  MPM.addPass(createModuleToFunctionPassAdaptor(AdjustCFGPass()));
-  MPM.run(M, MAM);
-}
-
 // ===============
 // Pass
 // ===============
@@ -1019,14 +994,14 @@ llvm::PreservedAnalyses RetDupPass::run(llvm::Function &F,
   return PreservedAnalyses::none();
 }
 
-namespace {
-
 bool isEvmModule(const llvm::Module &M) {
   if (llvm::StringRef(M.getTargetTriple().str()).starts_with("evm")) {
     return true;
   }
   return M.getNamedMetadata("notdec.evm") != nullptr;
 }
+
+namespace {
 
 bool isColdTailTerminator(llvm::Instruction *Term, llvm::BasicBlock *BB) {
   using namespace llvm;

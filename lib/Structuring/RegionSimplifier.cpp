@@ -44,6 +44,7 @@ struct SimplifyCounters {
   std::size_t ExitNotTerminal = 0;
   std::size_t ExitTooLarge = 0;
   std::size_t ExitTodo = 0;
+  std::size_t ExitSideEffect = 0;
   std::size_t ExitCopied = 0;
   // EmptyNodeRemover.
   std::size_t EmptyNodes = 0;
@@ -60,13 +61,14 @@ struct SimplifyCounters {
                  "tail-not-to-target=%zu tail-too-large=%zu rewritten=%zu "
                  "redundant-gotos=%zu exit-candidates=%zu exit-copied=%zu "
                  "exit-not-straight=%zu exit-not-terminal=%zu "
-                 "exit-too-large=%zu exit-todo=%zu empty-nodes=%zu "
+                 "exit-too-large=%zu exit-todo=%zu exit-side-effect=%zu "
+                 "empty-nodes=%zu "
                  "rejected-quality=%zu\n",
                  GotoBranches, TailMissing, TailNotLinear, TailSharedEntry,
                  TailNotFallingToTarget, TailTooLarge, Rewritten,
                  RedundantGotos, ExitCandidates, ExitCopied, ExitNotStraight,
-                 ExitNotTerminal, ExitTooLarge, ExitTodo, EmptyNodes,
-                 RejectedByQuality);
+                 ExitNotTerminal, ExitTooLarge, ExitTodo, ExitSideEffect,
+                 EmptyNodes, RejectedByQuality);
   }
 };
 
@@ -701,6 +703,16 @@ bool tryDuplicateExit(const StructuredCFG &Cfg, StructuredTree &Tree, NodeId Id,
     for (PayloadRef Ref : RunNode->Statements) {
       if (Cfg.payloadHasTodo(Ref)) {
         ++Counters.ExitTodo;
+        return false;
+      }
+      if (Cfg.payloadHasSideEffect(Ref)) {
+        if (simplifyDebugEnabled()) {
+          std::fprintf(stderr,
+                       "[simplify-exit] target=%u side-effect payload=%zu\n",
+                       static_cast<unsigned>(Goto->Target),
+                       static_cast<std::size_t>(Ref.Id));
+        }
+        ++Counters.ExitSideEffect;
         return false;
       }
     }

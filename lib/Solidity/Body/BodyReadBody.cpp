@@ -1224,6 +1224,27 @@ Block readBody(const llvm::Function &F,
         Payload);
   });
 
+  // An exit block with observable side effects (storage writes, external
+  // calls, emitted events, helper calls) must never be duplicated by the
+  // region simplifier.  Pure revert/return exits keep the existing copy
+  // budget and EVM require() folding behaviour.
+  Cfg.setPayloadSideEffectHook([&Payloads](PayloadRef Ref) -> bool {
+    if (!Ref.isValid() || Ref.Id >= Payloads.size()) {
+      return false;
+    }
+    const BodyBuilder::Payload &Payload = Payloads[Ref.Id];
+    return std::visit(
+        [](const auto &Node) -> bool {
+          using T = std::decay_t<decltype(Node)>;
+          if constexpr (std::is_same_v<T, Expression>) {
+            return payloadExpressionHasSideEffect(Node);
+          } else {
+            return payloadStatementHasSideEffect(Node);
+          }
+        },
+        Payload);
+  });
+
   // Diagnostic A/B hook (default preserves the registered default): the
   // Solidity render path otherwise hard-codes the structurer, so --algo cannot
   // select it.  NOTDEC_STRUCTURER=structured-phoenix|structured-goto|sailr.

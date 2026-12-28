@@ -199,6 +199,11 @@ using PayloadMaterializeResultHook =
 // Region simplifiers may copy payloads, and the compile ratchet counts TODO
 // occurrences in the rendered text, so a copy has to ask first.
 using PayloadTodoHook = std::function<bool(PayloadRef)>;
+// Some backends can also classify a payload as having observable side effects
+// (storage writes, external calls, emitted events, helper calls).  Exit
+// duplication must not execute such a payload twice; backends that do not set
+// this hook keep the previous behaviour (no side effects are reported).
+using PayloadSideEffectHook = std::function<bool(PayloadRef)>;
 
 struct StructuredSwitchCase {
   PayloadRef Value;
@@ -316,6 +321,13 @@ public:
     return PayloadTodoHookFn != nullptr && Ref.isValid() &&
            PayloadTodoHookFn(Ref);
   }
+  void setPayloadSideEffectHook(PayloadSideEffectHook Hook) {
+    PayloadSideEffectHookFn = std::move(Hook);
+  }
+  bool payloadHasSideEffect(PayloadRef Ref) const {
+    return PayloadSideEffectHookFn != nullptr && Ref.isValid() &&
+           PayloadSideEffectHookFn(Ref);
+  }
   bool hasPayloadMaterializeHook() const;
   bool hasPredecessorRewritePayloadMaterializeHook() const;
   bool hasGroupedPredecessorRewritePayloadMaterializeHook() const;
@@ -383,6 +395,7 @@ private:
   std::map<PayloadId, std::size_t> PayloadKeys;
   PayloadMaterializeResultHook MaterializeResultHook;
   PayloadTodoHook PayloadTodoHookFn;
+  PayloadSideEffectHook PayloadSideEffectHookFn;
   bool MaterializeHookSupportsPredecessorRewrite = false;
   bool MaterializeHookSupportsGroupedPredecessorRewrite = false;
   std::unordered_map<PayloadId, PayloadId> PayloadOrigins;

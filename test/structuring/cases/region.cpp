@@ -2075,6 +2075,25 @@ void testRegionSimplifierKeepsTodoExit() {
   assert(!runRegionSimplifiers(Cfg, Tree, Tree.root()));
   assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
 }
+void testRegionSimplifierKeepsSideEffectExit() {
+  StructuredCFG Cfg = buildGuardTailCfg(/*TerminalExit=*/true);
+  Cfg.setPayloadSideEffectHook([](PayloadRef Ref) { return Ref.Id == 61; });
+  GuardTailTree Built = buildGuardTailTree({{61}});
+  StructuredTree &Tree = Built.Tree;
+
+  assert(!runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
+}
+void testRegionSimplifierDuplicatesPureExitWithFalseSideEffectHook() {
+  StructuredCFG Cfg = buildGuardTailCfg(/*TerminalExit=*/true);
+  Cfg.setPayloadSideEffectHook([](PayloadRef) { return false; });
+  GuardTailTree Built = buildGuardTailTree({{61}});
+  StructuredTree &Tree = Built.Tree;
+
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 1);
+  assert(runRegionSimplifiers(Cfg, Tree, Tree.root()));
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+}
 
 namespace {
 

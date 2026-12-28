@@ -439,4 +439,316 @@ bool isTerminalStatement(const Statement &Stmt) {
   }, Stmt.Node);
 }
 
+namespace {
+
+bool identifierIsStorageVariable(const std::string &Name) {
+  const StorageSlotMap *Slots = currentContext().StorageSlots;
+  if (Slots == nullptr) {
+    return false;
+  }
+  for (const auto &Entry : *Slots) {
+    if (Entry.second.Name == Name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isSideEffectingBuiltinName(const std::string &Name) {
+  return Name == "__evm_sstore" || Name == "__evm_call" ||
+         Name == "__evm_callcode" || Name == "__evm_delegatecall" ||
+         Name == "__evm_staticcall" || Name == "__evm_create" ||
+         Name == "__evm_create2" || Name == "__evm_tstore" ||
+         Name == "__evm_mstore" || Name == "__evm_mstore8" ||
+         Name == "__evm_returndatacopy" || Name == "__evm_codecopy" ||
+         Name == "__evm_mcopy" || Name == "__evm_calldatacopy" ||
+         Name == "selfdestruct";
+}
+
+bool isSideEffectingMemberCall(const std::string &Member) {
+  return Member == "call" || Member == "callcode" ||
+         Member == "delegatecall" || Member == "staticcall" ||
+         Member == "send" || Member == "transfer";
+}
+
+bool isRenderedHelperName(const std::string &Name) {
+  const HelperRenderMap *Helpers = currentContext().Helpers;
+  if (Helpers == nullptr) {
+    return false;
+  }
+  for (const auto &Entry : *Helpers) {
+    if (Entry.second.Name == Name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isStorageLValue(const ExprPtr &Expr) {
+  if (Expr == nullptr) {
+    return false;
+  }
+  // A write through an index always targets container state (or is treated
+  // conservatively as observable); a direct identifier is state only when the
+  // contract's storage slot map names it.
+  if (std::holds_alternative<IndexAccessExpr>(Expr->Node)) {
+    return true;
+  }
+  if (const auto *Identifier = std::get_if<IdentifierExpr>(&Expr->Node)) {
+    return identifierIsStorageVariable(Identifier->Name);
+  }
+  if (const auto *Member = std::get_if<MemberAccessExpr>(&Expr->Node)) {
+    return isStorageLValue(Member->Base);
+  }
+  if (const auto *Tuple = std::get_if<TupleExpr>(&Expr->Node)) {
+    return std::any_of(Tuple->Elements.begin(), Tuple->Elements.end(),
+                       [](const ExprPtr &Element) {
+                         return isStorageLValue(Element);
+                       });
+  }
+  return false;
+}
+
+bool isMutatingUnaryOperator(const std::string &Operator) {
+  return Operator == "++" || Operator == "--" || Operator == "delete";
+}
+
+const Expression *unwrapCallCallee(const Expression *Callee) {
+  while (Callee != nullptr) {
+    const auto *Options = std::get_if<FunctionCallOptionsExpr>(&Callee->Node);
+    if (Options == nullptr) {
+      break;
+    }
+    Callee = Options->Callee.get();
+  }
+  return Callee;
+}
+
+bool expressionHasSideEffectImpl(
+    const Expression &Expr,
+    llvm::SmallPtrSet<const Expression *, 32> &Visited);
+bool statementHasSideEffectImpl(
+    const Statement &Stmt,
+    llvm::SmallPtrSet<const Expression *, 32> &Visited);
+
+bool exprPtrHasSideEffect(
+    const ExprPtr &Expr,
+    llvm::SmallPtrSet<const Expression *, 32> &Visited) {
+  return Expr != nullptr && expressionHasSideEffectImpl(*Expr, Visited);
+}
+
+bool blockPtrHasSideEffect(
+    const BlockPtr &Body,
+    llvm::SmallPtrSet<const Expression *, 32> &Visited) {
+  if (Body == nullptr) {
+    return false;
+  }
+  for (const Statement &Stmt : Body->Statements) {
+    if (statementHasSideEffectImpl(Stmt, Visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool callExprHasSideEffect(
+    const CallExpr &Node,
+    llvm::SmallPtrSet<const Expression *, 32> &Visited) {
+  const Expression *Callee = unwrapCallCallee(Node.Callee.get());
+  if (Callee != nullptr) {
+    if (const auto *Identifier = std::get_if<IdentifierExpr>(&Callee->Node)) {
+      if (isSideEffectingBuiltinName(Identifier->Name) ||
+          isRenderedHelperName(Identifier->Name)) {
+        return true;
+      }
+    } else if (const auto *Member =
+                   std::get_if<MemberAccessExpr>(&Callee->Node)) {
+      if (isSideEffectingMemberCall(Member->Member)) {
+        return true;
+      }
+    }
+  }
+  if (exprPtrHasSideEffect(Node.Callee, Visited)) {
+    return true;
+  }
+  for (const ExprPtr &Arg : Node.Arguments) {
+    if (exprPtrHasSideEffect(Arg, Visited)) {
+      return true;
+    }
+  }
+  for (const NamedArgument &Arg : Node.NamedArguments) {
+    if (exprPtrHasSideEffect(Arg.Value, Visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool expressionHasSideEffectImpl(
+    const Expression &Expr,
+    llvm::SmallPtrSet<const Expression *, 32> &Visited) {
+  if (!Visited.insert(&Expr).second) {
+    return false;
+  }
+  return std::visit(
+      [&](const auto &Node) -> bool {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, IdentifierExpr> ||
+                      std::is_same_v<T, TypeNameExpr> ||
+                      std::is_same_v<T, LiteralExpr> ||
+                      std::is_same_v<T, UnresolvedValueExpr> ||
+                      std::is_same_v<T, TodoConditionExpr> ||
+                      std::is_same_v<T, NewExpr> ||
+                      std::is_same_v<T, MetaTypeExpr>) {
+          return false;
+        } else if constexpr (std::is_same_v<T, MemberAccessExpr>) {
+          return exprPtrHasSideEffect(Node.Base, Visited);
+        } else if constexpr (std::is_same_v<T, IndexAccessExpr>) {
+          return exprPtrHasSideEffect(Node.Base, Visited) ||
+                 exprPtrHasSideEffect(Node.Index, Visited);
+        } else if constexpr (std::is_same_v<T, IndexRangeAccessExpr>) {
+          return exprPtrHasSideEffect(Node.Base, Visited) ||
+                 exprPtrHasSideEffect(Node.Start, Visited) ||
+                 exprPtrHasSideEffect(Node.End, Visited);
+        } else if constexpr (std::is_same_v<T, FunctionCallOptionsExpr>) {
+          if (exprPtrHasSideEffect(Node.Callee, Visited)) {
+            return true;
+          }
+          for (const NamedArgument &Option : Node.Options) {
+            if (exprPtrHasSideEffect(Option.Value, Visited)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          if (isMutatingUnaryOperator(Node.Operator) &&
+              isStorageLValue(Node.Operand)) {
+            return true;
+          }
+          return exprPtrHasSideEffect(Node.Operand, Visited);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+          return exprPtrHasSideEffect(Node.Left, Visited) ||
+                 exprPtrHasSideEffect(Node.Right, Visited);
+        } else if constexpr (std::is_same_v<T, ConditionalExpr>) {
+          return exprPtrHasSideEffect(Node.Condition, Visited) ||
+                 exprPtrHasSideEffect(Node.TrueValue, Visited) ||
+                 exprPtrHasSideEffect(Node.FalseValue, Visited);
+        } else if constexpr (std::is_same_v<T, AssignmentExpr>) {
+          if (isStorageLValue(Node.Left)) {
+            return true;
+          }
+          return exprPtrHasSideEffect(Node.Left, Visited) ||
+                 exprPtrHasSideEffect(Node.Right, Visited);
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+          return callExprHasSideEffect(Node, Visited);
+        } else if constexpr (std::is_same_v<T, TupleExpr> ||
+                             std::is_same_v<T, InlineArrayExpr>) {
+          for (const ExprPtr &Element : Node.Elements) {
+            if (exprPtrHasSideEffect(Element, Visited)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        return false;
+      },
+      Expr.Node);
+}
+
+bool statementHasSideEffectImpl(
+    const Statement &Stmt,
+    llvm::SmallPtrSet<const Expression *, 32> &Visited) {
+  return std::visit(
+      [&](const auto &Node) -> bool {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, CommentStatement> ||
+                      std::is_same_v<T, BreakStatement> ||
+                      std::is_same_v<T, ContinueStatement>) {
+          return false;
+        } else if constexpr (std::is_same_v<T, EmitStatement> ||
+                             std::is_same_v<T, AssemblyStatement>) {
+          return true;
+        } else if constexpr (std::is_same_v<T, ReturnStatement> ||
+                             std::is_same_v<T, ExpressionStatement>) {
+          return exprPtrHasSideEffect(Node.Value, Visited);
+        } else if constexpr (std::is_same_v<T, VariableDeclarationStatement>) {
+          return exprPtrHasSideEffect(Node.InitialValue, Visited);
+        } else if constexpr (std::is_same_v<T, RevertStatement>) {
+          if (exprPtrHasSideEffect(Node.Error, Visited)) {
+            return true;
+          }
+          for (const ExprPtr &Arg : Node.Arguments) {
+            if (exprPtrHasSideEffect(Arg, Visited)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, RequireStatement>) {
+          if (exprPtrHasSideEffect(Node.Condition, Visited)) {
+            return true;
+          }
+          for (const ExprPtr &Arg : Node.Arguments) {
+            if (exprPtrHasSideEffect(Arg, Visited)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, IfStatement>) {
+          return exprPtrHasSideEffect(Node.Condition, Visited) ||
+                 blockPtrHasSideEffect(Node.Then, Visited) ||
+                 blockPtrHasSideEffect(Node.Else, Visited);
+        } else if constexpr (std::is_same_v<T, ForStatement>) {
+          if (Node.Init != nullptr &&
+              statementHasSideEffectImpl(*Node.Init, Visited)) {
+            return true;
+          }
+          if (exprPtrHasSideEffect(Node.Condition, Visited) ||
+              exprPtrHasSideEffect(Node.Loop, Visited)) {
+            return true;
+          }
+          return Node.Body != nullptr &&
+                 statementHasSideEffectImpl(*Node.Body, Visited);
+        } else if constexpr (std::is_same_v<T, WhileStatement>) {
+          return exprPtrHasSideEffect(Node.Condition, Visited) ||
+                 blockPtrHasSideEffect(Node.Body, Visited);
+        } else if constexpr (std::is_same_v<T, DoWhileStatement>) {
+          if (Node.Body != nullptr &&
+              statementHasSideEffectImpl(*Node.Body, Visited)) {
+            return true;
+          }
+          return exprPtrHasSideEffect(Node.Condition, Visited);
+        } else if constexpr (std::is_same_v<T, TryStatement>) {
+          if (exprPtrHasSideEffect(Node.ExternalCall, Visited)) {
+            return true;
+          }
+          if (blockPtrHasSideEffect(Node.Body, Visited)) {
+            return true;
+          }
+          for (const TryCatchClause &Clause : Node.Catches) {
+            if (blockPtrHasSideEffect(Clause.Body, Visited)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, UncheckedBlockStatement> ||
+                             std::is_same_v<T, BlockStatement>) {
+          return blockPtrHasSideEffect(Node.Body, Visited);
+        }
+        return false;
+      },
+      Stmt.Node);
+}
+
+} // namespace
+
+bool payloadExpressionHasSideEffect(const Expression &Expr) {
+  llvm::SmallPtrSet<const Expression *, 32> Visited;
+  return expressionHasSideEffectImpl(Expr, Visited);
+}
+
+bool payloadStatementHasSideEffect(const Statement &Stmt) {
+  llvm::SmallPtrSet<const Expression *, 32> Visited;
+  return statementHasSideEffectImpl(Stmt, Visited);
+}
+
 } // namespace notdec::backend::solidity::detail

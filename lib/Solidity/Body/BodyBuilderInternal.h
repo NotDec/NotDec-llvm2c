@@ -280,6 +280,8 @@ void collectUnresolvedTexts(const ExprPtr &Expr,
                             std::vector<std::string> &Out);
 bool payloadStatementHasRecoveryGap(const Statement &Stmt);
 bool payloadBlockHasRecoveryGap(const Block &Body);
+bool payloadExpressionHasSideEffect(const Expression &Expr);
+bool payloadStatementHasSideEffect(const Statement &Stmt);
 bool containsBareDynamicValueImpl(
     const ExprPtr &Expr,
     llvm::SmallPtrSet<const Expression *, 32> &Visited);
