@@ -605,7 +605,7 @@ bool isSideEffectingBuiltinName(const std::string &Name) {
          Name == "__evm_callcode" || Name == "__evm_delegatecall" ||
          Name == "__evm_staticcall" || Name == "__evm_create" ||
          Name == "__evm_create2" || Name == "__evm_tstore" ||
-         Name == "__evm_alloc" ||
+         Name == "__evm_alloc" || Name == "__evm_finalize_alloc" ||
          Name == "__evm_mstore" || Name == "__evm_mstore8" ||
          Name == "__evm_returndatacopy" || Name == "__evm_codecopy" ||
          Name == "__evm_mcopy" || Name == "__evm_calldatacopy" ||
@@ -620,10 +620,10 @@ bool isObservableSideEffectingBuiltinName(const std::string &Name) {
   if (!isSideEffectingBuiltinName(Name)) {
     return false;
   }
-  return Name != "__evm_alloc" && Name != "__evm_mstore" &&
-         Name != "__evm_mstore8" && Name != "__evm_returndatacopy" &&
-         Name != "__evm_codecopy" && Name != "__evm_mcopy" &&
-         Name != "__evm_calldatacopy";
+  return Name != "__evm_alloc" && Name != "__evm_finalize_alloc" &&
+         Name != "__evm_mstore" && Name != "__evm_mstore8" &&
+         Name != "__evm_returndatacopy" && Name != "__evm_codecopy" &&
+         Name != "__evm_mcopy" && Name != "__evm_calldatacopy";
 }
 
 bool isSideEffectingMemberCall(const std::string &Member) {

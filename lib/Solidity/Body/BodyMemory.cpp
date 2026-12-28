@@ -286,6 +286,10 @@ std::optional<ExprPtr> allocBaseForPointer(const llvm::Value *Ptr) {
   if (Ptr == nullptr || !isHostAllocationPointer(Ptr)) {
     return std::nullopt;
   }
+  const auto *AllocCall = llvm::dyn_cast<llvm::CallBase>(Ptr);
+  const bool IsUnbounded =
+      AllocCall != nullptr && AllocCall->getCalledFunction() != nullptr &&
+      AllocCall->getCalledFunction()->getName() == "calloc_unbounded";
   // When the current function's alloc-local scope is active, every referenced
   // allocation gets one function-level local ("mem_N") that is assigned once
   // at the allocation's definition point with __evm_alloc(size).  All uses of
@@ -298,7 +302,7 @@ std::optional<ExprPtr> allocBaseForPointer(const llvm::Value *Ptr) {
     AllocLocalMap &Locals = *currentContext().AllocLocals;
     auto It = Locals.find(Ptr);
     if (It != Locals.end()) {
-      recordIntrinsicUse("__evm_alloc");
+      recordIntrinsicUse(IsUnbounded ? "__evm_mload" : "__evm_alloc");
       return makeExpr(IdentifierExpr{It->second});
     }
     const auto *Call = llvm::dyn_cast<llvm::CallBase>(Ptr);
@@ -324,7 +328,7 @@ std::optional<ExprPtr> allocBaseForPointer(const llvm::Value *Ptr) {
                  !Reserved.insert(Name).second);
         Locals.emplace(Ptr, Name);
         currentContext().AllocLocalNames->push_back(Name);
-        recordIntrinsicUse("__evm_alloc");
+        recordIntrinsicUse(IsUnbounded ? "__evm_mload" : "__evm_alloc");
         (void)SavedAllocState;
         return makeExpr(IdentifierExpr{Name});
       }
@@ -1060,6 +1064,13 @@ std::optional<ExprPtr> allocPointerAddressExpr(const llvm::Value *Ptr,
   }
   if (Ptr == nullptr) {
     return std::nullopt;
+  }
+  if (currentContext().MaterializedValues != nullptr &&
+      Ptr != currentContext().SkipMaterializedValue) {
+    if (auto It = currentContext().MaterializedValues->find(Ptr);
+        It != currentContext().MaterializedValues->end()) {
+      return makeExpr(IdentifierExpr{It->second});
+    }
   }
   Ptr = Ptr->stripPointerCasts();
   if (auto Base = allocBaseForPointer(Ptr)) {

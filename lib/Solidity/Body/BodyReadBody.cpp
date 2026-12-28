@@ -315,9 +315,173 @@ bool storageReadHasHazard(
           llvm::isa<llvm::FreezeInst>(UserInst) ||
           llvm::isa<llvm::BinaryOperator>(UserInst) ||
           llvm::isa<llvm::ICmpInst>(UserInst) ||
+          llvm::isa<llvm::GetElementPtrInst>(UserInst) ||
+          llvm::isa<llvm::LoadInst>(UserInst) ||
           llvm::isa<llvm::SelectInst>(UserInst)) {
         Worklist.push_back(UserInst);
         continue;
+      }
+      if (HasHazardAtSink(*UserInst)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool isConcreteStoreToSlot(const llvm::Instruction &I,
+                           const llvm::AllocaInst &Slot) {
+  const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I);
+  return Store != nullptr && Store->getPointerOperand() == &Slot &&
+         !llvm::isa<llvm::UndefValue, llvm::PoisonValue>(
+             Store->getValueOperand());
+}
+
+bool demotedLoadHasWriteHazard(
+    const llvm::LoadInst &Load, const llvm::AllocaInst &Slot,
+    const MaterializedValueMap &MaterializedValues,
+    const llvm::SmallPtrSetImpl<const llvm::BasicBlock *> &SlotWriteBlocks) {
+  auto BlockHasStoreBefore = [&](const llvm::BasicBlock &BB,
+                                 const llvm::Instruction &Sink) {
+    for (const llvm::Instruction &Cur : BB) {
+      if (&Cur == &Sink) {
+        break;
+      }
+      if (isConcreteStoreToSlot(Cur, Slot)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto BlockHasStoreAfter = [&](const llvm::Instruction &At) {
+    bool Seen = false;
+    for (const llvm::Instruction &Cur : *At.getParent()) {
+      if (&Cur == &At) {
+        Seen = true;
+        continue;
+      }
+      if (Seen && isConcreteStoreToSlot(Cur, Slot)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool AfterLoadStore = BlockHasStoreAfter(Load);
+  auto HasHazardAtSink = [&](const llvm::Instruction &Sink) {
+    if (&Sink == &Load) {
+      return false;
+    }
+    if (Sink.getParent() == Load.getParent()) {
+      if (!Load.comesBefore(&Sink)) {
+        return false;
+      }
+      for (const llvm::Instruction &Cur : *Load.getParent()) {
+        if (Load.comesBefore(&Cur) && Cur.comesBefore(&Sink) &&
+            isConcreteStoreToSlot(Cur, Slot)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    const llvm::BasicBlock *LoadBB = Load.getParent();
+    const llvm::BasicBlock *SinkBB = Sink.getParent();
+    const bool SinkBlockStoresBefore = BlockHasStoreBefore(*SinkBB, Sink);
+    const bool SinkBlockStoresAtOrAfter =
+        isConcreteStoreToSlot(Sink, Slot) || BlockHasStoreAfter(Sink);
+    llvm::SmallVector<std::pair<const llvm::BasicBlock *, bool>, 16>
+        Worklist;
+    llvm::SmallPtrSet<const llvm::BasicBlock *, 16> VisitedNoStore;
+    llvm::SmallPtrSet<const llvm::BasicBlock *, 16> VisitedStore;
+    // Re-entering the load's block re-executes the load, so the incoming
+    // back-edge does not carry the previous dynamic value to the sink.
+    VisitedNoStore.insert(LoadBB);
+    VisitedStore.insert(LoadBB);
+    auto Enqueue = [&](const llvm::BasicBlock *BB, bool HasStore) {
+      if (HasStore) {
+        if (!VisitedStore.insert(BB).second) {
+          return;
+        }
+      } else {
+        if (!VisitedNoStore.insert(BB).second) {
+          return;
+        }
+      }
+      Worklist.emplace_back(BB, HasStore);
+    };
+    const llvm::Instruction *LoadTerm = LoadBB->getTerminator();
+    if (LoadTerm != nullptr) {
+      for (unsigned I = 0; I < LoadTerm->getNumSuccessors(); ++I) {
+        Enqueue(LoadTerm->getSuccessor(I), AfterLoadStore);
+      }
+    }
+    while (!Worklist.empty()) {
+      auto [BB, SawStore] = Worklist.pop_back_val();
+      if (BB == SinkBB) {
+        if (SawStore || SinkBlockStoresBefore) {
+          return true;
+        }
+        const bool NextStore = SawStore || SinkBlockStoresAtOrAfter;
+        const llvm::Instruction *Term = BB->getTerminator();
+        if (Term != nullptr) {
+          for (unsigned I = 0; I < Term->getNumSuccessors(); ++I) {
+            Enqueue(Term->getSuccessor(I), NextStore);
+          }
+        }
+        continue;
+      }
+      const bool NextStore = SawStore || SlotWriteBlocks.count(BB) != 0;
+      const llvm::Instruction *Term = BB->getTerminator();
+      if (Term == nullptr) {
+        continue;
+      }
+      for (unsigned I = 0; I < Term->getNumSuccessors(); ++I) {
+        Enqueue(Term->getSuccessor(I), NextStore);
+      }
+    }
+    return false;
+  };
+  llvm::SmallPtrSet<const llvm::Instruction *, 32> Visited;
+  llvm::SmallVector<const llvm::Instruction *, 16> Worklist;
+  Visited.insert(&Load);
+  Worklist.push_back(&Load);
+  while (!Worklist.empty()) {
+    const llvm::Instruction *Current = Worklist.pop_back_val();
+    for (const llvm::User *User : Current->users()) {
+      const auto *UserInst = llvm::dyn_cast<llvm::Instruction>(User);
+      if (UserInst == nullptr) {
+        return true;
+      }
+      if (!Visited.insert(UserInst).second) {
+        continue;
+      }
+      if (Visited.size() > 64) {
+        return true;
+      }
+      if (MaterializedValues.count(UserInst) != 0) {
+        if (HasHazardAtSink(*UserInst)) {
+          return true;
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::CastInst>(UserInst) ||
+          llvm::isa<llvm::FreezeInst>(UserInst) ||
+          llvm::isa<llvm::BinaryOperator>(UserInst) ||
+          llvm::isa<llvm::ICmpInst>(UserInst) ||
+          llvm::isa<llvm::GetElementPtrInst>(UserInst) ||
+          llvm::isa<llvm::LoadInst>(UserInst) ||
+          llvm::isa<llvm::ExtractValueInst>(UserInst) ||
+          llvm::isa<llvm::SelectInst>(UserInst)) {
+        Worklist.push_back(UserInst);
+        continue;
+      }
+      if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(UserInst)) {
+        if (Call->getCalledFunction() != nullptr &&
+            !isStorageMutatingInstruction(*Call) &&
+            !isSideEffectingEvmIntrinsic(*Call) &&
+            !isRenderedHelperCall(*Call)) {
+          Worklist.push_back(UserInst);
+          continue;
+        }
       }
       if (HasHazardAtSink(*UserInst)) {
         return true;
@@ -2561,6 +2725,83 @@ Block readBody(const llvm::Function &F,
         }
       }
 
+      // C6: a load from a demoted SSA slot whose value flows to a later store
+      // to the same slot must snapshot the old slot value at the load point.
+      // Otherwise the store clobbers the slot and every rendered use of the
+      // load observes the new value (e.g. a do-while double increment or a
+      // parallel phi overwrite).
+      std::map<const llvm::AllocaInst *,
+               llvm::SmallPtrSet<const llvm::BasicBlock *, 8>>
+          SlotWriteBlocks;
+      for (const auto &Entry : DemotedValues) {
+        const auto *Slot = llvm::dyn_cast<llvm::AllocaInst>(Entry.first);
+        if (Slot == nullptr) {
+          continue;
+        }
+        for (const llvm::BasicBlock &BB : F) {
+          for (const llvm::Instruction &I : BB) {
+            if (isConcreteStoreToSlot(I, *Slot)) {
+              SlotWriteBlocks[Slot].insert(&BB);
+              break;
+            }
+          }
+        }
+      }
+      for (const llvm::BasicBlock &BB : F) {
+        if (!DT.isReachableFromEntry(&BB)) {
+          continue;
+        }
+        for (const llvm::Instruction &I : BB) {
+          const auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I);
+          if (Load == nullptr) {
+            continue;
+          }
+          const auto *Slot =
+              llvm::dyn_cast<llvm::AllocaInst>(Load->getPointerOperand());
+          if (Slot == nullptr || DemotedValues.count(Slot) == 0 ||
+              Load->use_empty() || MaterializedValues.count(Load) != 0) {
+            continue;
+          }
+          auto WriteIt = SlotWriteBlocks.find(Slot);
+          if (WriteIt == SlotWriteBlocks.end() || WriteIt->second.empty()) {
+            continue;
+          }
+          if (!demotedLoadHasWriteHazard(*Load, *Slot, MaterializedValues,
+                                         WriteIt->second)) {
+            continue;
+          }
+          const bool CrossOrMultiUse = !core::onlyUsedInCurrentBlock(*Load);
+          if (CrossOrMultiUse && !DominatesAllUsers(*Load)) {
+            continue;
+          }
+          auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+          auto SavedAllocBases = currentContext().AllocBases;
+          const unsigned SavedNextAllocBase =
+              currentContext().NextAllocBase;
+          auto SavedAllocState = saveAllocLocalState();
+          ExprPtr Preview;
+          if (Load->getType()->isPointerTy()) {
+            if (std::optional<ExprPtr> Addr =
+                    allocPointerAddressExpr(Load)) {
+              Preview = std::move(*Addr);
+            }
+          } else {
+            Preview = valueExpr(*Load);
+          }
+          bool PreviewValid =
+              Preview != nullptr && !containsUnresolvedValue(Preview) &&
+              !containsBareDynamicValue(Preview);
+          currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+          currentContext().AllocBases = std::move(SavedAllocBases);
+          currentContext().NextAllocBase = SavedNextAllocBase;
+          restoreAllocLocalState(std::move(SavedAllocState));
+          if (!PreviewValid) {
+            continue;
+          }
+          AddMaterialized(*Load);
+        }
+      }
+
       // C5: the pre-fixed-point pure-DAG pass could not materialize a shared
       // expression whose preview referenced a struct-return extractvalue or a
       // demoted slot (neither was named yet).  Re-run at a high threshold now
@@ -2893,7 +3134,17 @@ Block readBody(const llvm::Function &F,
           }
           if (!RenderedHelper) {
             SkipMaterializedValueScope SkipScope(&I);
-            Initializer = wordOperandExpr(valueExpr(I), I);
+            if (llvm::isa<llvm::LoadInst>(&I) &&
+                I.getType()->isPointerTy()) {
+              if (std::optional<ExprPtr> Addr =
+                      allocPointerAddressExpr(&I)) {
+                Initializer = std::move(*Addr);
+              } else {
+                Initializer = makeExpr(UnresolvedValueExpr{"ptr"});
+              }
+            } else {
+              Initializer = wordOperandExpr(valueExpr(I), I);
+            }
           }
           Out.push_back(addPayload(
               Payloads,
@@ -2921,32 +3172,82 @@ Block readBody(const llvm::Function &F,
             llvm::StringRef Name = Callee->getName();
             if (Name == "calloc" || Name == "calloc_unbounded") {
               if (const std::string *LocalName = allocLocalName(Call)) {
-                // Recompute the allocation extent at the definition point.
-                // The name only exists when the preview succeeded, so this
-                // must render; on the defensive failure path keep the
-                // declaration zero-initialized rather than emitting invalid
-                // code.
-                std::optional<ExprPtr> SizeExpr =
-                    allocationSizeExpr(*Call);
-                ExprPtr SizeInitializer;
-                if (SizeExpr.has_value() &&
-                    !containsUnresolvedValue(*SizeExpr) &&
-                    !containsBareDynamicValue(*SizeExpr)) {
-                  SizeInitializer = std::move(*SizeExpr);
+                if (Name == "calloc_unbounded") {
+                  recordIntrinsicUse("__evm_mload");
+                  Out.push_back(addPayload(
+                      Payloads,
+                      makeStmt(VariableDeclarationStatement{
+                          std::vector<std::optional<VariableDeclaration>>{
+                              VariableDeclaration{TypeRef{"uint256"}, "",
+                                                  *LocalName}},
+                          makeExpr(CallExpr{
+                              makeExpr(IdentifierExpr{"__evm_mload"}),
+                              {makeExpr(LiteralExpr{"64", ""})}, {}})})));
                 } else {
-                  SizeInitializer =
-                      makeExpr(LiteralExpr{"256", ""});
+                  // Recompute the allocation extent at the definition point.
+                  // The name only exists when the preview succeeded, so this
+                  // must render; on the defensive failure path keep the
+                  // declaration zero-initialized rather than emitting invalid
+                  // code.
+                  std::optional<ExprPtr> SizeExpr =
+                      allocationSizeExpr(*Call);
+                  ExprPtr SizeInitializer;
+                  if (SizeExpr.has_value() &&
+                      !containsUnresolvedValue(*SizeExpr) &&
+                      !containsBareDynamicValue(*SizeExpr)) {
+                    SizeInitializer = std::move(*SizeExpr);
+                  } else {
+                    SizeInitializer =
+                        makeExpr(LiteralExpr{"256", ""});
+                  }
+                  recordIntrinsicUse("__evm_alloc");
+                  Out.push_back(addPayload(
+                      Payloads,
+                      makeStmt(VariableDeclarationStatement{
+                          std::vector<std::optional<VariableDeclaration>>{
+                              VariableDeclaration{TypeRef{"uint256"}, "",
+                                                  *LocalName}},
+                          makeExpr(CallExpr{
+                              makeExpr(IdentifierExpr{"__evm_alloc"}),
+                              {std::move(SizeInitializer)}, {}})})));
                 }
-                recordIntrinsicUse("__evm_alloc");
-                Out.push_back(addPayload(
-                    Payloads,
-                    makeStmt(VariableDeclarationStatement{
-                        std::vector<std::optional<VariableDeclaration>>{
-                            VariableDeclaration{TypeRef{"uint256"}, "",
-                                                *LocalName}},
-                        makeExpr(CallExpr{
-                            makeExpr(IdentifierExpr{"__evm_alloc"}),
-                            {std::move(SizeInitializer)}, {}})})));
+              }
+              continue;
+            }
+            if (Name == "notdec_evm_finalize_alloc" &&
+                Call->arg_size() == 2) {
+              const llvm::Value *BasePtr = Call->getArgOperand(0);
+              if (const auto *PtrToInt =
+                      llvm::dyn_cast<llvm::PtrToIntInst>(BasePtr)) {
+                BasePtr = PtrToInt->getOperand(0);
+              }
+              BasePtr = BasePtr->stripPointerCasts();
+              if (const std::string *LocalName = allocLocalName(BasePtr)) {
+                auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+                auto SavedAllocBases = currentContext().AllocBases;
+                const unsigned SavedNextAllocBase =
+                    currentContext().NextAllocBase;
+                auto SavedAllocState = saveAllocLocalState();
+                ExprPtr SizeExpr = wordOperandExpr(
+                    valueExpr(*Call->getArgOperand(1)),
+                    *Call->getArgOperand(1));
+                if (!containsUnresolvedValue(SizeExpr) &&
+                    !containsBareDynamicValue(SizeExpr)) {
+                  recordIntrinsicUse("__evm_finalize_alloc");
+                  Out.push_back(addPayload(
+                      Payloads,
+                      makeStmt(ExpressionStatement{makeExpr(CallExpr{
+                          makeExpr(IdentifierExpr{"__evm_finalize_alloc"}),
+                          {makeExpr(IdentifierExpr{*LocalName}),
+                           std::move(SizeExpr)},
+                          {}})})));
+                } else {
+                  restoreAllocLocalState(std::move(SavedAllocState));
+                  currentContext().IntrinsicUses =
+                      std::move(SavedIntrinsicUses);
+                  currentContext().AllocBases = std::move(SavedAllocBases);
+                  currentContext().NextAllocBase = SavedNextAllocBase;
+                }
               }
               continue;
             }
@@ -3332,8 +3633,16 @@ Block readBody(const llvm::Function &F,
   if (Payloads.empty()) {
     return Result;
   }
+  const Statement *Last = nullptr;
+  for (auto It = Result.Statements.rbegin();
+       It != Result.Statements.rend(); ++It) {
+    if (!std::holds_alternative<CommentStatement>(It->Node)) {
+      Last = &*It;
+      break;
+    }
+  }
   if (!Result.Statements.empty() &&
-      !isTerminalStatement(Result.Statements.back())) {
+      (Last == nullptr || !isTerminalStatement(*Last))) {
     BodyCompletion Completion =
         analyzeBodyCompletion(Cfg, Tree, Tree.root());
     if (Completion.HasGoto || !Completion.ReachesExit) {

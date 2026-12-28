@@ -1555,6 +1555,13 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "ptr", "", false});
     Asm.Body = "ptr := mload(0x40) let padded := and(add(size, 31), not(31)) "
                "mstore(0x40, add(ptr, padded))";
+  } else if (Name == "__evm_finalize_alloc") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "base", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
+    Asm.Body = "let padded := and(add(size, 31), not(31)) "
+               "let next := add(base, padded) "
+               "if gt(next, mload(0x40)) { mstore(0x40, next) }";
   } else if (Name == "__evm_sstore") {
     Fn.Name = Name.str();
     // A storage write changes the state, so this escape keeps the default
