@@ -293,6 +293,8 @@ ExprPtr makeZeroCompareExpr(const llvm::Value &V, llvm::StringRef Operator);
 std::vector<ExprPtr> callArgExprs(const llvm::CallBase &Call);
 std::optional<llvm::APInt> evalConstantWord(const llvm::Value *V,
                                             unsigned Depth = 0);
+bool exprContainsRole(const ExprPtr &Expr, ArithExprRole Role);
+void wrapUncheckedStatements(Block &Body);
 bool needsSignedWidthBridge(const ExprPtr &Expr, llvm::StringRef TargetType);
 ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName);
 ExprPtr valueExpr(const llvm::Value &V, llvm::StringRef FallbackName = "ret0");

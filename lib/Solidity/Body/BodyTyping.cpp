@@ -318,6 +318,10 @@ std::optional<unsigned> signedIntegerExprWidthImpl(const ExprPtr &Expr,
       if (const auto *Callee =
               std::get_if<IdentifierExpr>(&Call->Callee->Node)) {
         Result = signedIntegerTypeWidth(Callee->Name);
+        if (!Result.has_value() &&
+            (Callee->Name == "__evm_sdiv" || Callee->Name == "__evm_smod")) {
+          Result = 256;
+        }
       }
     }
   } else if (const auto *Id = std::get_if<IdentifierExpr>(&Expr->Node)) {
@@ -543,6 +547,7 @@ ExprPtr wordifyOperandImpl(ExprPtr Expr,
       NewBinary.Left = std::move(NewLeft);
       NewBinary.Right = std::move(NewRight);
       Result = makeExpr(std::move(NewBinary));
+      copyExprRole(Expr.get(), Result.get());
     }
     Memo[Expr.get()] = Result;
     return Result;
@@ -964,6 +969,123 @@ std::optional<llvm::APInt> evalConstantWord(const llvm::Value *V,
   }
   if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V)) {
     return C->getValue();
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee == nullptr) {
+      return std::nullopt;
+    }
+    const llvm::StringRef Name = Callee->getName();
+    auto EvalArg = [&](unsigned Index) -> std::optional<llvm::APInt> {
+      if (Index >= Call->arg_size()) {
+        return std::nullopt;
+      }
+      return evalConstantWord(Call->getArgOperand(Index), Depth + 1);
+    };
+    if (Name == "evm_shl" || Name == "evm_shr" || Name == "evm_sar") {
+      if (Call->arg_size() != 2) {
+        return std::nullopt;
+      }
+      std::optional<llvm::APInt> Shift = EvalArg(0);
+      std::optional<llvm::APInt> Value = EvalArg(1);
+      if (!Shift.has_value() || !Value.has_value()) {
+        return std::nullopt;
+      }
+      const unsigned Width = Value->getBitWidth();
+      if (Shift->uge(Width)) {
+        if (Name == "evm_shl" || Name == "evm_shr") {
+          return llvm::APInt(Width, 0);
+        }
+        return Value->isNegative() ? llvm::APInt::getAllOnes(Width)
+                                   : llvm::APInt(Width, 0);
+      }
+      const unsigned Amount = Shift->getZExtValue();
+      if (Name == "evm_shl") {
+        return Value->shl(Amount);
+      }
+      if (Name == "evm_shr") {
+        return Value->lshr(Amount);
+      }
+      return Value->ashr(Amount);
+    }
+    if (Name == "evm_exp" || Name == "evm_div" || Name == "evm_mod" ||
+        Name == "evm_sdiv" || Name == "evm_smod") {
+      if (Call->arg_size() != 2) {
+        return std::nullopt;
+      }
+      std::optional<llvm::APInt> L = EvalArg(0);
+      std::optional<llvm::APInt> R = EvalArg(1);
+      if (!L.has_value() || !R.has_value() ||
+          L->getBitWidth() != R->getBitWidth()) {
+        return std::nullopt;
+      }
+      const unsigned Width = L->getBitWidth();
+      if (Name == "evm_exp") {
+        llvm::APInt Result(Width, 1);
+        llvm::APInt Base = *L;
+        llvm::APInt Exponent = *R;
+        while (!Exponent.isZero()) {
+          if (Exponent[0]) {
+            Result *= Base;
+          }
+          Exponent.lshrInPlace(1);
+          if (!Exponent.isZero()) {
+            Base *= Base;
+          }
+        }
+        return Result;
+      }
+      if (Name == "evm_div") {
+        return R->isZero() ? llvm::APInt(Width, 0) : L->udiv(*R);
+      }
+      if (Name == "evm_mod") {
+        return R->isZero() ? llvm::APInt(Width, 0) : L->urem(*R);
+      }
+      const llvm::APInt SignedMin = llvm::APInt::getSignedMinValue(Width);
+      const llvm::APInt MinusOne = llvm::APInt::getAllOnes(Width);
+      if (Name == "evm_sdiv") {
+        if (R->isZero()) {
+          return llvm::APInt(Width, 0);
+        }
+        if (*L == SignedMin && *R == MinusOne) {
+          return *L;
+        }
+        return L->sdiv(*R);
+      }
+      if (R->isZero()) {
+        return llvm::APInt(Width, 0);
+      }
+      if (*L == SignedMin && *R == MinusOne) {
+        return llvm::APInt(Width, 0);
+      }
+      return L->srem(*R);
+    }
+    if (Name == "evm_signextend") {
+      if (Call->arg_size() != 2) {
+        return std::nullopt;
+      }
+      std::optional<llvm::APInt> ByteIndex = EvalArg(0);
+      std::optional<llvm::APInt> Value = EvalArg(1);
+      if (!ByteIndex.has_value() || !Value.has_value()) {
+        return std::nullopt;
+      }
+      const unsigned Width = Value->getBitWidth();
+      if (Width <= 8) {
+        return *Value;
+      }
+      const unsigned MaxSignExtendIndex = Width / 8 - 1;
+      if (ByteIndex->uge(MaxSignExtendIndex)) {
+        return *Value;
+      }
+      const unsigned SignBit = (ByteIndex->getZExtValue() + 1) * 8 - 1;
+      const unsigned KeptBits = SignBit + 1;
+      const llvm::APInt LowMask = llvm::APInt::getLowBitsSet(Width, KeptBits);
+      if ((*Value)[SignBit]) {
+        return *Value | llvm::APInt::getHighBitsSet(Width, Width - KeptBits);
+      }
+      return *Value & LowMask;
+    }
+    return std::nullopt;
   }
   const auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(V);
   if (Op == nullptr) {

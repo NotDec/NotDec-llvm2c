@@ -2,6 +2,56 @@
 
 namespace notdec::backend::solidity::detail {
 
+namespace {
+
+bool isFoldableEvmArithmeticCall(llvm::StringRef Name) {
+  return Name == "evm_shl" || Name == "evm_shr" || Name == "evm_sar" ||
+         Name == "evm_exp" || Name == "evm_div" || Name == "evm_mod" ||
+         Name == "evm_sdiv" || Name == "evm_smod" ||
+         Name == "evm_signextend";
+}
+
+bool isSignedResultEvmArithmeticCall(llvm::StringRef Name) {
+  return Name == "evm_sdiv" || Name == "evm_smod" ||
+         Name == "evm_sar" || Name == "evm_signextend";
+}
+
+ExprPtr foldedEvmConstantExpr(const llvm::APInt &Folded,
+                              bool SignedResult) {
+  ExprPtr Literal = makeExpr(LiteralExpr{formatInteger(Folded), ""});
+  if (SignedResult && Folded.getBitWidth() > 1 && Folded.isNegative()) {
+    // formatInteger() renders sign-bit-set words through type(uint256).max,
+    // which is a uint256 expression.  Signed-returning EVM operations must
+    // produce an explicitly int256-typed constant when returned directly from
+    // an int256 function; Solidity rejects an implicit uint256 -> int256
+    // conversion.
+    return makeExpr(CallExpr{makeExpr(IdentifierExpr{"int256"}),
+                             {std::move(Literal)}, {}});
+  }
+  return Literal;
+}
+
+bool isSafelyNativeEvmDivision(const llvm::CallBase &Call,
+                               llvm::StringRef Name) {
+  if (Call.arg_size() != 2) {
+    return false;
+  }
+  std::optional<llvm::APInt> Divisor = evalConstantWord(Call.getArgOperand(1));
+  if (!Divisor.has_value() || Divisor->isZero()) {
+    return false;
+  }
+  // Solidity `int256 % -1` / `int256 / -1` reverts for the signed minimum,
+  // while EVM sdiv/smod wraps to min / 0.  Constant pairs are folded earlier,
+  // so a remaining constant -1 divisor with a dynamic numerator must use the
+  // EVM-semantic intrinsic unless CheckedBoundsPass proved the guard.
+  if ((Name == "evm_sdiv" || Name == "evm_smod") && Divisor->isAllOnes()) {
+    return false;
+  }
+  return true;
+}
+
+} // namespace
+
 
 
 ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
@@ -168,6 +218,41 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
     if (std::optional<llvm::APInt> Folded = evalConstantWord(Op)) {
       return makeExpr(LiteralExpr{formatInteger(*Folded), ""});
     }
+    if (Op->getOpcode() == llvm::Instruction::Add) {
+      if (std::optional<llvm::APInt> SubC =
+              checkedSubAddNegConstant(Op)) {
+        auto IsNegSubC = [&](const llvm::Value *Operand) -> bool {
+          std::optional<llvm::APInt> C = constantIntValue(Operand);
+          return C.has_value() && C->getBitWidth() == SubC->getBitWidth() &&
+                 *C == -(*SubC);
+        };
+        const llvm::Value *LhsOperand = nullptr;
+        const llvm::Value *ConstOperand = nullptr;
+        if (IsNegSubC(Op->getOperand(1))) {
+          LhsOperand = Op->getOperand(0);
+          ConstOperand = Op->getOperand(1);
+        } else if (IsNegSubC(Op->getOperand(0))) {
+          LhsOperand = Op->getOperand(1);
+          ConstOperand = Op->getOperand(0);
+        }
+        if (LhsOperand != nullptr && ConstOperand != nullptr) {
+          // The semantic marker proved `add lhs, -C` is checked subtraction;
+          // render it as native checked `lhs - C` so underflow preserves the
+          // Panic(0x11) check instead of folding to a `+ type(uint256).max`
+          // addition that always overflows.
+          ExprPtr Left = wordOperandExpr(valueExpr(*LhsOperand), *LhsOperand,
+                                         /*AllowSigned=*/false);
+          ExprPtr Right = makeExpr(LiteralExpr{formatInteger(*SubC), ""});
+          Right = wordOperandExpr(std::move(Right), *ConstOperand,
+                                  /*AllowSigned=*/false);
+          ExprPtr Result = makeBinaryExpr(
+              std::move(Left), "-", std::move(Right),
+              *binaryOperatorPrecedence(llvm::Instruction::Sub));
+          setExprRole(Result.get(), ArithExprRole::Checked);
+          return Result;
+        }
+      }
+    }
     if ((Op->getOpcode() == llvm::Instruction::SDiv ||
          Op->getOpcode() == llvm::Instruction::UDiv ||
          Op->getOpcode() == llvm::Instruction::SRem ||
@@ -213,17 +298,32 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
       bool AllowSigned = Op->getOpcode() == llvm::Instruction::SDiv ||
                          Op->getOpcode() == llvm::Instruction::SRem ||
                          Op->getOpcode() == llvm::Instruction::AShr;
-      return makeBinaryExpr(
+      ExprPtr Result = makeBinaryExpr(
           wordOperandExpr(valueExpr(*Op->getOperand(0)), *Op->getOperand(0),
                           AllowSigned),
           *Operator,
           wordOperandExpr(valueExpr(*Op->getOperand(1)), *Op->getOperand(1),
                           AllowSigned),
           Precedence);
+      if (Op->getOpcode() == llvm::Instruction::Add ||
+          Op->getOpcode() == llvm::Instruction::Sub ||
+          Op->getOpcode() == llvm::Instruction::Mul) {
+        setExprRole(Result.get(), isCheckedArithValue(Op)
+                                      ? ArithExprRole::Checked
+                                      : ArithExprRole::Unchecked);
+      }
+      return Result;
     }
   }
   if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&V)) {
     const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee != nullptr &&
+        isFoldableEvmArithmeticCall(Callee->getName())) {
+      if (std::optional<llvm::APInt> Folded = evalConstantWord(&V)) {
+        return foldedEvmConstantExpr(
+            *Folded, isSignedResultEvmArithmeticCall(Callee->getName()));
+      }
+    }
     if (std::optional<ExprPtr> StorageExpr = storageHelperExpr(*Call)) {
       if (!rendersAsContainerStateVariable(*StorageExpr)) {
         return *StorageExpr;
@@ -420,6 +520,23 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
               evmShiftOperatorText(Callee->getName())) {
         constexpr unsigned Precedence = 8;
         bool SignedShift = Callee->getName() == "evm_sar";
+        if (Callee->getName() == "evm_shl" && isCheckedArithValue(Call)) {
+          // CheckedBoundsPass proves exponent < 256 for a Solidity `2 ** e`
+          // guard, which the IR computes as `evm_shl(e, 1)`.  Render the
+          // checked exponentiation instead of an unchecked shift so the
+          // overflow panic semantics remain visible.
+          const llvm::Value *Exponent = Call->getArgOperand(0);
+          ExprPtr Base = makeExpr(CallExpr{
+              makeExpr(IdentifierExpr{"uint256"}),
+              {makeExpr(LiteralExpr{"2", ""})}, {}});
+          ExprPtr Right = wordOperandExpr(valueExpr(*Exponent), *Exponent,
+                                          /*AllowSigned=*/false);
+          ExprPtr Result = makeBinaryExpr(
+              std::move(Base), "**", std::move(Right),
+              evmBinaryOperatorPrecedence("evm_exp"));
+          setExprRole(Result.get(), ArithExprRole::Checked);
+          return Result;
+        }
         ExprPtr Left =
             SignedShift
                 ? signedWordExpr(valueExpr(*Call->getArgOperand(1)),
@@ -436,8 +553,50 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
       if (std::optional<llvm::StringRef> Operator =
               evmBinaryOperatorText(Callee->getName())) {
         unsigned Precedence = evmBinaryOperatorPrecedence(Callee->getName());
-        bool SignedOp = Callee->getName() == "evm_sdiv" ||
-                        Callee->getName() == "evm_smod";
+        const llvm::StringRef Name = Callee->getName();
+        bool SignedOp = Name == "evm_sdiv" || Name == "evm_smod";
+        if (Name == "evm_div" || Name == "evm_mod" || Name == "evm_sdiv" ||
+            Name == "evm_smod") {
+          bool Checked = isCheckedArithValue(Call);
+          if (!Checked && !isSafelyNativeEvmDivision(*Call, Name)) {
+            std::string Intrinsic = "__" + Name.str();
+            recordIntrinsicUse(Intrinsic);
+            ExprPtr Arg0 =
+                SignedOp ? signedWordExpr(valueExpr(*Call->getArgOperand(0)),
+                                          *Call->getArgOperand(0))
+                         : wordOperandExpr(valueExpr(*Call->getArgOperand(0)),
+                                           *Call->getArgOperand(0),
+                                           /*AllowSigned=*/false);
+            ExprPtr Arg1 =
+                SignedOp ? signedWordExpr(valueExpr(*Call->getArgOperand(1)),
+                                          *Call->getArgOperand(1))
+                         : wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
+                                           *Call->getArgOperand(1),
+                                           /*AllowSigned=*/false);
+            return makeExpr(CallExpr{makeExpr(IdentifierExpr{Intrinsic}),
+                                     {std::move(Arg0), std::move(Arg1)}, {}});
+          }
+          ExprPtr Left =
+              SignedOp
+                  ? signedWordExpr(valueExpr(*Call->getArgOperand(0)),
+                                   *Call->getArgOperand(0))
+                  : wordOperandExpr(valueExpr(*Call->getArgOperand(0)),
+                                    *Call->getArgOperand(0),
+                                    /*AllowSigned=*/false);
+          ExprPtr Right =
+              SignedOp
+                  ? signedWordExpr(valueExpr(*Call->getArgOperand(1)),
+                                   *Call->getArgOperand(1))
+                  : wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
+                                    *Call->getArgOperand(1),
+                                    /*AllowSigned=*/false);
+          ExprPtr Result = makeBinaryExpr(
+              std::move(Left), *Operator, std::move(Right), Precedence);
+          if (Checked) {
+            setExprRole(Result.get(), ArithExprRole::Checked);
+          }
+          return Result;
+        }
         ExprPtr Left =
             SignedOp
                 ? signedWordExpr(valueExpr(*Call->getArgOperand(0)),
@@ -450,9 +609,15 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
                                  *Call->getArgOperand(1))
                 : wordOperandExpr(valueExpr(*Call->getArgOperand(1)),
                                   *Call->getArgOperand(1), /*AllowSigned=*/false);
-        return makeBinaryExpr(
+        ExprPtr Result = makeBinaryExpr(
             std::move(Left), *Operator, std::move(Right),
             Precedence);
+        if (Name == "evm_exp") {
+          setExprRole(Result.get(), isCheckedArithValue(Call)
+                                        ? ArithExprRole::Checked
+                                        : ArithExprRole::Unchecked);
+        }
+        return Result;
       }
     }
     if (!Call->getType()->isVoidTy()) {

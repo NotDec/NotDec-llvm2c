@@ -981,6 +981,20 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "arg1", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := byte(arg0, arg1)";
+  } else if (Name == "__evm_div" || Name == "__evm_mod") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "arg0", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "arg1", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
+    Asm.Body = std::string("value := ") +
+               (Name == "__evm_div" ? "div" : "mod") + "(arg0, arg1)";
+  } else if (Name == "__evm_sdiv" || Name == "__evm_smod") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"int256"}, "arg0", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"int256"}, "arg1", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"int256"}, "value", "", false});
+    Asm.Body = std::string("value := ") +
+               (Name == "__evm_sdiv" ? "sdiv" : "smod") + "(arg0, arg1)";
   } else if (Name == "__evm_create") {
     Fn.Name = Name.str();
     // Creating a contract changes the state.

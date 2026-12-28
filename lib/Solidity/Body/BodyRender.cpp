@@ -166,6 +166,778 @@ ExprPtr negateConditionExpr(const ExprPtr &Condition) {
   return makeExpr(UnaryExpr{"!", Condition, /*Prefix=*/true, 30});
 }
 
+namespace {
+
+bool stmtContainsRole(const Statement &Stmt, ArithExprRole Role);
+
+bool blockPtrContainsRole(const BlockPtr &Body, ArithExprRole Role) {
+  if (Body == nullptr) {
+    return false;
+  }
+  for (const Statement &Stmt : Body->Statements) {
+    if (stmtContainsRole(Stmt, Role)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool stmtPtrContainsRole(const StmtPtr &Stmt, ArithExprRole Role) {
+  return Stmt != nullptr && stmtContainsRole(*Stmt, Role);
+}
+
+bool stmtContainsRole(const Statement &Stmt, ArithExprRole Role) {
+  return std::visit(
+      [&](const auto &Node) -> bool {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, CommentStatement> ||
+                      std::is_same_v<T, BreakStatement> ||
+                      std::is_same_v<T, ContinueStatement> ||
+                      std::is_same_v<T, AssemblyStatement>) {
+          return false;
+        } else if constexpr (std::is_same_v<T, ReturnStatement> ||
+                             std::is_same_v<T, ExpressionStatement>) {
+          return exprContainsRole(Node.Value, Role);
+        } else if constexpr (std::is_same_v<T, VariableDeclarationStatement>) {
+          return exprContainsRole(Node.InitialValue, Role);
+        } else if constexpr (std::is_same_v<T, RevertStatement>) {
+          if (exprContainsRole(Node.Error, Role)) {
+            return true;
+          }
+          for (const ExprPtr &Arg : Node.Arguments) {
+            if (exprContainsRole(Arg, Role)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, RequireStatement>) {
+          if (exprContainsRole(Node.Condition, Role)) {
+            return true;
+          }
+          for (const ExprPtr &Arg : Node.Arguments) {
+            if (exprContainsRole(Arg, Role)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, EmitStatement>) {
+          if (exprContainsRole(Node.Event, Role)) {
+            return true;
+          }
+          for (const ExprPtr &Arg : Node.Arguments) {
+            if (exprContainsRole(Arg, Role)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, IfStatement>) {
+          return exprContainsRole(Node.Condition, Role) ||
+                 blockPtrContainsRole(Node.Then, Role) ||
+                 blockPtrContainsRole(Node.Else, Role);
+        } else if constexpr (std::is_same_v<T, ForStatement>) {
+          if (stmtPtrContainsRole(Node.Init, Role) ||
+              exprContainsRole(Node.Condition, Role) ||
+              exprContainsRole(Node.Loop, Role) ||
+              stmtPtrContainsRole(Node.Body, Role)) {
+            return true;
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, WhileStatement>) {
+          return exprContainsRole(Node.Condition, Role) ||
+                 blockPtrContainsRole(Node.Body, Role);
+        } else if constexpr (std::is_same_v<T, DoWhileStatement>) {
+          return stmtPtrContainsRole(Node.Body, Role) ||
+                 exprContainsRole(Node.Condition, Role);
+        } else if constexpr (std::is_same_v<T, TryStatement>) {
+          if (exprContainsRole(Node.ExternalCall, Role) ||
+              blockPtrContainsRole(Node.Body, Role)) {
+            return true;
+          }
+          for (const TryCatchClause &Clause : Node.Catches) {
+            if (blockPtrContainsRole(Clause.Body, Role)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, UncheckedBlockStatement> ||
+                             std::is_same_v<T, BlockStatement>) {
+          return blockPtrContainsRole(Node.Body, Role);
+        }
+        return false;
+      },
+      Stmt.Node);
+}
+
+std::string allocateUncheckedTempName() {
+  static thread_local unsigned FallbackIndex = 0;
+  BodyBuilderContext &Context = currentContext();
+  while (true) {
+    const unsigned Index =
+        Context.NextTempIndex != nullptr ? (*Context.NextTempIndex)++
+                                         : FallbackIndex++;
+    std::string Name = "temp_" + std::to_string(Index);
+    if (Context.ReservedTempNames != nullptr &&
+        Context.ReservedTempNames->count(Name) != 0) {
+      continue;
+    }
+    if (nameIsTaken(Name, Context.ParameterTypes, Context.ArgumentNames,
+                    Context.StorageSlots)) {
+      continue;
+    }
+    if (Context.ReservedTempNames != nullptr) {
+      Context.ReservedTempNames->insert(Name);
+    }
+    return Name;
+  }
+}
+
+struct HoistState {
+  std::vector<Statement> Prefix;
+};
+
+ExprPtr hoistMarkedExpr(const ExprPtr &Expr, HoistState &State, bool &Changed) {
+  if (Expr == nullptr) {
+    Changed = false;
+    return Expr;
+  }
+  ExpressionNode NodeCopy = Expr->Node;
+  bool AnyChildChanged = false;
+  auto Process = [&](ExprPtr &Child) {
+    if (Child == nullptr) {
+      return;
+    }
+    bool ChildChanged = false;
+    ExprPtr NewChild = hoistMarkedExpr(Child, State, ChildChanged);
+    if (ChildChanged) {
+      Child = std::move(NewChild);
+      AnyChildChanged = true;
+    }
+  };
+  std::visit(
+      [&](auto &Node) {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, IdentifierExpr> ||
+                      std::is_same_v<T, TypeNameExpr> ||
+                      std::is_same_v<T, LiteralExpr> ||
+                      std::is_same_v<T, UnresolvedValueExpr> ||
+                      std::is_same_v<T, TodoConditionExpr> ||
+                      std::is_same_v<T, NewExpr> ||
+                      std::is_same_v<T, MetaTypeExpr>) {
+          return;
+        } else if constexpr (std::is_same_v<T, MemberAccessExpr>) {
+          Process(Node.Base);
+        } else if constexpr (std::is_same_v<T, IndexAccessExpr>) {
+          Process(Node.Base);
+          Process(Node.Index);
+        } else if constexpr (std::is_same_v<T, IndexRangeAccessExpr>) {
+          Process(Node.Base);
+          Process(Node.Start);
+          Process(Node.End);
+        } else if constexpr (std::is_same_v<T, FunctionCallOptionsExpr>) {
+          Process(Node.Callee);
+          for (NamedArgument &Option : Node.Options) {
+            Process(Option.Value);
+          }
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          Process(Node.Operand);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+          Process(Node.Left);
+          Process(Node.Right);
+        } else if constexpr (std::is_same_v<T, ConditionalExpr>) {
+          Process(Node.Condition);
+          Process(Node.TrueValue);
+          Process(Node.FalseValue);
+        } else if constexpr (std::is_same_v<T, AssignmentExpr>) {
+          Process(Node.Left);
+          Process(Node.Right);
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+          Process(Node.Callee);
+          for (ExprPtr &Arg : Node.Arguments) {
+            Process(Arg);
+          }
+          for (NamedArgument &Arg : Node.NamedArguments) {
+            Process(Arg.Value);
+          }
+        } else if constexpr (std::is_same_v<T, TupleExpr> ||
+                             std::is_same_v<T, InlineArrayExpr>) {
+          for (ExprPtr &Element : Node.Elements) {
+            Process(Element);
+          }
+        }
+      },
+      NodeCopy);
+  ArithExprRole Role = exprRoleOf(Expr.get());
+  if (Role == ArithExprRole::None) {
+    if (!AnyChildChanged) {
+      Changed = false;
+      return Expr;
+    }
+    Changed = true;
+    return makeExpr(std::move(NodeCopy));
+  }
+  ExprPtr OpExpr;
+  if (AnyChildChanged) {
+    OpExpr = makeExpr(std::move(NodeCopy));
+    setExprRole(OpExpr.get(), Role);
+  } else {
+    OpExpr = Expr;
+  }
+  const std::string TempName = allocateUncheckedTempName();
+  TypeRef TempType{"uint256"};
+  if (isSignedIntegerExpr(OpExpr)) {
+    TempType.Name = "int256";
+  }
+  if (Role == ArithExprRole::Checked) {
+    State.Prefix.push_back(makeStmt(VariableDeclarationStatement{
+        std::vector<std::optional<VariableDeclaration>>{
+            VariableDeclaration{TempType, "", TempName}},
+        OpExpr}));
+  } else {
+    State.Prefix.push_back(makeStmt(VariableDeclarationStatement{
+        std::vector<std::optional<VariableDeclaration>>{
+            VariableDeclaration{TempType, "", TempName}},
+        nullptr}));
+    State.Prefix.push_back(makeStmt(ExpressionStatement{
+        makeExpr(AssignmentExpr{makeExpr(IdentifierExpr{TempName}), "=",
+                                OpExpr})}));
+  }
+  Changed = true;
+  return makeExpr(IdentifierExpr{TempName});
+}
+
+Statement hoistSimpleStatement(const Statement &Stmt, HoistState &State) {
+  StatementNode NodeCopy = Stmt.Node;
+  std::visit(
+      [&](auto &Node) {
+        using T = std::decay_t<decltype(Node)>;
+        auto Process = [&](ExprPtr &Expr) {
+          if (Expr == nullptr) {
+            return;
+          }
+          bool Changed = false;
+          ExprPtr NewExpr = hoistMarkedExpr(Expr, State, Changed);
+          if (Changed) {
+            Expr = std::move(NewExpr);
+          }
+        };
+        if constexpr (std::is_same_v<T, ExpressionStatement> ||
+                      std::is_same_v<T, ReturnStatement>) {
+          Process(Node.Value);
+        } else if constexpr (std::is_same_v<T, RevertStatement>) {
+          Process(Node.Error);
+          for (ExprPtr &Arg : Node.Arguments) {
+            Process(Arg);
+          }
+        } else if constexpr (std::is_same_v<T, RequireStatement>) {
+          Process(Node.Condition);
+          for (ExprPtr &Arg : Node.Arguments) {
+            Process(Arg);
+          }
+        } else if constexpr (std::is_same_v<T, EmitStatement>) {
+          Process(Node.Event);
+          for (ExprPtr &Arg : Node.Arguments) {
+            Process(Arg);
+          }
+        } else if constexpr (std::is_same_v<T, VariableDeclarationStatement>) {
+          Process(Node.InitialValue);
+        }
+      },
+      NodeCopy);
+  return Statement{std::move(NodeCopy)};
+}
+
+bool isSimpleWrapStatement(const Statement &Stmt) {
+  return std::holds_alternative<ExpressionStatement>(Stmt.Node) ||
+         std::holds_alternative<ReturnStatement>(Stmt.Node) ||
+         std::holds_alternative<RequireStatement>(Stmt.Node) ||
+         std::holds_alternative<RevertStatement>(Stmt.Node) ||
+         std::holds_alternative<EmitStatement>(Stmt.Node);
+}
+
+void transformBlock(Block &Body, bool InUnchecked);
+
+void emitTransformedStatement(const Statement &Stmt,
+                              std::vector<Statement> &Expanded,
+                              bool InUnchecked) {
+  if (InUnchecked) {
+    Expanded.push_back(Stmt);
+    return;
+  }
+  if (isSimpleWrapStatement(Stmt)) {
+    const bool HasUnchecked = stmtContainsRole(Stmt, ArithExprRole::Unchecked);
+    const bool HasChecked = stmtContainsRole(Stmt, ArithExprRole::Checked);
+    if (!HasUnchecked) {
+      Expanded.push_back(Stmt);
+      return;
+    }
+    if (!HasChecked) {
+      Expanded.push_back(Stmt);
+      return;
+    }
+    HoistState State;
+    Statement Rewritten = hoistSimpleStatement(Stmt, State);
+    for (Statement &PrefixStmt : State.Prefix) {
+      Expanded.push_back(std::move(PrefixStmt));
+    }
+    Expanded.push_back(std::move(Rewritten));
+    return;
+  }
+  if (const auto *Var = std::get_if<VariableDeclarationStatement>(&Stmt.Node)) {
+    const bool HasUnchecked =
+        exprContainsRole(Var->InitialValue, ArithExprRole::Unchecked);
+    const bool HasChecked =
+        exprContainsRole(Var->InitialValue, ArithExprRole::Checked);
+    if (!HasUnchecked) {
+      Expanded.push_back(Stmt);
+      return;
+    }
+    if (HasChecked) {
+      HoistState State;
+      Statement Rewritten = hoistSimpleStatement(Stmt, State);
+      for (Statement &PrefixStmt : State.Prefix) {
+        Expanded.push_back(std::move(PrefixStmt));
+      }
+      Expanded.push_back(std::move(Rewritten));
+      return;
+    }
+    bool AllNamed = !Var->Variables.empty();
+    for (const auto &Variable : Var->Variables) {
+      if (!Variable.has_value() || Variable->Name.empty()) {
+        AllNamed = false;
+        break;
+      }
+    }
+    if (!AllNamed) {
+      // A declaration cannot live inside unchecked without narrowing scope.
+      // Split named tuple slots into declarations outside and assign them
+      // inside unchecked; keep omitted slots in the tuple assignment so its
+      // arity is preserved.
+      bool HasNamed = false;
+      for (const auto &Variable : Var->Variables) {
+        if (Variable.has_value() && !Variable->Name.empty()) {
+          HasNamed = true;
+          break;
+        }
+      }
+      if (HasNamed) {
+        for (const auto &Variable : Var->Variables) {
+          if (!Variable.has_value() || Variable->Name.empty()) {
+            continue;
+          }
+          Expanded.push_back(makeStmt(VariableDeclarationStatement{
+              std::vector<std::optional<VariableDeclaration>>{Variable},
+              nullptr}));
+        }
+        std::vector<ExprPtr> Elements;
+        Elements.reserve(Var->Variables.size());
+        for (const auto &Variable : Var->Variables) {
+          if (Variable.has_value() && !Variable->Name.empty()) {
+            Elements.push_back(makeExpr(IdentifierExpr{Variable->Name}));
+          } else {
+            Elements.push_back(nullptr);
+          }
+        }
+        ExprPtr Target;
+        if (Var->Variables.size() == 1) {
+          Target = Elements.front();
+        } else {
+          Target = makeExpr(TupleExpr{std::move(Elements)});
+        }
+        Expanded.push_back(makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+            std::move(Target), "=", Var->InitialValue})}));
+        return;
+      }
+      // No named slot at all (unreachable for current Solidity producers, but
+      // keep unchecked semantics conservative if a future producer emits it).
+      Block Wrapped;
+      Wrapped.Statements.push_back(Stmt);
+      Expanded.push_back(
+          makeStmt(UncheckedBlockStatement{makeBlock(std::move(Wrapped))}));
+      return;
+    }
+    Expanded.push_back(makeStmt(VariableDeclarationStatement{
+        Var->Variables, nullptr}));
+    ExprPtr Target;
+    if (Var->Variables.size() == 1) {
+      Target = makeExpr(IdentifierExpr{(*Var->Variables[0]).Name});
+    } else {
+      std::vector<ExprPtr> Elements;
+      for (const auto &Variable : Var->Variables) {
+        Elements.push_back(
+            makeExpr(IdentifierExpr{(*Variable).Name}));
+      }
+      Target = makeExpr(TupleExpr{std::move(Elements)});
+    }
+    Expanded.push_back(makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+        std::move(Target), "=", Var->InitialValue})}));
+    return;
+  }
+  if (const auto *If = std::get_if<IfStatement>(&Stmt.Node)) {
+    const bool CondUnchecked =
+        exprContainsRole(If->Condition, ArithExprRole::Unchecked);
+    const bool CondChecked =
+        exprContainsRole(If->Condition, ArithExprRole::Checked);
+    const bool BodyChecked =
+        blockPtrContainsRole(If->Then, ArithExprRole::Checked) ||
+        blockPtrContainsRole(If->Else, ArithExprRole::Checked);
+    if (!CondUnchecked) {
+      IfStatement NewIf = *If;
+      if (NewIf.Then != nullptr) {
+        Block Then = *NewIf.Then;
+        transformBlock(Then, false);
+        NewIf.Then = makeBlock(std::move(Then));
+      }
+      if (NewIf.Else != nullptr) {
+        Block Else = *NewIf.Else;
+        transformBlock(Else, false);
+        NewIf.Else = makeBlock(std::move(Else));
+      }
+      Expanded.push_back(makeStmt(std::move(NewIf)));
+      return;
+    }
+    if (!CondChecked && !BodyChecked) {
+      Block Wrapped;
+      Wrapped.Statements.push_back(Stmt);
+      Expanded.push_back(makeStmt(
+          UncheckedBlockStatement{makeBlock(std::move(Wrapped))}));
+      return;
+    }
+    if (!CondChecked) {
+      const std::string CondName = allocateUncheckedTempName();
+      Expanded.push_back(makeStmt(VariableDeclarationStatement{
+          std::vector<std::optional<VariableDeclaration>>{
+              VariableDeclaration{TypeRef{"bool"}, "", CondName}},
+          nullptr}));
+      Expanded.push_back(makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+          makeExpr(IdentifierExpr{CondName}), "=", If->Condition})}));
+      IfStatement NewIf;
+      NewIf.Condition = makeExpr(IdentifierExpr{CondName});
+      NewIf.Then = If->Then;
+      NewIf.Else = If->Else;
+      if (NewIf.Then != nullptr) {
+        Block Then = *NewIf.Then;
+        transformBlock(Then, false);
+        NewIf.Then = makeBlock(std::move(Then));
+      }
+      if (NewIf.Else != nullptr) {
+        Block Else = *NewIf.Else;
+        transformBlock(Else, false);
+        NewIf.Else = makeBlock(std::move(Else));
+      }
+      Expanded.push_back(makeStmt(std::move(NewIf)));
+      return;
+    }
+    HoistState State;
+    bool Changed = false;
+    ExprPtr NewCondition = hoistMarkedExpr(If->Condition, State, Changed);
+    for (Statement &PrefixStmt : State.Prefix) {
+      Expanded.push_back(std::move(PrefixStmt));
+    }
+    IfStatement NewIf;
+    NewIf.Condition = std::move(NewCondition);
+    NewIf.Then = If->Then;
+    NewIf.Else = If->Else;
+    if (NewIf.Then != nullptr) {
+      Block Then = *NewIf.Then;
+      transformBlock(Then, false);
+      NewIf.Then = makeBlock(std::move(Then));
+    }
+    if (NewIf.Else != nullptr) {
+      Block Else = *NewIf.Else;
+      transformBlock(Else, false);
+      NewIf.Else = makeBlock(std::move(Else));
+    }
+    Expanded.push_back(makeStmt(std::move(NewIf)));
+    return;
+  }
+  if (const auto *While = std::get_if<WhileStatement>(&Stmt.Node)) {
+    const bool CondUnchecked =
+        exprContainsRole(While->Condition, ArithExprRole::Unchecked);
+    const bool CondChecked =
+        exprContainsRole(While->Condition, ArithExprRole::Checked);
+    const bool BodyChecked =
+        blockPtrContainsRole(While->Body, ArithExprRole::Checked);
+    if (!CondUnchecked) {
+      WhileStatement NewWhile = *While;
+      if (NewWhile.Body != nullptr) {
+        Block Body = *NewWhile.Body;
+        transformBlock(Body, false);
+        NewWhile.Body = makeBlock(std::move(Body));
+      }
+      Expanded.push_back(makeStmt(std::move(NewWhile)));
+      return;
+    }
+    if (!CondChecked && !BodyChecked) {
+      Block Wrapped;
+      Wrapped.Statements.push_back(Stmt);
+      Expanded.push_back(makeStmt(
+          UncheckedBlockStatement{makeBlock(std::move(Wrapped))}));
+      return;
+    }
+    Block LoopBody;
+    if (!CondChecked) {
+      const std::string CondName = allocateUncheckedTempName();
+      LoopBody.Statements.push_back(makeStmt(VariableDeclarationStatement{
+          std::vector<std::optional<VariableDeclaration>>{
+              VariableDeclaration{TypeRef{"bool"}, "", CondName}},
+          nullptr}));
+      LoopBody.Statements.push_back(makeStmt(ExpressionStatement{
+          makeExpr(AssignmentExpr{makeExpr(IdentifierExpr{CondName}), "=",
+                                  While->Condition})}));
+      IfStatement BreakIf;
+      BreakIf.Condition = makeExpr(
+          UnaryExpr{"!", makeExpr(IdentifierExpr{CondName}), true, 30});
+      BreakIf.Then = makeBlock(Block{});
+      BreakIf.Then->Statements.push_back(makeStmt(BreakStatement{}));
+      LoopBody.Statements.push_back(makeStmt(std::move(BreakIf)));
+    } else {
+      HoistState State;
+      bool Changed = false;
+      ExprPtr NewCondition = hoistMarkedExpr(While->Condition, State, Changed);
+      for (Statement &PrefixStmt : State.Prefix) {
+        LoopBody.Statements.push_back(std::move(PrefixStmt));
+      }
+      IfStatement BreakIf;
+      BreakIf.Condition = negateConditionExpr(NewCondition);
+      BreakIf.Then = makeBlock(Block{});
+      BreakIf.Then->Statements.push_back(makeStmt(BreakStatement{}));
+      LoopBody.Statements.push_back(makeStmt(std::move(BreakIf)));
+    }
+    if (While->Body != nullptr) {
+      for (const Statement &BodyStmt : While->Body->Statements) {
+        LoopBody.Statements.push_back(BodyStmt);
+      }
+    }
+    transformBlock(LoopBody, false);
+    WhileStatement NewWhile;
+    NewWhile.Condition = makeExpr(LiteralExpr{"true", ""});
+    NewWhile.Body = makeBlock(std::move(LoopBody));
+    Expanded.push_back(makeStmt(std::move(NewWhile)));
+    return;
+  }
+  if (const auto *DoWhile = std::get_if<DoWhileStatement>(&Stmt.Node)) {
+    const bool CondUnchecked =
+        exprContainsRole(DoWhile->Condition, ArithExprRole::Unchecked);
+    const bool CondChecked =
+        exprContainsRole(DoWhile->Condition, ArithExprRole::Checked);
+    const bool BodyChecked =
+        stmtPtrContainsRole(DoWhile->Body, ArithExprRole::Checked);
+    if (!CondUnchecked) {
+      DoWhileStatement NewDoWhile = *DoWhile;
+      if (NewDoWhile.Body != nullptr) {
+        if (const auto *BodyBlock =
+                std::get_if<BlockStatement>(&NewDoWhile.Body->Node)) {
+          if (BodyBlock->Body != nullptr) {
+            Block Inner = *BodyBlock->Body;
+            transformBlock(Inner, false);
+            NewDoWhile.Body = std::make_shared<Statement>(makeStmt(
+                BlockStatement{makeBlock(std::move(Inner))}));
+          }
+        }
+      }
+      Expanded.push_back(makeStmt(std::move(NewDoWhile)));
+      return;
+    }
+    if (!CondChecked && !BodyChecked) {
+      Block Wrapped;
+      Wrapped.Statements.push_back(Stmt);
+      Expanded.push_back(makeStmt(
+          UncheckedBlockStatement{makeBlock(std::move(Wrapped))}));
+      return;
+    }
+    const std::string FirstName = allocateUncheckedTempName();
+    Expanded.push_back(makeStmt(VariableDeclarationStatement{
+        std::vector<std::optional<VariableDeclaration>>{
+            VariableDeclaration{TypeRef{"bool"}, "", FirstName}},
+        makeExpr(LiteralExpr{"true", ""})}));
+    Block LoopBody;
+    IfStatement NotFirst;
+    NotFirst.Condition = makeExpr(
+        UnaryExpr{"!", makeExpr(IdentifierExpr{FirstName}), true, 30});
+    Block CheckBlock;
+    if (!CondChecked) {
+      const std::string CondName = allocateUncheckedTempName();
+      CheckBlock.Statements.push_back(makeStmt(VariableDeclarationStatement{
+          std::vector<std::optional<VariableDeclaration>>{
+              VariableDeclaration{TypeRef{"bool"}, "", CondName}},
+          nullptr}));
+      CheckBlock.Statements.push_back(makeStmt(ExpressionStatement{
+          makeExpr(AssignmentExpr{makeExpr(IdentifierExpr{CondName}), "=",
+                                  DoWhile->Condition})}));
+      IfStatement BreakIf;
+      BreakIf.Condition = makeExpr(
+          UnaryExpr{"!", makeExpr(IdentifierExpr{CondName}), true, 30});
+      BreakIf.Then = makeBlock(Block{});
+      BreakIf.Then->Statements.push_back(makeStmt(BreakStatement{}));
+      CheckBlock.Statements.push_back(makeStmt(std::move(BreakIf)));
+    } else {
+      HoistState State;
+      bool Changed = false;
+      ExprPtr NewCondition =
+          hoistMarkedExpr(DoWhile->Condition, State, Changed);
+      for (Statement &PrefixStmt : State.Prefix) {
+        CheckBlock.Statements.push_back(std::move(PrefixStmt));
+      }
+      IfStatement BreakIf;
+      BreakIf.Condition = negateConditionExpr(NewCondition);
+      BreakIf.Then = makeBlock(Block{});
+      BreakIf.Then->Statements.push_back(makeStmt(BreakStatement{}));
+      CheckBlock.Statements.push_back(makeStmt(std::move(BreakIf)));
+    }
+    NotFirst.Then = makeBlock(std::move(CheckBlock));
+    LoopBody.Statements.push_back(makeStmt(std::move(NotFirst)));
+    LoopBody.Statements.push_back(makeStmt(ExpressionStatement{makeExpr(
+        AssignmentExpr{makeExpr(IdentifierExpr{FirstName}), "=",
+                       makeExpr(LiteralExpr{"false", ""})})}));
+    if (DoWhile->Body != nullptr) {
+      if (const auto *BodyBlock =
+              std::get_if<BlockStatement>(&DoWhile->Body->Node);
+          BodyBlock != nullptr && BodyBlock->Body != nullptr) {
+        for (const Statement &BodyStmt : BodyBlock->Body->Statements) {
+          LoopBody.Statements.push_back(BodyStmt);
+        }
+      } else {
+        LoopBody.Statements.push_back(*DoWhile->Body);
+      }
+    }
+    transformBlock(LoopBody, false);
+    WhileStatement NewWhile;
+    NewWhile.Condition = makeExpr(LiteralExpr{"true", ""});
+    NewWhile.Body = makeBlock(std::move(LoopBody));
+    Expanded.push_back(makeStmt(std::move(NewWhile)));
+    return;
+  }
+  if (const auto *BlockStmt = std::get_if<BlockStatement>(&Stmt.Node)) {
+    if (BlockStmt->Body != nullptr) {
+      Block Inner = *BlockStmt->Body;
+      transformBlock(Inner, false);
+      Expanded.push_back(makeStmt(
+          BlockStatement{makeBlock(std::move(Inner))}));
+    } else {
+      Expanded.push_back(Stmt);
+    }
+    return;
+  }
+  if (std::holds_alternative<UncheckedBlockStatement>(Stmt.Node)) {
+    Expanded.push_back(Stmt);
+    return;
+  }
+  if (const auto *Try = std::get_if<TryStatement>(&Stmt.Node)) {
+    TryStatement NewTry = *Try;
+    if (NewTry.Body != nullptr) {
+      Block Inner = *NewTry.Body;
+      transformBlock(Inner, false);
+      NewTry.Body = makeBlock(std::move(Inner));
+    }
+    for (TryCatchClause &Clause : NewTry.Catches) {
+      if (Clause.Body != nullptr) {
+        Block Inner = *Clause.Body;
+        transformBlock(Inner, false);
+        Clause.Body = makeBlock(std::move(Inner));
+      }
+    }
+    Expanded.push_back(makeStmt(std::move(NewTry)));
+    return;
+  }
+  if (const auto *For = std::get_if<ForStatement>(&Stmt.Node)) {
+    const bool AnyChecked = stmtContainsRole(Stmt, ArithExprRole::Checked);
+    const bool AnyUnchecked = stmtContainsRole(Stmt, ArithExprRole::Unchecked);
+    if (AnyUnchecked && !AnyChecked) {
+      Block Wrapped;
+      Wrapped.Statements.push_back(Stmt);
+      Expanded.push_back(makeStmt(
+          UncheckedBlockStatement{makeBlock(std::move(Wrapped))}));
+      return;
+    }
+    ForStatement NewFor = *For;
+    if (NewFor.Body != nullptr) {
+      if (const auto *BodyBlock =
+              std::get_if<BlockStatement>(&NewFor.Body->Node)) {
+        if (BodyBlock->Body != nullptr) {
+          Block Inner = *BodyBlock->Body;
+          transformBlock(Inner, false);
+          NewFor.Body = std::make_shared<Statement>(
+              makeStmt(BlockStatement{makeBlock(std::move(Inner))}));
+        }
+      }
+    }
+    Expanded.push_back(makeStmt(std::move(NewFor)));
+    return;
+  }
+  Expanded.push_back(Stmt);
+}
+
+std::vector<Statement>
+groupUncheckedStatements(std::vector<Statement> Expanded, bool InUnchecked) {
+  if (InUnchecked) {
+    return Expanded;
+  }
+  std::vector<Statement> Out;
+  std::vector<Statement> Pending;
+  auto Flush = [&]() {
+    if (Pending.empty()) {
+      return;
+    }
+    Block Wrapped;
+    Wrapped.Statements = std::move(Pending);
+    Pending.clear();
+    Out.push_back(makeStmt(
+        UncheckedBlockStatement{makeBlock(std::move(Wrapped))}));
+  };
+  for (std::size_t I = 0; I < Expanded.size(); ++I) {
+    Statement &Stmt = Expanded[I];
+    if (std::holds_alternative<CommentStatement>(Stmt.Node)) {
+      if (!Pending.empty()) {
+        Pending.push_back(Stmt);
+      } else {
+        std::size_t Look = I + 1;
+        while (Look < Expanded.size() &&
+               std::holds_alternative<CommentStatement>(Expanded[Look].Node)) {
+          ++Look;
+        }
+        const bool FollowedByUnchecked =
+            Look < Expanded.size() && isSimpleWrapStatement(Expanded[Look]) &&
+            stmtContainsRole(Expanded[Look], ArithExprRole::Unchecked) &&
+            !stmtContainsRole(Expanded[Look], ArithExprRole::Checked);
+        if (FollowedByUnchecked) {
+          Pending.push_back(Stmt);
+        } else {
+          Out.push_back(Stmt);
+        }
+      }
+      continue;
+    }
+    if (isSimpleWrapStatement(Stmt)) {
+      const bool HasUnchecked =
+          stmtContainsRole(Stmt, ArithExprRole::Unchecked);
+      const bool HasChecked = stmtContainsRole(Stmt, ArithExprRole::Checked);
+      if (HasUnchecked && !HasChecked) {
+        Pending.push_back(Stmt);
+      } else {
+        Flush();
+        Out.push_back(Stmt);
+      }
+      continue;
+    }
+    Flush();
+    Out.push_back(Stmt);
+  }
+  Flush();
+  return Out;
+}
+
+void transformBlock(Block &Body, bool InUnchecked) {
+  std::vector<Statement> Expanded;
+  for (const Statement &Stmt : Body.Statements) {
+    emitTransformedStatement(Stmt, Expanded, InUnchecked);
+  }
+  Body.Statements = groupUncheckedStatements(std::move(Expanded), InUnchecked);
+}
+
+} // namespace
+
+void wrapUncheckedStatements(Block &Body) { transformBlock(Body, false); }
+
 
 std::optional<RequireStatement>
 guardRevertRequire(const BlockPtr &Branch, const ExprPtr &Condition) {
@@ -307,26 +1079,42 @@ void renderStructuredNode(const StructuredTree &Tree,
   case StructuredNodeKind::Switch:
   {
     bool isBoolValuedExpr(const ExprPtr &Expr);
+    auto ClonePayloadExpr = [](const Expression &Source, PayloadRef Ref) {
+      ExprPtr Result = std::make_shared<Expression>(Source);
+      if (currentContext().ExprRoles != nullptr) {
+        currentContext().ExprRoles->erase(Result.get());
+        if (currentContext().PayloadRootRoles != nullptr) {
+          auto It = currentContext().PayloadRootRoles->find(Ref.Id);
+          if (It != currentContext().PayloadRootRoles->end()) {
+            currentContext().ExprRoles->emplace(Result.get(), It->second);
+          }
+        }
+      }
+      return Result;
+    };
     if (Node->Children.empty() &&
         (!Node->StructuredCases.empty() || Node->Default != InvalidNodeId)) {
       const Expression *CondExpr =
           payloadExpression(Payloads, Node->Condition);
+      ExprPtr CondBase;
+      if (CondExpr != nullptr) {
+        CondBase = ClonePayloadExpr(*CondExpr, Node->Condition);
+      }
       if (CondExpr != nullptr &&
           !std::holds_alternative<TodoConditionExpr>(CondExpr->Node) &&
-          !containsUnresolvedValue(std::make_shared<Expression>(*CondExpr))) {
+          !containsUnresolvedValue(CondBase)) {
         if (Node->StructuredCases.empty()) {
           renderStructuredNode(Tree, Payloads, Node->Default, Out, InLoop);
           break;
         }
-        const bool CondIsBool = isBoolValuedExpr(
-            std::make_shared<Expression>(*CondExpr));
+        const bool CondIsBool = isBoolValuedExpr(CondBase);
         bool AllCasesResolvable = true;
         for (const auto &Case : Node->StructuredCases) {
           const Expression *CaseVal =
               payloadExpression(Payloads, Case.Value);
           if (CaseVal == nullptr ||
               containsUnresolvedValue(
-                  std::make_shared<Expression>(*CaseVal))) {
+                  ClonePayloadExpr(*CaseVal, Case.Value))) {
             AllCasesResolvable = false;
             break;
           }
@@ -348,7 +1136,7 @@ void renderStructuredNode(const StructuredTree &Tree,
             const auto &Case = Node->StructuredCases[I];
             const Expression *CaseVal =
                 payloadExpression(Payloads, Case.Value);
-            ExprPtr CaseExpr = std::make_shared<Expression>(*CaseVal);
+            ExprPtr CaseExpr = ClonePayloadExpr(*CaseVal, Case.Value);
             if (CondIsBool) {
               const auto *Lit =
                   std::get_if<LiteralExpr>(&CaseVal->Node);
@@ -360,8 +1148,7 @@ void renderStructuredNode(const StructuredTree &Tree,
             }
             IfStatement If;
             If.Condition = makeExpr(BinaryExpr{
-                std::make_shared<Expression>(*CondExpr), "==",
-                CaseExpr, 100});
+                CondBase, "==", CaseExpr, 100});
             If.Then = makeBlock(Block{});
             renderStructuredNode(Tree, Payloads, Case.Body, *If.Then,
                                  InLoop);

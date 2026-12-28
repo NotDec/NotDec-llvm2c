@@ -375,6 +375,347 @@ void dumpStructuredTree(const structuring::StructuredTree &Tree,
 
 
 
+namespace {
+
+bool sameValueOrConstant(const llvm::Value *A, const llvm::Value *B) {
+  if (A == B) {
+    return true;
+  }
+  std::optional<llvm::APInt> CA = constantIntValue(A);
+  std::optional<llvm::APInt> CB = constantIntValue(B);
+  return CA.has_value() && CB.has_value() &&
+         CA->getBitWidth() == CB->getBitWidth() && *CA == *CB;
+}
+
+bool binaryOpMatchesOperands(const llvm::BinaryOperator &BO, unsigned Opcode,
+                             const llvm::Value *LHS, const llvm::Value *RHS) {
+  if (BO.getOpcode() != Opcode) {
+    return false;
+  }
+  const llvm::Value *A = BO.getOperand(0);
+  const llvm::Value *B = BO.getOperand(1);
+  if (sameValueOrConstant(A, LHS) && sameValueOrConstant(B, RHS)) {
+    return true;
+  }
+  const bool Commutative =
+      Opcode == llvm::Instruction::Add || Opcode == llvm::Instruction::Mul ||
+      Opcode == llvm::Instruction::And;
+  return Commutative && sameValueOrConstant(A, RHS) &&
+         sameValueOrConstant(B, LHS);
+}
+
+bool isSyntheticRewriteValue(const llvm::Value *V) {
+  const auto *Inst = llvm::dyn_cast_or_null<llvm::Instruction>(V);
+  return Inst != nullptr && Inst->getName().ends_with(".rewrite");
+}
+
+bool binaryOpMatchesAddNegConstant(const llvm::BinaryOperator &BO,
+                                   const llvm::Value *LHS,
+                                   const llvm::APInt &NegC) {
+  if (BO.getOpcode() != llvm::Instruction::Add) {
+    return false;
+  }
+  auto Matches = [&](const llvm::Value *MaybeConst,
+                     const llvm::Value *MaybeLhs) -> bool {
+    std::optional<llvm::APInt> C = constantIntValue(MaybeConst);
+    return C.has_value() && C->getBitWidth() == NegC.getBitWidth() &&
+           *C == NegC && sameValueOrConstant(MaybeLhs, LHS);
+  };
+  return Matches(BO.getOperand(0), BO.getOperand(1)) ||
+         Matches(BO.getOperand(1), BO.getOperand(0));
+}
+
+// CheckedBoundsPass inserts the semantic marker at the end of the guard block
+// (just before the rewritten unconditional branch).  Only arithmetic in the
+// marker-dominated region belongs to this guard.  A real operation may also
+// sit earlier in the same guard block when the guard compares its result; that
+// candidate is accepted only when every non-marker use stays in the guarded
+// region (or later in the same block), so an unrelated sibling branch can
+// never be promoted from unchecked to checked.
+bool markerScopesCandidate(const llvm::Instruction &Marker,
+                           const llvm::Instruction &Candidate,
+                           const llvm::DominatorTree &DT) {
+  if (&Marker == &Candidate) {
+    return false;
+  }
+  const llvm::BasicBlock *MarkerBB = Marker.getParent();
+  const llvm::BasicBlock *CandidateBB = Candidate.getParent();
+  if (MarkerBB == nullptr || CandidateBB == nullptr ||
+      !DT.isReachableFromEntry(MarkerBB) ||
+      !DT.isReachableFromEntry(CandidateBB)) {
+    return false;
+  }
+  if (DT.dominates(&Marker, &Candidate)) {
+    return true;
+  }
+  if (MarkerBB != CandidateBB) {
+    return false;
+  }
+  if (Marker.comesBefore(&Candidate)) {
+    return true;
+  }
+  // Candidate earlier in the same guard block: keep it only if all real uses
+  // are marker-dominated or occur after the marker in the same block.
+  bool HasRealUse = false;
+  for (const llvm::Use &U : Candidate.uses()) {
+    const auto *UserInst = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+    if (UserInst == nullptr) {
+      return false;
+    }
+    if (UserInst == &Marker) {
+      continue;
+    }
+    HasRealUse = true;
+    if (DT.dominates(&Marker, UserInst)) {
+      continue;
+    }
+    if (UserInst->getParent() == MarkerBB &&
+        Marker.comesBefore(UserInst)) {
+      continue;
+    }
+    return false;
+  }
+  return HasRealUse;
+}
+
+CheckedArithValues
+collectCheckedArithValues(const llvm::Function &F,
+                          const llvm::DominatorTree &DT,
+                          CheckedSubAddNegMap &CheckedSubFromAddNeg) {
+  CheckedArithValues Out;
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      const auto *MarkerCall = llvm::dyn_cast<llvm::CallBase>(&I);
+      if (MarkerCall == nullptr) {
+        continue;
+      }
+      const llvm::Function *MarkerCallee = MarkerCall->getCalledFunction();
+      if (MarkerCallee == nullptr) {
+        continue;
+      }
+      const llvm::StringRef MarkerName = MarkerCallee->getName();
+      constexpr llvm::StringRef Prefix =
+          "notdec_solidity_rewrite_checked_";
+      if (!MarkerName.starts_with(Prefix)) {
+        continue;
+      }
+      const llvm::StringRef Kind = MarkerName.drop_front(Prefix.size());
+      unsigned Opcode = 0;
+      if (Kind.starts_with("add")) {
+        Opcode = llvm::Instruction::Add;
+      } else if (Kind.starts_with("sub")) {
+        Opcode = llvm::Instruction::Sub;
+      } else if (Kind.starts_with("mul")) {
+        Opcode = llvm::Instruction::Mul;
+      }
+      if (Opcode != 0) {
+        if (MarkerCall->arg_size() < 3) {
+          continue;
+        }
+        const llvm::Value *LHS = MarkerCall->getArgOperand(0);
+        const llvm::Value *RHS = MarkerCall->getArgOperand(1);
+        const llvm::Value *Result = MarkerCall->getArgOperand(2);
+        const bool IsSubKind = Kind.starts_with("sub");
+        std::optional<llvm::APInt> RHSConst;
+        std::optional<llvm::APInt> NegRHSConst;
+        if (IsSubKind) {
+          RHSConst = constantIntValue(RHS);
+          if (RHSConst.has_value() && !RHSConst->isZero()) {
+            NegRHSConst = -(*RHSConst);
+          }
+        }
+        auto ClaimSubAddNeg = [&](const llvm::BinaryOperator &BO) -> bool {
+          if (!IsSubKind || !RHSConst.has_value() ||
+              !NegRHSConst.has_value() ||
+              !binaryOpMatchesAddNegConstant(BO, LHS, *NegRHSConst)) {
+            return false;
+          }
+          Out.insert(&BO);
+          CheckedSubFromAddNeg[&BO] = *RHSConst;
+          return true;
+        };
+
+        const auto *ResultInst =
+            llvm::dyn_cast_or_null<llvm::Instruction>(Result);
+        if (ResultInst == nullptr) {
+          // A constant/non-instruction result carries no real arithmetic
+          // instruction to claim; never fall back to a function-wide scan.
+          continue;
+        }
+        const bool SyntheticResult =
+            ResultInst->getName().ends_with(".rewrite");
+        if (!SyntheticResult) {
+          // The marker names the real instruction directly.  Claim only that
+          // exact instruction, never other same-operand operations.
+          const llvm::BinaryOperator *ClaimedResult = nullptr;
+          if (const auto *ResultBinOp =
+                  llvm::dyn_cast<llvm::BinaryOperator>(ResultInst)) {
+            if (ResultBinOp->getOpcode() == Opcode &&
+                binaryOpMatchesOperands(*ResultBinOp, Opcode, LHS, RHS)) {
+              Out.insert(ResultBinOp);
+              ClaimedResult = ResultBinOp;
+            } else if (ClaimSubAddNeg(*ResultBinOp)) {
+              ClaimedResult = ResultBinOp;
+            }
+          }
+          // A guarded checked subtraction may still be represented by a
+          // separate real `add lhs, -C` alias even when the marker carries the
+          // Sub instruction; keep the alias scoped to the marker region.
+          if (IsSubKind && RHSConst.has_value() &&
+              NegRHSConst.has_value()) {
+            for (const llvm::BasicBlock &ScanBB : F) {
+              for (const llvm::Instruction &ScanI : ScanBB) {
+                const auto *BO =
+                    llvm::dyn_cast<llvm::BinaryOperator>(&ScanI);
+                if (BO == nullptr || isSyntheticRewriteValue(BO) ||
+                    BO == ClaimedResult) {
+                  continue;
+                }
+                if (binaryOpMatchesAddNegConstant(*BO, LHS, *NegRHSConst) &&
+                    markerScopesCandidate(*MarkerCall, *BO, DT)) {
+                  ClaimSubAddNeg(*BO);
+                }
+              }
+            }
+          }
+          continue;
+        }
+
+        // Synthetic `.rewrite` result: the real operation lives in the
+        // marker-dominated success region.  Match operands only inside that
+        // scope.
+        for (const llvm::BasicBlock &ScanBB : F) {
+          for (const llvm::Instruction &ScanI : ScanBB) {
+            const auto *BO =
+                llvm::dyn_cast<llvm::BinaryOperator>(&ScanI);
+            if (BO == nullptr || isSyntheticRewriteValue(BO) ||
+                !markerScopesCandidate(*MarkerCall, *BO, DT)) {
+              continue;
+            }
+            if (binaryOpMatchesOperands(*BO, Opcode, LHS, RHS)) {
+              Out.insert(BO);
+            }
+            if (IsSubKind) {
+              ClaimSubAddNeg(*BO);
+            }
+          }
+        }
+        continue;
+      }
+      if (Kind == "exp") {
+        if (MarkerCall->arg_size() < 2) {
+          continue;
+        }
+        const llvm::Value *Base = MarkerCall->getArgOperand(0);
+        const llvm::Value *Exponent = MarkerCall->getArgOperand(1);
+        for (const llvm::BasicBlock &ScanBB : F) {
+          for (const llvm::Instruction &ScanI : ScanBB) {
+            const auto *Call = llvm::dyn_cast<llvm::CallBase>(&ScanI);
+            if (Call == nullptr || Call->arg_size() != 2 ||
+                isSyntheticRewriteValue(Call) ||
+                !markerScopesCandidate(*MarkerCall, *Call, DT)) {
+              continue;
+            }
+            const llvm::Function *Callee = Call->getCalledFunction();
+            if (Callee == nullptr) {
+              continue;
+            }
+            if (Callee->getName() == "evm_exp" &&
+                sameValueOrConstant(Call->getArgOperand(0), Base) &&
+                sameValueOrConstant(Call->getArgOperand(1), Exponent)) {
+              Out.insert(Call);
+            } else if (Callee->getName() == "evm_shl" &&
+                       sameValueOrConstant(Call->getArgOperand(0), Exponent) &&
+                       constantIntValue(Call->getArgOperand(1)).has_value() &&
+                       constantIntValue(Call->getArgOperand(1))->isOne()) {
+              Out.insert(Call);
+            }
+          }
+        }
+        continue;
+      }
+      if (Kind == "div" || Kind == "mod") {
+        if (MarkerCall->arg_size() == 1) {
+          const llvm::Value *Divisor = MarkerCall->getArgOperand(0);
+          const auto *DivisorBinOp =
+              llvm::dyn_cast_or_null<llvm::BinaryOperator>(Divisor);
+          auto DivisorMatches = [&](const llvm::Value *Cand) -> bool {
+            if (sameValueOrConstant(Cand, Divisor)) {
+              return true;
+            }
+            if (DivisorBinOp == nullptr) {
+              return false;
+            }
+            const auto *CandBinOp =
+                llvm::dyn_cast_or_null<llvm::BinaryOperator>(Cand);
+            return CandBinOp != nullptr &&
+                   binaryOpMatchesOperands(
+                       *CandBinOp, DivisorBinOp->getOpcode(),
+                       DivisorBinOp->getOperand(0),
+                       DivisorBinOp->getOperand(1));
+          };
+          for (const llvm::BasicBlock &ScanBB : F) {
+            for (const llvm::Instruction &ScanI : ScanBB) {
+              const auto *Call = llvm::dyn_cast<llvm::CallBase>(&ScanI);
+              if (Call == nullptr || Call->arg_size() != 2 ||
+                  isSyntheticRewriteValue(Call) ||
+                  !markerScopesCandidate(*MarkerCall, *Call, DT)) {
+                continue;
+              }
+              const llvm::Function *Callee = Call->getCalledFunction();
+              if (Callee == nullptr) {
+                continue;
+              }
+              const llvm::StringRef CalleeName = Callee->getName();
+              const bool NameMatches =
+                  Kind == "div" ? (CalleeName == "evm_div" ||
+                                   CalleeName == "evm_sdiv")
+                                : (CalleeName == "evm_mod" ||
+                                   CalleeName == "evm_smod");
+              if (NameMatches &&
+                  DivisorMatches(Call->getArgOperand(1))) {
+                Out.insert(Call);
+              }
+            }
+          }
+        } else if (MarkerCall->arg_size() >= 2) {
+          const llvm::Value *LHS = MarkerCall->getArgOperand(0);
+          const llvm::Value *RHS = MarkerCall->getArgOperand(1);
+          for (const llvm::BasicBlock &ScanBB : F) {
+            for (const llvm::Instruction &ScanI : ScanBB) {
+              const auto *Call = llvm::dyn_cast<llvm::CallBase>(&ScanI);
+              if (Call == nullptr || Call->arg_size() != 2 ||
+                  isSyntheticRewriteValue(Call) ||
+                  !markerScopesCandidate(*MarkerCall, *Call, DT)) {
+                continue;
+              }
+              const llvm::Function *Callee = Call->getCalledFunction();
+              if (Callee == nullptr) {
+                continue;
+              }
+              const llvm::StringRef CalleeName = Callee->getName();
+              // A two-operand marker records the signed division/min-value
+              // guard operands, so only signed EVM division may be claimed.
+              const bool NameMatches =
+                  Kind == "div" ? (CalleeName == "evm_sdiv")
+                                : (CalleeName == "evm_smod");
+              if (NameMatches &&
+                  sameValueOrConstant(Call->getArgOperand(0), LHS) &&
+                  sameValueOrConstant(Call->getArgOperand(1), RHS)) {
+                Out.insert(Call);
+              }
+            }
+          }
+        }
+        continue;
+      }
+    }
+  }
+  return Out;
+}
+
+} // namespace
+
 Block readBody(const llvm::Function &F,
                             const StorageSlotMap *StorageSlots,
                             const std::vector<std::string> *ArgumentNames,
@@ -393,10 +734,17 @@ Block readBody(const llvm::Function &F,
   StructReturnValueMap StructReturns;
   DemotedValueMap DemotedValues;
   std::vector<std::string> HoistedNames;
+  llvm::DominatorTree DT(const_cast<llvm::Function &>(F));
+  CheckedSubAddNegMap CheckedSubFromAddNeg;
+  CheckedArithValues CheckedArith =
+      collectCheckedArithValues(F, DT, CheckedSubFromAddNeg);
+  ExprRoleMap ExprRoles;
+  PayloadRootRoleMap PayloadRootRoles;
   FunctionRenderScope StorageScope(
       StorageSlots, ArgumentNames, ParameterTypes, ReturnTypes,
       EventParamTypes, &MaterializedValues, &PhiValueNames, &StructReturns,
-      &DemotedValues, Helpers);
+      &DemotedValues, Helpers, &CheckedArith, &CheckedSubFromAddNeg,
+      &ExprRoles, &PayloadRootRoles);
   {
     unsigned TempCount = 0;
     for (const llvm::BasicBlock &BB : F) {
@@ -420,7 +768,6 @@ Block readBody(const llvm::Function &F,
     // re-expanded at every use.  The post-fixed-point pass re-runs this with
     // a stricter threshold for nodes whose earlier preview was blocked by a
     // still-unnamed struct-return extractvalue.
-    llvm::DominatorTree DT(const_cast<llvm::Function &>(F));
     auto IsMaterializationCandidate =
         [&](const llvm::Instruction &I) -> bool {
       if (I.isTerminator() || llvm::isa<llvm::PHINode>(I) ||
@@ -865,6 +1212,27 @@ Block readBody(const llvm::Function &F,
       currentContext().NextAllocBase = SavedNextAllocBase;
     }
   }
+  std::set<std::string> TempNameReserved;
+  for (const auto &Entry : MaterializedValues) {
+    TempNameReserved.insert(Entry.second);
+  }
+  for (const auto &Entry : PhiValueNames) {
+    TempNameReserved.insert(Entry.second);
+  }
+  for (const auto &Entry : StructReturns) {
+    for (const std::string &Name : Entry.second) {
+      TempNameReserved.insert(Name);
+    }
+  }
+  for (const auto &Entry : DemotedValues) {
+    TempNameReserved.insert(Entry.second);
+  }
+  for (const std::string &Name : HoistedNames) {
+    TempNameReserved.insert(Name);
+  }
+  unsigned NextTempIndex = 0;
+  currentContext().ReservedTempNames = &TempNameReserved;
+  currentContext().NextTempIndex = &NextTempIndex;
   std::unordered_map<const llvm::Value *, ExprPtr> ValueExprCache;
   ActiveValueExprCacheScope CacheScope(&ValueExprCache);
   std::vector<Payload> Payloads;
@@ -925,6 +1293,14 @@ Block readBody(const llvm::Function &F,
       }
       for (const llvm::Instruction &I : BB) {
         InstructionPayloadKeys PayloadKeysScope(Out, PayloadKeys, StructKeys, &I);
+        if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          const llvm::Function *Callee = Call->getCalledFunction();
+          if (Callee != nullptr &&
+              Callee->getName().starts_with(
+                  "notdec_solidity_rewrite_checked_")) {
+            continue;
+          }
+        }
         // A multi-word helper call is destructured where it is evaluated; the
         // extractvalue uses below read the locals it assigned.
         if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
@@ -1109,6 +1485,10 @@ Block readBody(const llvm::Function &F,
         if (!containsUnresolvedValue(Condition) &&
             !containsBareDynamicValue(Condition)) {
           PayloadRef Ref = addPayload(Payloads, Expression{*Condition});
+          if (currentContext().PayloadRootRoles != nullptr) {
+            (*currentContext().PayloadRootRoles)[Ref.Id] =
+                exprRoleOf(Condition.get());
+          }
           PayloadKeys.emplace(Ref.Id, StructKeys.key(&V));
           return Ref;
         }
@@ -1180,7 +1560,8 @@ Block readBody(const llvm::Function &F,
   }
 
   Cfg.setPayloadMaterializeHook(
-      [&Payloads, &DephicationVVarNames](const PayloadMaterializeContext &Context,
+      [&Payloads, &DephicationVVarNames, &PayloadRootRoles](
+                  const PayloadMaterializeContext &Context,
                   PayloadMaterializeKind, PayloadRef Payload,
                   std::size_t) -> std::optional<PayloadRef> {
         if (!Payload.isValid()) {
@@ -1198,7 +1579,12 @@ Block readBody(const llvm::Function &F,
         Payloads.push_back(
             rewriteCopiedDephicationVVars(Payloads[Payload.Id],
                                                        Copies));
-        return PayloadRef{Payloads.size() - 1};
+        PayloadRef NewRef{Payloads.size() - 1};
+        if (auto It = PayloadRootRoles.find(Payload.Id);
+            It != PayloadRootRoles.end()) {
+          PayloadRootRoles[NewRef.Id] = It->second;
+        }
+        return NewRef;
       },
       /*SupportsPredecessorRewrite=*/true,
       /*SupportsGroupedPredecessorRewrite=*/true);
@@ -1316,6 +1702,7 @@ renderStructuredBody(const structuring::StructuredTree &Tree,
   if (Result.Statements.empty()) {
     Result.Statements.push_back(commentStmt("/* TODO: recover body */"));
   }
+  wrapUncheckedStatements(Result);
   return Result;
 }
 

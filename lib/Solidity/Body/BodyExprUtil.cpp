@@ -12,7 +12,12 @@ PayloadRef addPayload(std::vector<BodyBuilder::Payload> &Payloads,
 
 
 ExprPtr makeExpr(ExpressionNode Node) {
-  return std::make_shared<Expression>(Expression{std::move(Node)});
+  ExprPtr Result = std::make_shared<Expression>(Expression{std::move(Node)});
+  // A recycled heap address must not inherit a role from a freed expression.
+  if (currentContext().ExprRoles != nullptr) {
+    currentContext().ExprRoles->erase(Result.get());
+  }
+  return Result;
 }
 
 
@@ -188,7 +193,13 @@ ExprPtr rewriteExpr(
   if (!Expr) {
     return nullptr;
   }
-  return std::make_shared<Expression>(rewriteExpression(*Expr, Copies));
+  ExprPtr Result =
+      std::make_shared<Expression>(rewriteExpression(*Expr, Copies));
+  if (currentContext().ExprRoles != nullptr) {
+    currentContext().ExprRoles->erase(Result.get());
+  }
+  copyExprRole(Expr.get(), Result.get());
+  return Result;
 }
 
 
@@ -388,6 +399,15 @@ ExprPtr conditionExpr(const std::vector<BodyBuilder::Payload> &Payloads,
   if (const Expression *Condition =
           payloadExpression(Payloads, Node.Condition)) {
     ExprPtr Result = std::make_shared<Expression>(*Condition);
+    if (currentContext().ExprRoles != nullptr) {
+      currentContext().ExprRoles->erase(Result.get());
+      if (currentContext().PayloadRootRoles != nullptr) {
+        auto It = currentContext().PayloadRootRoles->find(Node.Condition.Id);
+        if (It != currentContext().PayloadRootRoles->end()) {
+          currentContext().ExprRoles->emplace(Result.get(), It->second);
+        }
+      }
+    }
     if (Node.ConditionNegated) {
       Result = makeExpr(
           UnaryExpr{"!", std::move(Result), /*Prefix=*/true, 30});
@@ -406,6 +426,116 @@ ExprPtr conditionExpr(const std::vector<BodyBuilder::Payload> &Payloads,
     Pos += 3;
   }
   return makeExpr(TodoConditionExpr{Comment});
+}
+
+namespace {
+
+bool exprContainsRoleImpl(const Expression &Expr, ArithExprRole Role,
+                          llvm::SmallPtrSet<const Expression *, 32> &Visited) {
+  if (!Visited.insert(&Expr).second) {
+    return false;
+  }
+  if (exprRoleOf(&Expr) == Role) {
+    return true;
+  }
+  return std::visit(
+      [&](const auto &Node) -> bool {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, IdentifierExpr> ||
+                      std::is_same_v<T, TypeNameExpr> ||
+                      std::is_same_v<T, LiteralExpr> ||
+                      std::is_same_v<T, UnresolvedValueExpr> ||
+                      std::is_same_v<T, TodoConditionExpr> ||
+                      std::is_same_v<T, NewExpr> ||
+                      std::is_same_v<T, MetaTypeExpr>) {
+          return false;
+        } else if constexpr (std::is_same_v<T, MemberAccessExpr>) {
+          return Node.Base != nullptr &&
+                 exprContainsRoleImpl(*Node.Base, Role, Visited);
+        } else if constexpr (std::is_same_v<T, IndexAccessExpr>) {
+          return (Node.Base != nullptr &&
+                  exprContainsRoleImpl(*Node.Base, Role, Visited)) ||
+                 (Node.Index != nullptr &&
+                  exprContainsRoleImpl(*Node.Index, Role, Visited));
+        } else if constexpr (std::is_same_v<T, IndexRangeAccessExpr>) {
+          return (Node.Base != nullptr &&
+                  exprContainsRoleImpl(*Node.Base, Role, Visited)) ||
+                 (Node.Start != nullptr &&
+                  exprContainsRoleImpl(*Node.Start, Role, Visited)) ||
+                 (Node.End != nullptr &&
+                  exprContainsRoleImpl(*Node.End, Role, Visited));
+        } else if constexpr (std::is_same_v<T, FunctionCallOptionsExpr>) {
+          if (Node.Callee != nullptr &&
+              exprContainsRoleImpl(*Node.Callee, Role, Visited)) {
+            return true;
+          }
+          for (const NamedArgument &Option : Node.Options) {
+            if (Option.Value != nullptr &&
+                exprContainsRoleImpl(*Option.Value, Role, Visited)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          return Node.Operand != nullptr &&
+                 exprContainsRoleImpl(*Node.Operand, Role, Visited);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+          return (Node.Left != nullptr &&
+                  exprContainsRoleImpl(*Node.Left, Role, Visited)) ||
+                 (Node.Right != nullptr &&
+                  exprContainsRoleImpl(*Node.Right, Role, Visited));
+        } else if constexpr (std::is_same_v<T, ConditionalExpr>) {
+          return (Node.Condition != nullptr &&
+                  exprContainsRoleImpl(*Node.Condition, Role, Visited)) ||
+                 (Node.TrueValue != nullptr &&
+                  exprContainsRoleImpl(*Node.TrueValue, Role, Visited)) ||
+                 (Node.FalseValue != nullptr &&
+                  exprContainsRoleImpl(*Node.FalseValue, Role, Visited));
+        } else if constexpr (std::is_same_v<T, AssignmentExpr>) {
+          return (Node.Left != nullptr &&
+                  exprContainsRoleImpl(*Node.Left, Role, Visited)) ||
+                 (Node.Right != nullptr &&
+                  exprContainsRoleImpl(*Node.Right, Role, Visited));
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+          if (Node.Callee != nullptr &&
+              exprContainsRoleImpl(*Node.Callee, Role, Visited)) {
+            return true;
+          }
+          for (const ExprPtr &Arg : Node.Arguments) {
+            if (Arg != nullptr && exprContainsRoleImpl(*Arg, Role, Visited)) {
+              return true;
+            }
+          }
+          for (const NamedArgument &Arg : Node.NamedArguments) {
+            if (Arg.Value != nullptr &&
+                exprContainsRoleImpl(*Arg.Value, Role, Visited)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, TupleExpr> ||
+                             std::is_same_v<T, InlineArrayExpr>) {
+          for (const ExprPtr &Element : Node.Elements) {
+            if (Element != nullptr &&
+                exprContainsRoleImpl(*Element, Role, Visited)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        return false;
+      },
+      Expr.Node);
+}
+
+} // namespace
+
+bool exprContainsRole(const ExprPtr &Expr, ArithExprRole Role) {
+  if (Expr == nullptr) {
+    return false;
+  }
+  llvm::SmallPtrSet<const Expression *, 32> Visited;
+  return exprContainsRoleImpl(*Expr, Role, Visited);
 }
 
 
@@ -440,7 +570,8 @@ bool isTerminalStatement(const Statement &Stmt) {
         }
       }
       return false;
-    } else if constexpr (std::is_same_v<T, BlockStatement>) {
+    } else if constexpr (std::is_same_v<T, BlockStatement> ||
+                         std::is_same_v<T, UncheckedBlockStatement>) {
       return Node.Body != nullptr && !Node.Body->Statements.empty() &&
              isTerminalStatement(Node.Body->Statements.back());
     } else if constexpr (std::is_same_v<T, IfStatement>) {

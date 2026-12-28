@@ -2,12 +2,14 @@
 #define NOTDEC_BACKENDS_SOLIDITY_BODY_BODYBUILDERCONTEXT_H
 
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include <llvm/ADT/APInt.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/IR/Value.h>
 
@@ -40,6 +42,26 @@ using StructReturnValueMap =
 // loads become references.
 using DemotedValueMap = std::map<const llvm::Value *, std::string>;
 
+// Arithmetic nodes whose checked/unchecked provenance is known from the
+// CheckedBoundsPass semantic markers or from native EVM wrapping semantics.
+// The role is attached to the rendered Expression node in a side table so the
+// AST layout (and printer) stays unchanged.
+enum class ArithExprRole : unsigned char {
+  None = 0,
+  Checked = 1,
+  Unchecked = 2,
+};
+
+using CheckedArithValues = std::set<const llvm::Value *>;
+// CheckedBoundsPass canonicalizes some checked subtractions as `add x, -C`
+// while the semantic marker still records the positive limit C.  Map those
+// real Add instructions to C so the renderer emits checked `x - C` instead of
+// `x + type(uint256).max` (which would always overflow as checked addition).
+using CheckedSubAddNegMap =
+    std::unordered_map<const llvm::Value *, llvm::APInt>;
+using ExprRoleMap = std::unordered_map<const Expression *, ArithExprRole>;
+using PayloadRootRoleMap = std::unordered_map<std::size_t, ArithExprRole>;
+
 // Active contract-level slot map while one Solidity function body is being
 // built.  The Solidity backend currently reads/writes one module at a time;
 // thread_local keeps parallel backend invocations from sharing slot state.
@@ -61,6 +83,12 @@ struct BodyBuilderContext {
   const DemotedValueMap *DemotedValues = nullptr;
   const HelperRenderMap *Helpers = nullptr;
   std::unordered_map<const llvm::Value *, ExprPtr> *ValueExprCache = nullptr;
+  const CheckedArithValues *CheckedArith = nullptr;
+  const CheckedSubAddNegMap *CheckedSubFromAddNeg = nullptr;
+  ExprRoleMap *ExprRoles = nullptr;
+  PayloadRootRoleMap *PayloadRootRoles = nullptr;
+  std::set<std::string> *ReservedTempNames = nullptr;
+  unsigned *NextTempIndex = nullptr;
 
   // Intrinsic helpers the current contract's bodies referenced.  See
   // BodyBuilder::usedIntrinsics().
@@ -84,6 +112,53 @@ inline void recordIntrinsicUse(llvm::StringRef Name) {
   currentContext().IntrinsicUses.insert(Name.str());
 }
 
+inline ArithExprRole exprRoleOf(const Expression *Expr) {
+  const ExprRoleMap *Roles = currentContext().ExprRoles;
+  if (Expr == nullptr || Roles == nullptr) {
+    return ArithExprRole::None;
+  }
+  auto It = Roles->find(Expr);
+  return It == Roles->end() ? ArithExprRole::None : It->second;
+}
+
+inline void setExprRole(const Expression *Expr, ArithExprRole Role) {
+  ExprRoleMap *Roles = currentContext().ExprRoles;
+  if (Expr == nullptr || Roles == nullptr) {
+    return;
+  }
+  if (Role == ArithExprRole::None) {
+    Roles->erase(Expr);
+  } else {
+    (*Roles)[Expr] = Role;
+  }
+}
+
+inline void copyExprRole(const Expression *From, const Expression *To) {
+  if (From == nullptr || To == nullptr || From == To) {
+    return;
+  }
+  setExprRole(To, exprRoleOf(From));
+}
+
+inline bool isCheckedArithValue(const llvm::Value *V) {
+  const CheckedArithValues *Values = currentContext().CheckedArith;
+  return Values != nullptr && V != nullptr && Values->count(V) != 0;
+}
+
+inline std::optional<llvm::APInt>
+checkedSubAddNegConstant(const llvm::Value *V) {
+  const CheckedSubAddNegMap *Values =
+      currentContext().CheckedSubFromAddNeg;
+  if (Values == nullptr || V == nullptr) {
+    return std::nullopt;
+  }
+  auto It = Values->find(V);
+  if (It == Values->end()) {
+    return std::nullopt;
+  }
+  return It->second;
+}
+
 class FunctionRenderScope {
 public:
   FunctionRenderScope(const StorageSlotMap *StorageSlots,
@@ -95,7 +170,13 @@ public:
                       const PhiValueNameMap *PhiValueNames,
                       const StructReturnValueMap *StructReturns,
                       const DemotedValueMap *DemotedValues,
-                      const HelperRenderMap *Helpers)
+                      const HelperRenderMap *Helpers,
+                      const CheckedArithValues *CheckedArith = nullptr,
+                      const CheckedSubAddNegMap *CheckedSubFromAddNeg = nullptr,
+                      ExprRoleMap *ExprRoles = nullptr,
+                      PayloadRootRoleMap *PayloadRootRoles = nullptr,
+                      std::set<std::string> *ReservedTempNames = nullptr,
+                      unsigned *NextTempIndex = nullptr)
       : PreviousStorageSlots(currentContext().StorageSlots),
         PreviousArgumentNames(currentContext().ArgumentNames),
         PreviousParameterTypes(currentContext().ParameterTypes),
@@ -105,7 +186,13 @@ public:
         PreviousPhiValueNames(currentContext().PhiValueNames),
         PreviousStructReturns(currentContext().StructReturns),
         PreviousDemotedValues(currentContext().DemotedValues),
-        PreviousHelpers(currentContext().Helpers) {
+        PreviousHelpers(currentContext().Helpers),
+        PreviousCheckedArith(currentContext().CheckedArith),
+        PreviousCheckedSubFromAddNeg(currentContext().CheckedSubFromAddNeg),
+        PreviousExprRoles(currentContext().ExprRoles),
+        PreviousPayloadRootRoles(currentContext().PayloadRootRoles),
+        PreviousReservedTempNames(currentContext().ReservedTempNames),
+        PreviousNextTempIndex(currentContext().NextTempIndex) {
     BodyBuilderContext &Context = currentContext();
     Context.StorageSlots = StorageSlots;
     Context.ArgumentNames = ArgumentNames;
@@ -117,6 +204,12 @@ public:
     Context.StructReturns = StructReturns;
     Context.DemotedValues = DemotedValues;
     Context.Helpers = Helpers;
+    Context.CheckedArith = CheckedArith;
+    Context.CheckedSubFromAddNeg = CheckedSubFromAddNeg;
+    Context.ExprRoles = ExprRoles;
+    Context.PayloadRootRoles = PayloadRootRoles;
+    Context.ReservedTempNames = ReservedTempNames;
+    Context.NextTempIndex = NextTempIndex;
   }
 
   ~FunctionRenderScope() {
@@ -131,6 +224,12 @@ public:
     Context.StructReturns = PreviousStructReturns;
     Context.DemotedValues = PreviousDemotedValues;
     Context.Helpers = PreviousHelpers;
+    Context.CheckedArith = PreviousCheckedArith;
+    Context.CheckedSubFromAddNeg = PreviousCheckedSubFromAddNeg;
+    Context.ExprRoles = PreviousExprRoles;
+    Context.PayloadRootRoles = PreviousPayloadRootRoles;
+    Context.ReservedTempNames = PreviousReservedTempNames;
+    Context.NextTempIndex = PreviousNextTempIndex;
   }
 
   FunctionRenderScope(const FunctionRenderScope &) = delete;
@@ -147,6 +246,12 @@ private:
   const StructReturnValueMap *PreviousStructReturns;
   const DemotedValueMap *PreviousDemotedValues;
   const HelperRenderMap *PreviousHelpers;
+  const CheckedArithValues *PreviousCheckedArith;
+  const CheckedSubAddNegMap *PreviousCheckedSubFromAddNeg;
+  ExprRoleMap *PreviousExprRoles;
+  PayloadRootRoleMap *PreviousPayloadRootRoles;
+  std::set<std::string> *PreviousReservedTempNames;
+  unsigned *PreviousNextTempIndex;
 };
 
 class SkipMaterializedValueScope {
