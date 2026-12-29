@@ -2295,6 +2295,28 @@ collectCheckedArithValues(const llvm::Function &F,
 
 } // namespace
 
+// Public/external ABI entries are the only Solidity functions whose formal
+// parameters are validated by the ABI decoder.  Private helpers, fallback and
+// receive wrappers keep their raw uint256 formals and must never drop a width
+// guard.  Outlined selector clones are named public__...selector_inline... but
+// only ever expose synthesized uint256 formals, so they are excluded here too.
+static bool isAbiEntryFunction(const llvm::Function &F) {
+  if (F.isDeclaration()) {
+    return false;
+  }
+  llvm::StringRef Name = F.getName();
+  if (Name.starts_with("private_") || Name.contains("selector_inline")) {
+    return false;
+  }
+  if (Name == "fallback" || Name == "receive" ||
+      Name.starts_with("public_fallback") ||
+      Name.starts_with("public_receive") ||
+      Name.contains("function_selector")) {
+    return false;
+  }
+  return Name.starts_with("public_");
+}
+
 Block readBody(const llvm::Function &F,
                             const StorageSlotMap *StorageSlots,
                             const std::vector<std::string> *ArgumentNames,
@@ -2326,7 +2348,7 @@ Block readBody(const llvm::Function &F,
       EventParamTypes, &MaterializedValues, &PhiValueNames, &StructReturns,
       &DemotedValues, &DemotedStructValues, Helpers, &CheckedArith,
       &CheckedSubFromAddNeg, &ExprRoles, &PayloadRootRoles, nullptr, nullptr,
-      IsPayable);
+      IsPayable, isAbiEntryFunction(F));
   // Previews during the fixed point / discovery passes may reference
   // intrinsics (notably __evm_alloc_base) that the final rendered body never
   // uses.  Save the contract-level set and restore it before final rendering

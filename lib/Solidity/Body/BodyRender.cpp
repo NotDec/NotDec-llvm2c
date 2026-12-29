@@ -1000,6 +1000,572 @@ std::string solidityStringLiteral(llvm::StringRef Text) {
   return Result;
 }
 
+namespace {
+
+constexpr unsigned kWordBits = 256;
+
+std::optional<llvm::APInt> parseLinearConstText(llvm::StringRef Text) {
+  Text = Text.trim();
+  if (Text.empty()) {
+    return std::nullopt;
+  }
+  if (Text.starts_with("0x") || Text.starts_with("0X")) {
+    llvm::StringRef Digits = Text.drop_front(2);
+    if (Digits.empty()) {
+      return std::nullopt;
+    }
+    llvm::APInt Wide(512, 0);
+    for (char C : Digits) {
+      unsigned Digit = 0;
+      if (C >= '0' && C <= '9') {
+        Digit = static_cast<unsigned>(C - '0');
+      } else if (C >= 'a' && C <= 'f') {
+        Digit = static_cast<unsigned>(C - 'a' + 10);
+      } else if (C >= 'A' && C <= 'F') {
+        Digit = static_cast<unsigned>(C - 'A' + 10);
+      } else {
+        return std::nullopt;
+      }
+      Wide <<= 4;
+      Wide |= Digit;
+    }
+    if (Wide.getActiveBits() > kWordBits) {
+      return std::nullopt;
+    }
+    return Wide.zextOrTrunc(kWordBits);
+  }
+  llvm::APInt Wide(512, 0);
+  const llvm::APInt Ten(512, 10);
+  for (char C : Text) {
+    if (C < '0' || C > '9') {
+      return std::nullopt;
+    }
+    Wide *= Ten;
+    Wide += static_cast<unsigned>(C - '0');
+    if (Wide.getActiveBits() > kWordBits) {
+      return std::nullopt;
+    }
+  }
+  return Wide.zextOrTrunc(kWordBits);
+}
+
+std::optional<unsigned> castTargetBits(llvm::StringRef Name) {
+  if (Name == "uint256" || Name == "uint") {
+    return 256u;
+  }
+  if (Name == "address" || Name == "payable") {
+    return 160u;
+  }
+  if (Name.starts_with("uint")) {
+    unsigned Bits = 0;
+    llvm::StringRef Suffix = Name.drop_front(4);
+    if (!Suffix.empty() && !Suffix.getAsInteger(10, Bits) && Bits >= 8 &&
+        Bits <= 256 && Bits % 8 == 0) {
+      return Bits;
+    }
+    return std::nullopt;
+  }
+  if (Name.starts_with("bytes")) {
+    unsigned Bytes = 0;
+    llvm::StringRef Suffix = Name.drop_front(5);
+    if (!Suffix.empty() && !Suffix.getAsInteger(10, Bytes) && Bytes >= 1 &&
+        Bytes <= 32) {
+      return Bytes * 8;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<llvm::APInt> evalConstExpr(const ExprPtr &Expr,
+                                         unsigned Depth = 0) {
+  if (Expr == nullptr || Depth > 64) {
+    return std::nullopt;
+  }
+  if (const auto *Literal = std::get_if<LiteralExpr>(&Expr->Node)) {
+    llvm::StringRef Text = llvm::StringRef(Literal->Text).trim();
+    if (Text == "true") {
+      return llvm::APInt(kWordBits, 1);
+    }
+    if (Text == "false") {
+      return llvm::APInt(kWordBits, 0);
+    }
+    // formatInteger() renders sign-bit-set words through type(uint256).max.
+    if (Text.size() >= 2 && Text.front() == '(' && Text.back() == ')') {
+      Text = Text.slice(1, Text.size() - 1).trim();
+    }
+    if (Text == "type(uint256).max") {
+      return llvm::APInt::getAllOnes(kWordBits);
+    }
+    llvm::StringRef MaxPrefix = "type(uint256).max";
+    if (Text.starts_with(MaxPrefix)) {
+      llvm::StringRef Rest = Text.drop_front(MaxPrefix.size()).trim();
+      if (Rest.starts_with("-")) {
+        std::optional<llvm::APInt> Sub =
+            parseLinearConstText(Rest.drop_front(1));
+        if (!Sub.has_value()) {
+          return std::nullopt;
+        }
+        return llvm::APInt::getAllOnes(kWordBits) - *Sub;
+      }
+      if (Rest.starts_with("+")) {
+        std::optional<llvm::APInt> Add =
+            parseLinearConstText(Rest.drop_front(1));
+        if (!Add.has_value()) {
+          return std::nullopt;
+        }
+        return llvm::APInt::getAllOnes(kWordBits) + *Add;
+      }
+      return std::nullopt;
+    }
+    return parseLinearConstText(Text);
+  }
+  if (const auto *Member = std::get_if<MemberAccessExpr>(&Expr->Node)) {
+    if (Member->Member == "max" && Member->Base != nullptr) {
+      if (const auto *Meta =
+              std::get_if<MetaTypeExpr>(&Member->Base->Node)) {
+        if (Meta->Type.Name == "uint256" || Meta->Type.Name == "uint") {
+          return llvm::APInt::getAllOnes(kWordBits);
+        }
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto *Unary = std::get_if<UnaryExpr>(&Expr->Node)) {
+    if (!Unary->Prefix || Unary->Operand == nullptr) {
+      return std::nullopt;
+    }
+    std::optional<llvm::APInt> Value =
+        evalConstExpr(Unary->Operand, Depth + 1);
+    if (!Value.has_value()) {
+      return std::nullopt;
+    }
+    if (Unary->Operator == "~") {
+      return ~*Value;
+    }
+    if (Unary->Operator == "-") {
+      return llvm::APInt(kWordBits, 0) - *Value;
+    }
+    if (Unary->Operator == "+") {
+      return Value;
+    }
+    return std::nullopt;
+  }
+  if (const auto *Binary = std::get_if<BinaryExpr>(&Expr->Node)) {
+    std::optional<llvm::APInt> LHS =
+        evalConstExpr(Binary->Left, Depth + 1);
+    std::optional<llvm::APInt> RHS =
+        evalConstExpr(Binary->Right, Depth + 1);
+    if (!LHS.has_value() || !RHS.has_value()) {
+      return std::nullopt;
+    }
+    const std::string &Op = Binary->Operator;
+    if (Op == "+") {
+      return *LHS + *RHS;
+    }
+    if (Op == "-") {
+      return *LHS - *RHS;
+    }
+    if (Op == "*") {
+      return *LHS * *RHS;
+    }
+    if (Op == "&") {
+      return *LHS & *RHS;
+    }
+    if (Op == "|") {
+      return *LHS | *RHS;
+    }
+    if (Op == "^") {
+      return *LHS ^ *RHS;
+    }
+    if (Op == "<<" || Op == ">>") {
+      if (RHS->getActiveBits() > 32) {
+        return llvm::APInt(kWordBits, 0);
+      }
+      unsigned Shift = static_cast<unsigned>(RHS->getZExtValue());
+      if (Shift >= kWordBits) {
+        return llvm::APInt(kWordBits, 0);
+      }
+      return Op == "<<" ? (*LHS << Shift) : LHS->lshr(Shift);
+    }
+    return std::nullopt;
+  }
+  if (const auto *Call = std::get_if<CallExpr>(&Expr->Node)) {
+    if (Call->Callee == nullptr || Call->Arguments.size() != 1 ||
+        !Call->NamedArguments.empty()) {
+      return std::nullopt;
+    }
+    const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
+    if (Callee == nullptr) {
+      return std::nullopt;
+    }
+    std::optional<unsigned> Bits = castTargetBits(Callee->Name);
+    std::optional<llvm::APInt> Inner =
+        evalConstExpr(Call->Arguments.front(), Depth + 1);
+    if (!Bits.has_value() || !Inner.has_value()) {
+      return std::nullopt;
+    }
+    if (*Bits >= kWordBits) {
+      return Inner;
+    }
+    return Inner->trunc(*Bits).zextOrTrunc(kWordBits);
+  }
+  return std::nullopt;
+}
+
+bool isZeroConstExpr(const ExprPtr &Expr) {
+  std::optional<llvm::APInt> Value = evalConstExpr(Expr);
+  return Value.has_value() && Value->isZero();
+}
+
+bool isIdentifierNamed(const ExprPtr &Expr, llvm::StringRef Name) {
+  if (Expr == nullptr) {
+    return false;
+  }
+  const auto *Id = std::get_if<IdentifierExpr>(&Expr->Node);
+  return Id != nullptr && Id->Name == Name;
+}
+
+bool matchAddressWordExpr(const ExprPtr &Expr, llvm::StringRef ArgName,
+                          unsigned Depth = 0) {
+  if (Expr == nullptr || Depth > 8) {
+    return false;
+  }
+  if (isIdentifierNamed(Expr, ArgName)) {
+    return true;
+  }
+  const auto *Call = std::get_if<CallExpr>(&Expr->Node);
+  if (Call != nullptr && Call->Callee != nullptr &&
+      Call->Arguments.size() == 1 && Call->NamedArguments.empty()) {
+    const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
+    if (Callee != nullptr &&
+        (Callee->Name == "uint256" || Callee->Name == "uint" ||
+         Callee->Name == "uint160" || Callee->Name == "address" ||
+         Callee->Name == "payable")) {
+      return matchAddressWordExpr(Call->Arguments.front(), ArgName,
+                                  Depth + 1);
+    }
+  }
+  return false;
+}
+
+bool matchBoolWordExpr(const ExprPtr &Expr, llvm::StringRef ArgName,
+                       unsigned Depth = 0) {
+  if (Expr == nullptr || Depth > 8) {
+    return false;
+  }
+  if (const auto *Cond = std::get_if<ConditionalExpr>(&Expr->Node)) {
+    if (!isIdentifierNamed(Cond->Condition, ArgName)) {
+      return false;
+    }
+    std::optional<llvm::APInt> TrueValue = evalConstExpr(Cond->TrueValue);
+    std::optional<llvm::APInt> FalseValue = evalConstExpr(Cond->FalseValue);
+    return TrueValue.has_value() && FalseValue.has_value() &&
+           TrueValue->isOne() && FalseValue->isZero();
+  }
+  if (isIdentifierNamed(Expr, ArgName)) {
+    return true;
+  }
+  const auto *Call = std::get_if<CallExpr>(&Expr->Node);
+  if (Call != nullptr && Call->Callee != nullptr &&
+      Call->Arguments.size() == 1 && Call->NamedArguments.empty()) {
+    const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
+    if (Callee != nullptr &&
+        (Callee->Name == "uint256" || Callee->Name == "uint" ||
+         Callee->Name == "uint8" || Callee->Name == "bool")) {
+      return matchBoolWordExpr(Call->Arguments.front(), ArgName, Depth + 1);
+    }
+  }
+  return false;
+}
+
+bool matchNarrowUintWordExpr(const ExprPtr &Expr, llvm::StringRef ArgName,
+                             unsigned Width, unsigned Depth = 0) {
+  if (Expr == nullptr || Depth > 8) {
+    return false;
+  }
+  if (isIdentifierNamed(Expr, ArgName)) {
+    return true;
+  }
+  const auto *Call = std::get_if<CallExpr>(&Expr->Node);
+  if (Call != nullptr && Call->Callee != nullptr &&
+      Call->Arguments.size() == 1 && Call->NamedArguments.empty()) {
+    const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
+    if (Callee != nullptr) {
+      std::optional<unsigned> Bits = castTargetBits(Callee->Name);
+      if (Bits.has_value() && *Bits >= Width &&
+          llvm::StringRef(Callee->Name).starts_with("uint")) {
+        return matchNarrowUintWordExpr(Call->Arguments.front(), ArgName, Width,
+                                       Depth + 1);
+      }
+    }
+  }
+  return false;
+}
+
+bool matchBytesWordExpr(const ExprPtr &Expr, llvm::StringRef ArgName,
+                        unsigned Bytes, unsigned Depth = 0) {
+  if (Expr == nullptr || Depth > 8) {
+    return false;
+  }
+  if (isIdentifierNamed(Expr, ArgName)) {
+    return true;
+  }
+  const auto *Call = std::get_if<CallExpr>(&Expr->Node);
+  if (Call != nullptr && Call->Callee != nullptr &&
+      Call->Arguments.size() == 1 && Call->NamedArguments.empty()) {
+    const auto *Callee = std::get_if<IdentifierExpr>(&Call->Callee->Node);
+    if (Callee != nullptr) {
+      if (Callee->Name == "uint256" || Callee->Name == "uint" ||
+          Callee->Name == "bytes32" || Callee->Name == "bytes") {
+        return matchBytesWordExpr(Call->Arguments.front(), ArgName, Bytes,
+                                  Depth + 1);
+      }
+      if (llvm::StringRef(Callee->Name).starts_with("bytes")) {
+        std::optional<unsigned> Bits = castTargetBits(Callee->Name);
+        if (Bits.has_value() && *Bits >= Bytes * 8) {
+          return matchBytesWordExpr(Call->Arguments.front(), ArgName, Bytes,
+                                    Depth + 1);
+        }
+      }
+    }
+  }
+  return false;
+}
+
+enum class AbiFormalKind { Unknown, Address, Bool, NarrowUint, FixedBytes };
+
+struct AbiFormalGuardType {
+  AbiFormalKind Kind = AbiFormalKind::Unknown;
+  unsigned Width = 0;  // bits for address/bool/uintN; bytes count for bytesN
+};
+
+AbiFormalGuardType parseGuardType(llvm::StringRef Type) {
+  if (Type == "address") {
+    return {AbiFormalKind::Address, 160};
+  }
+  if (Type == "bool") {
+    return {AbiFormalKind::Bool, 1};
+  }
+  if (Type.starts_with("uint") && Type != "uint256" && Type != "uint") {
+    unsigned Bits = 0;
+    llvm::StringRef Suffix = Type.drop_front(4);
+    if (!Suffix.empty() && !Suffix.getAsInteger(10, Bits) && Bits >= 8 &&
+        Bits <= 248 && Bits % 8 == 0) {
+      return {AbiFormalKind::NarrowUint, Bits};
+    }
+    return {};
+  }
+  if (Type.starts_with("bytes") && Type != "bytes32" &&
+      Type != "bytes") {
+    unsigned Bytes = 0;
+    llvm::StringRef Suffix = Type.drop_front(5);
+    if (!Suffix.empty() && !Suffix.getAsInteger(10, Bytes) && Bytes >= 1 &&
+        Bytes <= 31) {
+      return {AbiFormalKind::FixedBytes, Bytes};
+    }
+  }
+  return {};
+}
+
+llvm::APInt allowedBitsMask(const AbiFormalGuardType &Type) {
+  switch (Type.Kind) {
+  case AbiFormalKind::Address:
+    return llvm::APInt::getLowBitsSet(kWordBits, 160);
+  case AbiFormalKind::Bool:
+    return llvm::APInt::getLowBitsSet(kWordBits, 1);
+  case AbiFormalKind::NarrowUint:
+    return llvm::APInt::getLowBitsSet(kWordBits, Type.Width);
+  case AbiFormalKind::FixedBytes:
+    return llvm::APInt::getHighBitsSet(kWordBits, Type.Width * 8);
+  case AbiFormalKind::Unknown:
+    break;
+  }
+  return llvm::APInt(kWordBits, 0);
+}
+
+bool matchesArgWord(const ExprPtr &Expr, llvm::StringRef ArgName,
+                    const AbiFormalGuardType &Type) {
+  switch (Type.Kind) {
+  case AbiFormalKind::Address:
+    return matchAddressWordExpr(Expr, ArgName);
+  case AbiFormalKind::Bool:
+    return matchBoolWordExpr(Expr, ArgName);
+  case AbiFormalKind::NarrowUint:
+    return matchNarrowUintWordExpr(Expr, ArgName, Type.Width);
+  case AbiFormalKind::FixedBytes:
+    return matchBytesWordExpr(Expr, ArgName, Type.Width);
+  case AbiFormalKind::Unknown:
+    return false;
+  }
+  return false;
+}
+
+bool isTautologicalConditionForArg(const ExprPtr &Condition,
+                                   llvm::StringRef ArgName,
+                                   const AbiFormalGuardType &Type) {
+  if (Condition == nullptr || Type.Kind == AbiFormalKind::Unknown) {
+    return false;
+  }
+  const auto *Cmp = std::get_if<BinaryExpr>(&Condition->Node);
+  if (Cmp == nullptr) {
+    return false;
+  }
+  const std::string &Op = Cmp->Operator;
+  const ExprPtr &LHS = Cmp->Left;
+  const ExprPtr &RHS = Cmp->Right;
+  const llvm::APInt AllowedMask = allowedBitsMask(Type);
+  const llvm::APInt ZeroMask = ~AllowedMask;
+
+  auto MatchMaskedZero = [&](const ExprPtr &Expr) -> bool {
+    const auto *And = Expr == nullptr
+                          ? nullptr
+                          : std::get_if<BinaryExpr>(&Expr->Node);
+    if (And == nullptr || And->Operator != "&") {
+      return false;
+    }
+    if (matchesArgWord(And->Left, ArgName, Type)) {
+      std::optional<llvm::APInt> Mask = evalConstExpr(And->Right);
+      return Mask.has_value() && *Mask == ZeroMask;
+    }
+    if (matchesArgWord(And->Right, ArgName, Type)) {
+      std::optional<llvm::APInt> Mask = evalConstExpr(And->Left);
+      return Mask.has_value() && *Mask == ZeroMask;
+    }
+    return false;
+  };
+  auto MatchWordAndAllowedMask = [&](const ExprPtr &Expr) -> bool {
+    const auto *And = Expr == nullptr
+                          ? nullptr
+                          : std::get_if<BinaryExpr>(&Expr->Node);
+    if (And == nullptr || And->Operator != "&") {
+      return false;
+    }
+    if (matchesArgWord(And->Left, ArgName, Type)) {
+      std::optional<llvm::APInt> Mask = evalConstExpr(And->Right);
+      return Mask.has_value() && *Mask == AllowedMask;
+    }
+    if (matchesArgWord(And->Right, ArgName, Type)) {
+      std::optional<llvm::APInt> Mask = evalConstExpr(And->Left);
+      return Mask.has_value() && *Mask == AllowedMask;
+    }
+    return false;
+  };
+  auto MatchShiftZero = [&](const ExprPtr &Expr) -> bool {
+    const auto *Shift = Expr == nullptr
+                            ? nullptr
+                            : std::get_if<BinaryExpr>(&Expr->Node);
+    if (Shift == nullptr || Shift->Operator != ">>" ||
+        !matchesArgWord(Shift->Left, ArgName, Type)) {
+      return false;
+    }
+    std::optional<llvm::APInt> ShiftValue = evalConstExpr(Shift->Right);
+    if (!ShiftValue.has_value()) {
+      return false;
+    }
+    if (Type.Kind == AbiFormalKind::FixedBytes) {
+      return false;
+    }
+    if (ShiftValue->getActiveBits() > 32) {
+      return true;
+    }
+    uint64_t ShiftAmount = ShiftValue->getZExtValue();
+    return ShiftAmount >= Type.Width;
+  };
+
+  if (Op == "==") {
+    if (isZeroConstExpr(LHS) && MatchMaskedZero(RHS)) {
+      return true;
+    }
+    if (isZeroConstExpr(RHS) && MatchMaskedZero(LHS)) {
+      return true;
+    }
+    if (isZeroConstExpr(LHS) && MatchShiftZero(RHS)) {
+      return true;
+    }
+    if (isZeroConstExpr(RHS) && MatchShiftZero(LHS)) {
+      return true;
+    }
+    if (matchesArgWord(LHS, ArgName, Type) &&
+        MatchWordAndAllowedMask(RHS)) {
+      return true;
+    }
+    if (matchesArgWord(RHS, ArgName, Type) &&
+        MatchWordAndAllowedMask(LHS)) {
+      return true;
+    }
+    return false;
+  }
+  if (Type.Kind == AbiFormalKind::FixedBytes) {
+    return false;
+  }
+  if (Op == "<" || Op == "<=" || Op == ">" || Op == ">=") {
+    const bool ArgOnLeft = matchesArgWord(LHS, ArgName, Type);
+    const bool ArgOnRight = matchesArgWord(RHS, ArgName, Type);
+    if (ArgOnLeft == ArgOnRight) {
+      return false;
+    }
+    std::optional<llvm::APInt> Bound =
+        evalConstExpr(ArgOnLeft ? RHS : LHS);
+    if (!Bound.has_value()) {
+      return false;
+    }
+    const llvm::APInt Limit = llvm::APInt::getOneBitSet(kWordBits, Type.Width);
+    const llvm::APInt MaxValue = Limit - 1;
+    if (ArgOnLeft) {
+      if (Op == "<") {
+        return Bound->uge(Limit);
+      }
+      if (Op == "<=") {
+        return Bound->uge(MaxValue);
+      }
+      return false;
+    }
+    if (Op == ">") {
+      return Bound->uge(Limit);
+    }
+    if (Op == ">=") {
+      return Bound->uge(MaxValue);
+    }
+    return false;
+  }
+  return false;
+}
+
+// True only for a plain "require(cond);" (no message/custom error) whose
+// condition is a tautological width/mask re-check of an already typed formal
+// ABI parameter on a public/external entry.  Solidity's ABI decoder has
+// already enforced that invariant on the formal parameter.
+bool isTautologicalAbiParamGuard(const RequireStatement &Req) {
+  if (!Req.Arguments.empty() || Req.Condition == nullptr) {
+    return false;
+  }
+  const BodyBuilderContext &Context = currentContext();
+  if (!Context.IsAbiEntry || Context.ArgumentNames == nullptr ||
+      Context.ParameterTypes == nullptr) {
+    return false;
+  }
+  const std::vector<std::string> &ArgNames = *Context.ArgumentNames;
+  for (const std::string &Name : ArgNames) {
+    if (Name.empty()) {
+      continue;
+    }
+    auto It = Context.ParameterTypes->find(Name);
+    if (It == Context.ParameterTypes->end()) {
+      continue;
+    }
+    AbiFormalGuardType Type = parseGuardType(It->second);
+    if (Type.Kind == AbiFormalKind::Unknown) {
+      continue;
+    }
+    if (isTautologicalConditionForArg(Req.Condition, Name, Type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
 
 void renderStructuredNode(const StructuredTree &Tree,
                           const std::vector<BodyBuilder::Payload> &Payloads,
@@ -1058,7 +1624,9 @@ void renderStructuredNode(const StructuredTree &Tree,
     std::optional<RequireStatement> ElseGuard =
         guardRevertRequire(If.Else, negateConditionExpr(If.Condition));
     if (ThenGuard.has_value() && !ElseGuard.has_value()) {
-      Out.Statements.push_back(makeStmt(std::move(*ThenGuard)));
+      if (!isTautologicalAbiParamGuard(*ThenGuard)) {
+        Out.Statements.push_back(makeStmt(std::move(*ThenGuard)));
+      }
       if (If.Else != nullptr) {
         for (const Statement &Stmt : If.Else->Statements) {
           Out.Statements.push_back(Stmt);
@@ -1067,7 +1635,9 @@ void renderStructuredNode(const StructuredTree &Tree,
       break;
     }
     if (ElseGuard.has_value() && !ThenGuard.has_value()) {
-      Out.Statements.push_back(makeStmt(std::move(*ElseGuard)));
+      if (!isTautologicalAbiParamGuard(*ElseGuard)) {
+        Out.Statements.push_back(makeStmt(std::move(*ElseGuard)));
+      }
       for (const Statement &Stmt : If.Then->Statements) {
         Out.Statements.push_back(Stmt);
       }

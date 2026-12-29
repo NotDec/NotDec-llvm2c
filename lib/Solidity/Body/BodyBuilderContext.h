@@ -124,6 +124,11 @@ struct BodyBuilderContext {
   const ParameterTypeMap *ParameterTypes = nullptr;
   const std::vector<std::string> *ReturnTypes = nullptr;
   const EventParamTypeMap *EventParamTypes = nullptr;
+  // True while rendering a public/external ABI entry body (not a private
+  // helper, fallback or receive wrapper).  ABI formal parameters on these
+  // entries are already validated by Solidity's ABI decoder, so guards that
+  // only re-check a typed formal's width/mask are tautological.
+  bool IsAbiEntry = false;
   bool IsPayable = false;
   const MaterializedValueMap *MaterializedValues = nullptr;
   const llvm::Value *SkipMaterializedValue = nullptr;
@@ -325,13 +330,14 @@ public:
                       PayloadRootRoleMap *PayloadRootRoles = nullptr,
                       std::set<std::string> *ReservedTempNames = nullptr,
                       unsigned *NextTempIndex = nullptr,
-                      bool IsPayable = false)
+                      bool IsPayable = false, bool IsAbiEntry = false)
       : FunctionRenderScope(StorageSlots, ArgumentNames, ParameterTypes,
                             ReturnTypes, EventParamTypes, MaterializedValues,
                             PhiValueNames, StructReturns, DemotedValues,
                             nullptr, Helpers, CheckedArith,
                             CheckedSubFromAddNeg, ExprRoles, PayloadRootRoles,
-                            ReservedTempNames, NextTempIndex, IsPayable) {}
+                            ReservedTempNames, NextTempIndex, IsPayable,
+                            IsAbiEntry) {}
 
   FunctionRenderScope(const StorageSlotMap *StorageSlots,
                       const std::vector<std::string> *ArgumentNames,
@@ -350,12 +356,13 @@ public:
                       PayloadRootRoleMap *PayloadRootRoles = nullptr,
                       std::set<std::string> *ReservedTempNames = nullptr,
                       unsigned *NextTempIndex = nullptr,
-                      bool IsPayable = false)
+                      bool IsPayable = false, bool IsAbiEntry = false)
       : PreviousStorageSlots(currentContext().StorageSlots),
         PreviousArgumentNames(currentContext().ArgumentNames),
         PreviousParameterTypes(currentContext().ParameterTypes),
         PreviousReturnTypes(currentContext().ReturnTypes),
         PreviousEventParamTypes(currentContext().EventParamTypes),
+        PreviousIsAbiEntry(currentContext().IsAbiEntry),
         PreviousIsPayable(currentContext().IsPayable),
         PreviousMaterializedValues(currentContext().MaterializedValues),
         PreviousPhiValueNames(currentContext().PhiValueNames),
@@ -375,6 +382,7 @@ public:
     Context.ParameterTypes = ParameterTypes;
     Context.ReturnTypes = ReturnTypes;
     Context.EventParamTypes = EventParamTypes;
+    Context.IsAbiEntry = IsAbiEntry;
     Context.IsPayable = IsPayable;
     Context.MaterializedValues = MaterializedValues;
     Context.PhiValueNames = PhiValueNames;
@@ -397,6 +405,7 @@ public:
     Context.ParameterTypes = PreviousParameterTypes;
     Context.ReturnTypes = PreviousReturnTypes;
     Context.EventParamTypes = PreviousEventParamTypes;
+    Context.IsAbiEntry = PreviousIsAbiEntry;
     Context.IsPayable = PreviousIsPayable;
     Context.MaterializedValues = PreviousMaterializedValues;
     Context.PhiValueNames = PreviousPhiValueNames;
@@ -421,6 +430,7 @@ private:
   const ParameterTypeMap *PreviousParameterTypes;
   const std::vector<std::string> *PreviousReturnTypes;
   const EventParamTypeMap *PreviousEventParamTypes;
+  bool PreviousIsAbiEntry;
   bool PreviousIsPayable;
   const MaterializedValueMap *PreviousMaterializedValues;
   const PhiValueNameMap *PreviousPhiValueNames;
