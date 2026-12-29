@@ -1159,6 +1159,14 @@ void CFGBuilder::visitReturnInst(llvm::ReturnInst &I) {
   if (retVal) {
     auto RetTy = FCtx.getFunctionDecl()->getReturnType();
     retVal = getTypeBuilder().checkCast(retVal, RetTy);
+  } else if (FCtx.getFunction().getName() == "main" &&
+             !FCtx.getFunctionDecl()->getReturnType()->isVoidType()) {
+    // A `void main` (normalized to C `int main`) falls through on `ret void`.
+    clang::QualType RetTy = FCtx.getFunctionDecl()->getReturnType();
+    clang::Expr *Zero = clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt(Ctx.getIntWidth(Ctx.IntTy), 0, false), Ctx.IntTy,
+        clang::SourceLocation());
+    retVal = getTypeBuilder().checkCast(Zero, RetTy);
   }
   ret =
       clang::ReturnStmt::Create(Ctx, clang::SourceLocation(), retVal, nullptr);

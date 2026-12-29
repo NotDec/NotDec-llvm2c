@@ -1703,6 +1703,171 @@ void StmtPrinter::VisitDeferStmt(DeferStmt *Node) {
 }
 
 void StmtPrinter::PrintCallArgs(CallExpr *Call) {
+  auto IsDeallocOrReallocCallee = [&]() -> bool {
+    const Expr *Callee = Call->getCallee();
+    if (Callee == nullptr) {
+      return false;
+    }
+    while (Callee != nullptr) {
+      Callee = Callee->IgnoreParens();
+      if (const auto *Cast = dyn_cast<CastExpr>(Callee)) {
+        Callee = Cast->getSubExpr();
+        continue;
+      }
+      break;
+    }
+    const auto *DRE = dyn_cast_or_null<DeclRefExpr>(Callee);
+    if (DRE == nullptr) {
+      return false;
+    }
+    const auto *FD = dyn_cast<FunctionDecl>(DRE->getDecl());
+    if (FD == nullptr || FD->isThisDeclarationADefinition() ||
+        FD->isDefined() || FD->getNumParams() < 1) {
+      return false;
+    }
+    const ParmVarDecl *FirstParam = FD->getParamDecl(0);
+    if (FirstParam == nullptr || FirstParam->getType().isNull() ||
+        !FirstParam->getType()->isPointerType()) {
+      return false;
+    }
+    llvm::StringRef Name = FD->getName();
+    return Name == "free" || Name == "realloc" || Name == "reallocarray";
+  };
+
+  // `free(&p->field)` / `realloc(&p->field, ...)` passes the address of a
+  // struct member to the allocator even though the freed/reallocated object is
+  // the base allocation containing that member.  Clang diagnoses the
+  // address-of-member form as -Wfree-nonheap-object.  Lower the argument to a
+  // base-pointer (plus byte offset for non-zero field layout offsets) while
+  // keeping the field pointer type and its const/volatile qualifiers.
+  auto TryPrintHeapBaseFieldArg = [&](Expr *Arg) -> bool {
+    if (Arg == nullptr || Context == nullptr) {
+      return false;
+    }
+    Expr *Cur = Arg;
+    UnaryOperator *AddrNode = nullptr;
+    const CStyleCastExpr *OuterExplicitCast = nullptr;
+    while (true) {
+      Cur = Cur->IgnoreParens();
+      if (auto *Cast = dyn_cast<CastExpr>(Cur)) {
+        if (const auto *CStyleCast = dyn_cast<CStyleCastExpr>(Cast);
+            CStyleCast != nullptr && OuterExplicitCast == nullptr) {
+          OuterExplicitCast = CStyleCast;
+        }
+        Cur = Cast->getSubExpr();
+        continue;
+      }
+      AddrNode = dyn_cast<UnaryOperator>(Cur);
+      break;
+    }
+    if (AddrNode == nullptr || AddrNode->getOpcode() != clang::UO_AddrOf) {
+      return false;
+    }
+    Expr *Sub = AddrNode->getSubExpr()->IgnoreParens();
+    auto *OuterME = dyn_cast<MemberExpr>(Sub);
+    if (OuterME == nullptr) {
+      return false;
+    }
+    SmallVector<MemberExpr *, 8> Chain;
+    MemberExpr *CurME = OuterME;
+    while (true) {
+      Chain.push_back(CurME);
+      if (CurME->isArrow()) {
+        break;
+      }
+      Expr *Base = CurME->getBase()->IgnoreParens();
+      auto *NextME = dyn_cast<MemberExpr>(Base);
+      if (NextME == nullptr) {
+        break;
+      }
+      CurME = NextME;
+    }
+    MemberExpr *InnerME = Chain.back();
+    // Only arrow-based member chains are heap/base pointer expressions.  A
+    // local object (`buf0.field`) must never be rewritten.
+    if (!InnerME->isArrow()) {
+      return false;
+    }
+    Expr *InnerBase = InnerME->getBase();
+    uint64_t TotalBytes = 0;
+    for (MemberExpr *ME : Chain) {
+      auto *FD = dyn_cast_or_null<FieldDecl>(ME->getMemberDecl());
+      if (FD == nullptr || FD->isBitField()) {
+        return false;
+      }
+      RecordDecl *RD = FD->getParent();
+      if (RD == nullptr) {
+        return false;
+      }
+      RecordDecl *Def = RD->getDefinition();
+      if (Def == nullptr) {
+        return false;
+      }
+      const ASTRecordLayout &Layout = Context->getASTRecordLayout(Def);
+      const uint64_t Bits = Layout.getFieldOffset(FD->getFieldIndex());
+      if (Bits % 8 != 0) {
+        return false;
+      }
+      TotalBytes += Bits / 8;
+    }
+    QualType MemberTy = OuterME->getType();
+    if (MemberTy.isNull()) {
+      return false;
+    }
+    bool IsConst = MemberTy.isConstQualified();
+    bool IsVolatile = MemberTy.isVolatileQualified();
+    QualType BaseTy = InnerBase != nullptr ? InnerBase->getType() : QualType();
+    if (!BaseTy.isNull()) {
+      QualType QualTy = BaseTy;
+      if (!QualTy->isPointerType()) {
+        QualTy = Context->getDecayedType(QualTy);
+      }
+      QualTy = QualTy->isPointerType() ? QualTy->getPointeeType()
+                                       : QualType();
+      if (!QualTy.isNull()) {
+        IsConst = IsConst || QualTy.isConstQualified();
+        IsVolatile = IsVolatile || QualTy.isVolatileQualified();
+      }
+    }
+    QualType CharElemTy = Context->CharTy;
+    if (IsConst) {
+      CharElemTy = CharElemTy.withConst();
+    }
+    if (IsVolatile) {
+      CharElemTy = CharElemTy.withVolatile();
+    }
+    QualType CharPtrTy = Context->getPointerType(CharElemTy);
+    QualType DstPtrTy;
+    if (OuterExplicitCast != nullptr) {
+      DstPtrTy = OuterExplicitCast->getType();
+      if (DstPtrTy.isNull() || !DstPtrTy->isPointerType()) {
+        return false;
+      }
+    } else {
+      DstPtrTy = AddrNode->getType();
+    }
+    if (DstPtrTy.isNull()) {
+      DstPtrTy = Context->getPointerType(MemberTy);
+    }
+    if (TotalBytes == 0) {
+      OS << "((";
+      DstPtrTy.print(OS, Policy);
+      OS << ")(";
+      PrintExpr(InnerBase);
+      OS << "))";
+    } else {
+      OS << "((";
+      DstPtrTy.print(OS, Policy);
+      OS << ")((";
+      CharPtrTy.print(OS, Policy);
+      OS << ")(";
+      PrintExpr(InnerBase);
+      OS << ") + " << TotalBytes << "UL))";
+    }
+    return true;
+  };
+
+  const bool CanRewriteArg0 = IsDeallocOrReallocCallee();
   for (unsigned i = 0, e = Call->getNumArgs(); i != e; ++i) {
     if (isa<CXXDefaultArgExpr>(Call->getArg(i))) {
       // Don't print any defaulted arguments
@@ -1711,6 +1876,10 @@ void StmtPrinter::PrintCallArgs(CallExpr *Call) {
 
     if (i)
       OS << ", ";
+    if (i == 0 && CanRewriteArg0 &&
+        TryPrintHeapBaseFieldArg(Call->getArg(i))) {
+      continue;
+    }
     PrintExpr(Call->getArg(i));
   }
 }

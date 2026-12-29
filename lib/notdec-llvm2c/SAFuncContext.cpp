@@ -41,6 +41,8 @@
 
 namespace notdec::llvm2c {
 
+void normalizeTrailingLabels(clang::ASTContext &Ctx, clang::Stmt *&Root);
+
 IdentifierNamer &SAFuncContext::getIdentifierNamer() {
   return getSAContext().getIdentifierNamer();
 }
@@ -800,6 +802,9 @@ void SAFuncContext::run() {
     coalesceLocalVariables(getASTContext(), FD, CoalescingOpts);
     FinalExprStmtNormalizer FinalNormalizer(getASTContext());
     FinalNormalizer.run(FD);
+    clang::Stmt *Body = FD->getBody();
+    normalizeTrailingLabels(getASTContext(), Body);
+    FD->setBody(Body);
   }
   TUD->addDecl(FD);
 }

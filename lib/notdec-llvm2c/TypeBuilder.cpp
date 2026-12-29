@@ -10,6 +10,7 @@
 #include <llvm/ADT/APInt.h>
 #include <llvm/IR/DerivedTypes.h>
 
+#include "notdec-llvm2c/Passes.h"
 #include "notdec-llvm2c/TypeManager.h"
 #include "notdec-llvm2c/Utils.h"
 
@@ -43,6 +44,44 @@ static bool isIntegerLiteralCastTarget(clang::QualType To) {
   default:
     return false;
   }
+}
+
+// Hosted C requires `main` to return int.  Only normalize an externally
+// visible, non-EVM `main` whose IR signature can be expressed by that C return
+// type: the return must be void or scalar integer, and module-internal direct
+// call sites must not consume a wider value without a safe truncation to the
+// int width.
+static bool canNormalizeCMainReturnType(llvm::Function &F) {
+  if (F.getName() != "main" || !F.hasExternalLinkage() || F.isIntrinsic()) {
+    return false;
+  }
+  llvm::Module *M = F.getParent();
+  if (M == nullptr || isEvmModule(*M)) {
+    return false;
+  }
+  llvm::Type *RetTy = F.getReturnType();
+  const bool IsVoid = RetTy->isVoidTy();
+  if (!IsVoid && !RetTy->isIntegerTy()) {
+    return false;
+  }
+  const bool WideInteger = !IsVoid && RetTy->getIntegerBitWidth() > 32;
+  for (llvm::User *U : F.users()) {
+    auto *Call = llvm::dyn_cast<llvm::CallBase>(U);
+    if (Call == nullptr || Call->getCalledFunction() != &F) {
+      return false;
+    }
+    if (!WideInteger || Call->use_empty()) {
+      continue;
+    }
+    for (llvm::User *CallUser : Call->users()) {
+      auto *Trunc = llvm::dyn_cast<llvm::TruncInst>(CallUser);
+      if (Trunc == nullptr ||
+          Trunc->getDestTy()->getIntegerBitWidth() > 32) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 clang::Expr *TypeBuilder::checkCast(clang::Expr *Val, clang::QualType To) {
@@ -218,6 +257,9 @@ clang::QualType TypeBuilder::visitFunctionType(
           "function return type cannot be expressed in C; decaying to pointer");
     }
     RetTy = Ctx.getDecayedType(RetTy);
+  }
+  if (ActualFunc != nullptr && canNormalizeCMainReturnType(*ActualFunc)) {
+    RetTy = Ctx.IntTy;
   }
   // NOTE: a variadic-with-no-fixed-parameters type (`declare i64
   // @__uflow(...)`) must stay a FunctionProtoType here -- CFGBuilder

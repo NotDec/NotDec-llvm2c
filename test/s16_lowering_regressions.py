@@ -17,6 +17,22 @@
    clang -Werror=unused-value.
 6. C1-9a: a trailing goto label gets exactly one visible `(void)0;` and is
    never double-wrapped into `(void)(void)0;`.
+7. C1-9c: an external non-EVM `main` declaration and definition both use
+   `int` return type, while an unsafe module-internal direct call site,
+   `internal i64 @main`, and `&main` escapes keep the original signature.
+8. C1-10: `free`/`realloc`/`reallocarray` of an arrow-based `&base->field`
+   argument lower to a base pointer plus byte offset, while local
+   `buf.field` argument addresses, non-pointer `free` declarations, and
+   user-defined `free` are left untouched; explicit outer casts such as
+   `(void *)` are preserved and side-effecting bases are evaluated once.
+9. C1-11: a trailing label exposed when local-variable coalescing drops the
+   statement that followed it receives `(void)0;` and passes
+   `-Werror=c23-extensions`.
+10. C1-12c: an `if` followed by a `do-while` does not synthesize a redundant
+    `else { goto structured_block_N; }` into the loop body.
+11. C1-12: shared multi-predecessor return blocks stay rendered on every path,
+    and SAILR-duplicated empty or payload-bearing unreachable terminal blocks
+    emit `__builtin_unreachable();` without adding fake returns.
 
 Each generated .c file is checked with `clang -std=c11 -fsyntax-only` plus the
 relevant warning-as-error flag. Only an explicit `--clang` argument, the
@@ -462,6 +478,498 @@ entry:
                "exactly one (void)0; marker", failures)
     clang_check(clang, c_path, "trailing_label",
                 ["-Werror=c23-extensions", "-Werror=unused-value"], failures)
+
+    # --- C1-9c: external main declaration/definition return type is int ---
+    main_ir = r"""
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @main(i32 %argc, i64 %argv) {
+entry:
+  ret i64 7
+}
+"""
+    out, c_path = run_notdec(
+        exe, work, "main_ret_i64", main_ir, [], failures)
+    if out:
+        expect(re.search(r"(?m)^int main\(int \w+, char \*\*\w+\);$", out)
+               is not None, "main_ret_i64",
+               "main declaration returns int", failures)
+        expect(re.search(r"(?m)^int main\(int \w+, char \*\*\w+\) \{$", out)
+               is not None, "main_ret_i64",
+               "main definition returns int", failures)
+        expect("long main(" not in out, "main_ret_i64",
+               "no non-int main declaration/definition", failures)
+    clang_check(clang, c_path, "main_ret_i64",
+                ["-Werror=main-return-type", "-Werror=return-type"], failures)
+
+    out, c_path = run_notdec(
+        exe, work, "main_ret_void", r"""
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+define void @main(i32 %argc, i64 %argv) {
+entry:
+  ret void
+}
+""", [], failures)
+    if out:
+        expect(re.search(r"(?m)^int main\(int \w+, char \*\*\w+\) \{$", out)
+               is not None, "main_ret_void",
+               "void main definition normalized to int", failures)
+        expect("return 0;" in out, "main_ret_void",
+               "ret void in main lowers to return 0;", failures)
+    clang_check(clang, c_path, "main_ret_void",
+                ["-Werror=main-return-type", "-Werror=return-type"], failures)
+
+    out, c_path = run_notdec(
+        exe, work, "main_internal_wide_call", r"""
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @main(i32 %argc, i64 %argv) {
+entry:
+  ret i64 5
+}
+define i64 @caller(i32 %x) {
+entry:
+  %r = call i64 @main(i32 %x, i64 0)
+  ret i64 %r
+}
+""", [], failures)
+    if out:
+        expect("int main(" not in out, "main_internal_wide_call",
+               "wide internal main call blocks int normalization", failures)
+
+    out, c_path = run_notdec(
+        exe, work, "main_internal_safe_trunc", r"""
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @main(i32 %argc, i64 %argv) {
+entry:
+  ret i64 5
+}
+define i32 @trunc_caller(i32 %x) {
+entry:
+  %r = call i64 @main(i32 %x, i64 0)
+  %t = trunc i64 %r to i32
+  ret i32 %t
+}
+""", [], failures)
+    if out:
+        expect(re.search(r"(?m)^int main\(int \w+, char \*\*\w+\);$", out)
+               is not None, "main_internal_safe_trunc",
+               "safe truncating internal call allows int normalization",
+               failures)
+    clang_check(clang, c_path, "main_internal_safe_trunc", [], failures)
+
+    out, c_path = run_notdec(
+        exe, work, "main_internal_linkage", r"""
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+define internal i64 @main(i32 %argc, i64 %argv) {
+entry:
+  ret i64 5
+}
+""", [], failures)
+    if out:
+        expect("int main(" not in out, "main_internal_linkage",
+               "internal main is not normalized to int", failures)
+        expect("main(" in out, "main_internal_linkage",
+               "internal main declaration/definition preserved", failures)
+
+    out, c_path = run_notdec(
+        exe, work, "main_address_escape", r"""
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+@keep = global ptr @main
+define i64 @main(i32 %argc, i64 %argv) {
+entry:
+  ret i64 5
+}
+""", [], failures)
+    if out:
+        expect("int main(" not in out, "main_address_escape",
+               "address-taken main is not normalized to int", failures)
+        expect("keep" in out, "main_address_escape",
+               "escaped main pointer preserved", failures)
+
+    # --- C1-10: free/realloc of &base->field lowered to base pointer ---
+    out, c_path = run_notdec(
+        exe, work, "heap_free_field", r"""
+target datalayout = "e-p:64:64-i64:64"
+target triple = "x86_64-unknown-linux-gnu"
+%S = type { i8, i64 }
+declare void @free(ptr)
+declare ptr @realloc(ptr, i64)
+declare ptr @reallocarray(ptr, i64, i64)
+define void @heap_field(ptr %p) {
+entry:
+  %f = getelementptr inbounds %S, ptr %p, i64 0, i32 1
+  call void @free(ptr %f)
+  %r = call ptr @realloc(ptr %f, i64 16)
+  %r2 = call ptr @reallocarray(ptr %f, i64 2, i64 8)
+  ret void
+}
+""", [], failures)
+    if out:
+        expect("&p->" not in out, "heap_free_field",
+               "no address-of-member free/realloc argument", failures)
+        expect("free(((" in out, "heap_free_field",
+               "free argument rewritten to cast base pointer", failures)
+        expect("realloc(((" in out and "reallocarray(((" in out,
+               "heap_free_field",
+               "realloc/reallocarray arg0 rewritten", failures)
+        expect(out.count("+ 8UL") >= 3, "heap_free_field",
+               "all rewritten arguments keep byte offset 8", failures)
+    clang_check(clang, c_path, "heap_free_field",
+                ["-Werror=free-nonheap-object"], failures)
+
+    out, c_path = run_notdec(
+        exe, work, "local_free_field", r"""
+target datalayout = "e-p:64:64-i64:64"
+target triple = "x86_64-unknown-linux-gnu"
+%S = type { i8, i64 }
+declare void @free(ptr)
+define void @local_field() {
+entry:
+  %s = alloca %S
+  %f = getelementptr inbounds %S, ptr %s, i64 0, i32 1
+  call void @free(ptr %f)
+  ret void
+}
+""", [], failures)
+    if out:
+        expect("free(&s.field_1);" in out, "local_free_field",
+               "local dot-base member address is not rewritten", failures)
+    clang_check(clang, c_path, "local_free_field", [], failures)
+
+    out, c_path = run_notdec(
+        exe, work, "free_nonpointer_param", r"""
+target datalayout = "e-p:64:64-i64:64"
+target triple = "x86_64-unknown-linux-gnu"
+%S = type { i8, i64 }
+declare void @free(i64)
+define void @custom_free(ptr %p) {
+entry:
+  %f = getelementptr inbounds %S, ptr %p, i64 0, i32 1
+  %i = ptrtoint ptr %f to i64
+  call void @free(i64 %i)
+  ret void
+}
+""", [], failures)
+    if out:
+        expect("free(((long *)" not in out, "free_nonpointer_param",
+               "non-pointer free parameter is not rewritten to pointer",
+               failures)
+        expect("free((long)&" in out, "free_nonpointer_param",
+               "original integer cast argument preserved", failures)
+    clang_check(clang, c_path, "free_nonpointer_param", [], failures)
+
+    out, c_path = run_notdec(
+        exe, work, "free_const_member_cast", r"""
+target datalayout = "e-p:64:64-i64:64"
+target triple = "x86_64-unknown-linux-gnu"
+%S = type { i8, i64 }
+@s = constant %S zeroinitializer
+@t = constant %S zeroinitializer
+declare void @free(ptr)
+define void @const_heap_free(i1 %c) {
+entry:
+  %p = select i1 %c, ptr @s, ptr @t
+  %f = getelementptr inbounds %S, ptr %p, i64 0, i32 1
+  call void @free(ptr %f)
+  ret void
+}
+""", [], failures)
+    if out:
+        expect("free(((void *)" in out, "free_const_member_cast",
+               "outer (void *) cast target type preserved", failures)
+        expect("free(((const long *)" not in out, "free_const_member_cast",
+               "const member pointer type not reintroduced", failures)
+    clang_check(
+        clang, c_path, "free_const_member_cast",
+        ["-Werror=free-nonheap-object",
+         "-Werror=incompatible-pointer-types-discards-qualifiers"],
+        failures)
+
+    out, c_path = run_notdec(
+        exe, work, "free_side_effect_base", r"""
+target datalayout = "e-p:64:64-i64:64"
+target triple = "x86_64-unknown-linux-gnu"
+%S = type { i8, i64 }
+declare void @free(ptr)
+declare ptr @getp(i64)
+define void @side_effect_free(i64 %x) {
+entry:
+  %p = call ptr @getp(i64 %x)
+  %f = getelementptr inbounds %S, ptr %p, i64 0, i32 1
+  call void @free(ptr %f)
+  ret void
+}
+""", [], failures)
+    if out:
+        expect(out.count("getp(x)") == 1, "free_side_effect_base",
+               "side-effecting base evaluated exactly once", failures)
+        expect("+ 8UL" in out, "free_side_effect_base",
+               "base field rewrite keeps byte offset", failures)
+    clang_check(clang, c_path, "free_side_effect_base", [], failures)
+
+    out, c_path = run_notdec(
+        exe, work, "free_user_defined", r"""
+target datalayout = "e-p:64:64-i64:64"
+target triple = "x86_64-unknown-linux-gnu"
+%S = type { i8, i64 }
+define void @free(ptr %p) {
+entry:
+  ret void
+}
+define void @caller(ptr %p) {
+entry:
+  %f = getelementptr inbounds %S, ptr %p, i64 0, i32 1
+  call void @free(ptr %f)
+  ret void
+}
+""", [], failures)
+    if out:
+        expect("free(&((struct S *)p)->field_1);" in out,
+               "free_user_defined",
+               "user-defined free callee is not rewritten", failures)
+    clang_check(clang, c_path, "free_user_defined", [], failures)
+
+    # --- C1-11: coalescing exposes a trailing label -> append (void)0; ---
+    out, c_path = run_notdec(
+        exe, work, "coalesce_exposed_trailing_label", r"""
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+define i32 @FUN_509f(i1 %b1, i1 %b2, i1 %b3, i1 %b4, i32 %s1, i32 %s2, ptr %p) {
+entry:
+  %RSI.range_summary_ssa656.off0.reg2mem = alloca i32, align 4
+  br label %bb_5126
+bb_5126:
+  br i1 %b1, label %bb_5130, label %bb_5126
+bb_5130:
+  br i1 %b2, label %bb_5279_dup4, label %bb_513f
+bb_513f:
+  br i1 %b3, label %bb_52c8, label %bb_520b
+bb_520b:
+  switch i32 %s1, label %bb_521f [
+    i32 68, label %bb_52c8
+    i32 105, label %bb_52a5
+  ]
+bb_521f:
+  store i32 0, ptr %RSI.range_summary_ssa656.off0.reg2mem, align 4
+  br label %bb_52c8
+bb_5279_dup4:
+  ret i32 1
+bb_52a5:
+  %unique_4700_8277 = add i64 0, 0
+  %notdec_ram_ptr278 = inttoptr i64 %unique_4700_8277 to ptr
+  br label %bb_52c8
+bb_52c8:
+  br i1 %b4, label %bb_545b, label %bb_52d6
+bb_52d6:
+  switch i32 %s2, label %native_indirect_default_52d6 [
+    i32 -28982, label %bb_5312
+    i32 -28653, label %bb_545b
+  ]
+bb_5312:
+  ret i32 0
+bb_545b:
+  %unique_6b00_8461 = load i64, ptr %p, align 1
+  ret i32 0
+native_indirect_default_52d6:
+  unreachable
+}
+""", ["--algo=structured-sailr"], failures)
+    if out:
+        expect(
+            re.search(
+                r"(?m)^[ \t]*structured_block_\d+:[ \t]*\n"
+                r"[ \t]*\(void\)0;",
+                out) is not None,
+            "coalesce_exposed_trailing_label",
+            "trailing label exposed after coalescing gets (void)0;",
+            failures)
+        expect("(void)(void)0" not in out,
+               "coalesce_exposed_trailing_label",
+               "no double-wrapped (void)(void)0;", failures)
+        expect(out.count("(void)0;") == 1,
+               "coalesce_exposed_trailing_label",
+               "exactly one (void)0; marker", failures)
+    clang_check(
+        clang, c_path, "coalesce_exposed_trailing_label",
+        ["-Werror=c23-extensions", "-Werror=unused-value"], failures)
+
+    # --- C1-12c: if followed by do-while has no redundant else goto ---
+    out, c_path = run_notdec(
+        exe, work, "if_followed_by_dowhile", r"""
+target datalayout = "e-p:64:64-i64:64"
+target triple = "x86_64-unknown-linux-gnu"
+@g = global i32 0
+define i32 @if_do_while(i32 %x) {
+entry:
+  store i32 0, ptr @g
+  %c = icmp eq i32 %x, 0
+  br i1 %c, label %then, label %body
+then:
+  store i32 100, ptr @g
+  br label %body
+body:
+  %v = load i32, ptr @g
+  %v2 = add i32 %v, 1
+  store i32 %v2, ptr @g
+  %cc = icmp eq i32 %v2, 3
+  br i1 %cc, label %cont, label %other
+cont:
+  %v3 = load i32, ptr @g
+  %v4 = add i32 %v3, 10
+  store i32 %v4, ptr @g
+  br label %latch
+other:
+  br label %latch
+latch:
+  %w = load i32, ptr @g
+  %cond = icmp slt i32 %w, 15
+  br i1 %cond, label %body, label %exit
+exit:
+  %r = load i32, ptr @g
+  ret i32 %r
+}
+""", [], failures)
+    if out:
+        expect("do {" in out and "} while (g < 15);" in out,
+               "if_followed_by_dowhile",
+               "do-while body and condition rendered", failures)
+        expect(
+            re.search(r"else\s*\{\s*goto\s+structured_block_", out) is None,
+            "if_followed_by_dowhile",
+            "no redundant else goto into do-while body", failures)
+        expect("goto structured_block_" not in out,
+               "if_followed_by_dowhile",
+               "no goto into do-while body", failures)
+    clang_check(clang, c_path, "if_followed_by_dowhile",
+                ["-Werror=return-type"], failures)
+
+    # --- C1-12: shared terminal return + copied unreachable blocks -------
+    out, c_path = run_notdec(
+        exe, work, "shared_return_path", r"""
+target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+@g = global i64 0
+define i64 @shared_ret(i64 %x, i64 %y) {
+entry:
+  %c0 = icmp eq i64 %x, 0
+  br i1 %c0, label %ret, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %c1 = icmp eq i64 %y, 0
+  br i1 %c1, label %ret, label %latch
+latch:
+  %next = add i64 %i, 1
+  %c2 = icmp slt i64 %next, %x
+  br i1 %c2, label %loop, label %done
+ret:
+  store i64 %x, ptr @g
+  %v = add i64 %x, 10
+  ret i64 %v
+done:
+  ret i64 0
+}
+""", [], failures)
+    if out:
+        expect(out.count("return x + 10L;") >= 2, "shared_return_path",
+               "multi-predecessor return body emitted on every path",
+               failures)
+        expect(out.count("g = x;") >= 2, "shared_return_path",
+               "shared return side effect emitted on every path",
+               failures)
+    clang_check(clang, c_path, "shared_return_path",
+                ["-Werror=return-type"], failures)
+
+    out, c_path = run_notdec(
+        exe, work, "copied_empty_unreachable_block", r"""
+target datalayout = "e-p:64:64-i64:64"
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @multi_switch_empty(i64 %x) {
+entry:
+  switch i64 %x, label %trap [ i64 0, label %case0 i64 1, label %case1 ]
+case0:
+  switch i64 %x, label %trap [ i64 0, label %ok i64 7, label %other ]
+case1:
+  ret i64 2
+ok:
+  ret i64 3
+other:
+  ret i64 4
+trap:
+  unreachable
+}
+""", ["--algo=structured-sailr"], failures)
+    if out:
+        expect(out.count("__builtin_unreachable();") >= 2,
+               "copied_empty_unreachable_block",
+               "empty trap copies emit __builtin_unreachable()", failures)
+        expect(
+            re.search(
+                r"(?m)^[ \t]*structured_block_\d+:[ \t]*\n"
+                r"[ \t]*__builtin_unreachable\(\);$",
+                out) is not None,
+            "copied_empty_unreachable_block",
+            "copied empty trap block emits __builtin_unreachable()",
+            failures)
+        expect("return 0;" not in out, "copied_empty_unreachable_block",
+               "no fake return 0 inserted for empty unreachable path",
+               failures)
+    clang_check(clang, c_path, "copied_empty_unreachable_block",
+                ["-Werror=return-type"], failures)
+
+    # Keep the pre-existing payload-bearing copy regression too.
+    out, c_path = run_notdec(
+        exe, work, "copied_unreachable_block", r"""
+target datalayout = "e-p:64:64-i64:64"
+target triple = "x86_64-unknown-linux-gnu"
+declare void @die(i64)
+define i64 @multi_switch(i64 %x) {
+entry:
+  switch i64 %x, label %trap [ i64 0, label %case0 i64 1, label %case1 ]
+case0:
+  switch i64 %x, label %trap [ i64 0, label %ok i64 7, label %other ]
+case1:
+  ret i64 2
+ok:
+  ret i64 3
+other:
+  ret i64 4
+trap:
+  call void @die(i64 1)
+  unreachable
+}
+""", [], failures)
+    if out:
+        expect(out.count("__builtin_unreachable();") >= 2,
+               "copied_unreachable_block",
+               "unreachable emitted for both terminal block copies", failures)
+        expect("return 0;" not in out, "copied_unreachable_block",
+               "no fake return 0 inserted for unreachable path", failures)
+    clang_check(clang, c_path, "copied_unreachable_block",
+                ["-Werror=return-type"], failures)
+
+    out, c_path = run_notdec(
+        exe, work, "pure_unreachable_tail", r"""
+target datalayout = "e-p:64:64-i64:64"
+target triple = "x86_64-unknown-linux-gnu"
+define i32 @only_unreachable() {
+entry:
+  unreachable
+}
+""", [], failures)
+    if out:
+        expect("__builtin_unreachable();" in out, "pure_unreachable_tail",
+               "LLVM unreachable path emits __builtin_unreachable()",
+               failures)
+        expect("return 0;" not in out, "pure_unreachable_tail",
+               "no fake return 0 inserted for unreachable-only function",
+               failures)
+    clang_check(clang, c_path, "pure_unreachable_tail",
+                ["-Werror=return-type"], failures)
 
     if cleanup:
         shutil.rmtree(work, ignore_errors=True)

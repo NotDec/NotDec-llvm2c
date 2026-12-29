@@ -334,8 +334,8 @@ else:
   ret void
 }
 """,
-        "contains": ["a();", "b();", "return;"],
-        "counts": {"return;": 1},
+        "contains": ["int main(", "a();", "b();", "return 0;"],
+        "counts": {"return 0;": 1, "return;": 0},
     },
     {
         "name": "real_switch_fixture",

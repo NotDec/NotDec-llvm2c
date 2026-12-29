@@ -55,6 +55,7 @@
 namespace notdec::llvm2c {
 void cleanupRenderedStatements(clang::ASTContext &Ctx,
                                std::vector<clang::Stmt *> &Stmts);
+void normalizeTrailingLabels(clang::ASTContext &Ctx, clang::Stmt *&Root);
 }
 
 namespace {
@@ -1220,6 +1221,65 @@ void testTrailingLabelNormalization() {
               F, Stmts, "void", "int c, int a, int b",
               "-std=c11 -Werror=c23-extensions",
               "trailing-label for bare body AST"));
+  }
+
+  // 7) A trailing label exposed only after a later pass (for example local
+  // variable coalescing) drops the statement that followed it must still be
+  // normalized by the final AST pass.
+  {
+    AstCleanupFixture F;
+    auto *L = makeLabel(F, "L_after_coalesce");
+    auto *Switch = clang::SwitchStmt::Create(
+        F.Ctx(), nullptr, nullptr, makeVarRef(F, "c"),
+        clang::SourceLocation(), clang::SourceLocation());
+    Switch->setBody(makeCompound(F, {makeAssignStmt(F, "a", "b")}));
+    auto *If = clang::IfStmt::Create(
+        F.Ctx(), clang::SourceLocation(),
+        clang::IfStatementKind::Ordinary, nullptr, nullptr,
+        makeComparison(F, clang::BO_EQ, "a", 0), clang::SourceLocation(),
+        clang::SourceLocation(),
+        makeCompound(F, {Switch, makeLabelStmt(F, L),
+                         makeAssignStmt(F, "a", "b")}),
+        clang::SourceLocation(), nullptr);
+    std::vector<clang::Stmt *> Stmts = {If};
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Before = printStmtList(F, Stmts);
+    check("trailing-label: pre-coalesce label not trailing",
+          Before.find("(void)0;") == std::string::npos);
+    // Simulate a later pass dropping the statement after the label.
+    auto *IfStmt = llvm::dyn_cast<clang::IfStmt>(Stmts[0]);
+    check("trailing-label: exposed-label if node present", IfStmt != nullptr);
+    if (IfStmt != nullptr) {
+      IfStmt->setThen(makeCompound(F, {Switch, makeLabelStmt(F, L)}));
+    }
+    clang::Stmt *Root = makeCompound(F, Stmts);
+    llvm2c::normalizeTrailingLabels(F.Ctx(), Root);
+    auto *Body = llvm::dyn_cast<clang::CompoundStmt>(Root);
+    std::vector<clang::Stmt *> OutStmts;
+    if (Body != nullptr) {
+      OutStmts.assign(Body->body_begin(), Body->body_end());
+    }
+    std::string Out = printStmtList(F, OutStmts);
+    check("trailing-label: final pass appends (void)0 after exposed label",
+          Out.find("L_after_coalesce:") != std::string::npos &&
+              Out.find("(void)0;") != std::string::npos &&
+              Out.find("L_after_coalesce:") < Out.find("(void)0;"));
+    // Idempotent: running the final pass twice must not double-wrap.
+    llvm2c::normalizeTrailingLabels(F.Ctx(), Root);
+    auto *Body2 = llvm::dyn_cast<clang::CompoundStmt>(Root);
+    std::vector<clang::Stmt *> OutStmts2;
+    if (Body2 != nullptr) {
+      OutStmts2.assign(Body2->body_begin(), Body2->body_end());
+    }
+    std::string Out2 = printStmtList(F, OutStmts2);
+    check("trailing-label: final pass is idempotent",
+          Out2.find("(void)(void)0") == std::string::npos &&
+              countOccurrences(Out2, "(void)0;") == 1);
+    check("trailing-label: final pass c11 c23-extensions clean",
+          astStmtListSyntaxOkWithFlags(
+              F, OutStmts2, "void", "int c, int a, int b",
+              "-std=c11 -Werror=c23-extensions",
+              "trailing-label final pass AST"));
   }
 }
 

@@ -330,9 +330,9 @@ else:
   ret void
 }
 """,
-        "contains": ["return;"],
+        "contains": ["int main(", "return 0;"],
         "absent": ["goto "],
-        "counts": {"return;": 1},
+        "counts": {"return 0;": 1, "return;": 0},
         "body_counts": {"a();": 1, "b();": 1},
     },
     {

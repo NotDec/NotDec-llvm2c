@@ -1956,6 +1956,12 @@ class StructuringDriverAdapter {
   // A targeted break can be rendered as an early return.  Remember the original
   // terminal block so the later sequence walk does not print that return again.
   std::set<st::BlockId> InlinedTerminalTargets;
+  // SAILR deoptimization runs on its own copy of StructuredCFG, producing new
+  // block ids that are not present in SharedCfg.  Remember blocks (including
+  // empty trap blocks with no payloads) that came from a block with an
+  // Unreachable terminator so copied terminal blocks still render
+  // `__builtin_unreachable()`.
+  std::set<st::BlockId> UnreachableBlockIds;
   // A structured subtree may be rendered from more than one place (for
   // example when a switch default/case pair or a region fallback reuses one
   // subtree).  Emit each LabelStmt at most once so one function never prints
@@ -1974,6 +1980,11 @@ class StructuringDriverAdapter {
     bool Breakable = false;
     bool Continuable = false;
     st::BlockId BreakTarget = st::InvalidBlockId;
+    // CFG block that execution reaches when the current statement falls
+    // through normally. Used to decide whether an If node with only a Then
+    // branch needs an explicit follow goto.
+    st::BlockId FallthroughBlock = st::InvalidBlockId;
+    bool MaterializeFollowGotos = true;
   };
 
 public:
@@ -2015,6 +2026,25 @@ public:
     SharedCfg.setPayloadMaterializeHook(
         MaterializeHook, /*SupportsPredecessorRewrite=*/true,
         /*SupportsGroupedPredecessorRewrite=*/true);
+    SharedCfg.setPayloadMaterializeResultHook(
+        [this](const st::PayloadMaterializeContext &Context,
+               st::PayloadMaterializeResult Result,
+               const std::vector<st::PayloadRef> &) {
+          if (Result != st::PayloadMaterializeResult::Committed ||
+              Context.CopyBlock == st::InvalidBlockId) {
+            return;
+          }
+          const bool SourceUnreachable =
+              Context.OriginalTerminator == st::TerminatorKind::Unreachable ||
+              Context.NewTerminator == st::TerminatorKind::Unreachable ||
+              (Context.CopiedFromBlock != st::InvalidBlockId &&
+               UnreachableBlockIds.count(Context.CopiedFromBlock) != 0) ||
+              (Context.SourceBlock != st::InvalidBlockId &&
+               UnreachableBlockIds.count(Context.SourceBlock) != 0);
+          if (SourceUnreachable) {
+            UnreachableBlockIds.insert(Context.CopyBlock);
+          }
+        });
     st::StructuredTree Tree;
     bool TreeInitialized = false;
 
@@ -3019,6 +3049,13 @@ private:
         !Context.Continuable && Node->Target != st::InvalidBlockId) {
       AddTarget(Node->Target);
     }
+    if (shouldMaterializeFollowGoto(Tree, *Node, Context)) {
+      st::BlockId Follow = ifFollowTarget(Node->Block, Node->ConditionNegated,
+                                         Node->TrueTarget, Node->FalseTarget);
+      if (!canInlineTerminalTarget(Follow)) {
+        AddTarget(Follow);
+      }
+    }
     // Fallback If/Switch nodes render their branch targets as direct gotos
     // without creating explicit Goto nodes in the tree. Account for those
     // targets too, otherwise their Label nodes are never emitted and the
@@ -3072,17 +3109,29 @@ private:
         Node->Kind == st::StructuredNodeKind::InfiniteLoop) {
       ChildContext.Breakable = true;
       ChildContext.Continuable = true;
+      ChildContext.FallthroughBlock = Node->Block;
+      ChildContext.MaterializeFollowGotos = false;
       if (Node->BreakTarget != st::InvalidBlockId) {
         ChildContext.BreakTarget = Node->BreakTarget;
       }
     }
 
-    for (st::NodeId Child : Node->Children) {
-      collectGotoTargets(Tree, Child, ChildContext);
+    if (Node->Kind == st::StructuredNodeKind::Sequence) {
+      for (std::size_t I = 0; I < Node->Children.size(); ++I) {
+        RenderContext SeqChildContext = Context;
+        SeqChildContext.FallthroughBlock =
+            continuationAfterChild(Tree, *Node, I, Context);
+        collectGotoTargets(Tree, Node->Children[I], SeqChildContext);
+      }
+    } else {
+      for (st::NodeId Child : Node->Children) {
+        collectGotoTargets(Tree, Child, ChildContext);
+      }
     }
     RenderContext SwitchContext = Context;
     if (Node->Kind == st::StructuredNodeKind::Switch) {
       SwitchContext.Breakable = true;
+      SwitchContext.MaterializeFollowGotos = false;
     }
     for (const st::StructuredSwitchCase &Case : Node->StructuredCases) {
       collectGotoTargets(Tree, Case.Body, SwitchContext);
@@ -3091,6 +3140,92 @@ private:
     collectGotoTargets(Tree, Node->Else, Context);
     collectGotoTargets(Tree, Node->Body, ChildContext);
     collectGotoTargets(Tree, Node->Default, SwitchContext);
+  }
+
+  static st::BlockId firstFallthroughBlock(const st::StructuredTree &Tree,
+                                           st::NodeId Id) {
+    const st::StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr) {
+      return st::InvalidBlockId;
+    }
+    switch (Node->Kind) {
+    case st::StructuredNodeKind::Sequence:
+      for (st::NodeId Child : Node->Children) {
+        st::BlockId Block = firstFallthroughBlock(Tree, Child);
+        if (Block != st::InvalidBlockId) {
+          return Block;
+        }
+        const st::StructuredNode *ChildNode = Tree.getNode(Child);
+        if (ChildNode != nullptr && ChildNode->Kind !=
+                                        st::StructuredNodeKind::Sequence) {
+          return st::InvalidBlockId;
+        }
+      }
+      return st::InvalidBlockId;
+    case st::StructuredNodeKind::BasicBlock:
+    case st::StructuredNodeKind::Label:
+    case st::StructuredNodeKind::If:
+    case st::StructuredNodeKind::Switch:
+    case st::StructuredNodeKind::While:
+    case st::StructuredNodeKind::InfiniteLoop:
+      return Node->Block;
+    case st::StructuredNodeKind::DoWhile:
+      return firstFallthroughBlock(Tree, Node->Body);
+    case st::StructuredNodeKind::Goto:
+      return Node->Target;
+    case st::StructuredNodeKind::Break:
+    case st::StructuredNodeKind::Continue:
+    case st::StructuredNodeKind::Return:
+    case st::StructuredNodeKind::Unreachable:
+      return st::InvalidBlockId;
+    }
+    return st::InvalidBlockId;
+  }
+
+  static st::BlockId continuationAfterChild(const st::StructuredTree &Tree,
+                                            const st::StructuredNode &Seq,
+                                            std::size_t ChildIndex,
+                                            RenderContext Context) {
+    for (std::size_t I = ChildIndex + 1; I < Seq.Children.size(); ++I) {
+      const st::StructuredNode *Next = Tree.getNode(Seq.Children[I]);
+      if (Next != nullptr && Next->Kind == st::StructuredNodeKind::Sequence &&
+          Next->Children.empty()) {
+        continue;
+      }
+      return firstFallthroughBlock(Tree, Seq.Children[I]);
+    }
+    return Context.FallthroughBlock;
+  }
+
+  st::BlockId ifFollowTarget(st::BlockId Header, bool ConditionNegated,
+                             st::BlockId TrueTarget,
+                             st::BlockId FalseTarget) const {
+    st::BlockId Follow =
+        ConditionNegated ? TrueTarget : FalseTarget;
+    if (Follow == st::InvalidBlockId && Header != st::InvalidBlockId) {
+      const st::CFGBlock *Block = SharedCfg.getBlock(Header);
+      if (Block != nullptr && Block->Successors.size() >= 2) {
+        Follow = ConditionNegated ? Block->Successors[0]
+                                  : Block->Successors[1];
+      }
+    }
+    return Follow;
+  }
+
+  bool shouldMaterializeFollowGoto(const st::StructuredTree &Tree,
+                                   const st::StructuredNode &Node,
+                                   RenderContext Context) const {
+    if (!Context.MaterializeFollowGotos ||
+        Node.Kind != st::StructuredNodeKind::If ||
+        Node.Else != st::InvalidNodeId ||
+        Node.Then == st::InvalidNodeId ||
+        !Node.Condition.isValid()) {
+      return false;
+    }
+    st::BlockId Follow = ifFollowTarget(Node.Block, Node.ConditionNegated,
+                                       Node.TrueTarget, Node.FalseTarget);
+    return Follow != st::InvalidBlockId &&
+           Follow != Context.FallthroughBlock;
   }
 
   st::StructuredCFG buildCFG() {
@@ -3194,6 +3329,13 @@ private:
       }
 
       Ret.addBlock(std::move(NewBlock));
+      {
+        const st::CFGBlock *Added = Ret.getBlock(Block->getBlockID());
+        if (Added != nullptr &&
+            Added->Terminator == st::TerminatorKind::Unreachable) {
+          UnreachableBlockIds.insert(Added->Id);
+        }
+      }
       if (Block->isSAILRDephicationEdge()) {
         for (const auto &Assignment : Block->getSAILRDephicationAssignments()) {
           if (Assignment.StatementIndex >= Statements.size()) {
@@ -3231,8 +3373,11 @@ private:
 
     switch (Node->Kind) {
     case st::StructuredNodeKind::Sequence:
-      for (st::NodeId Child : Node->Children) {
-        renderNode(Tree, Child, Stmts, Context);
+      for (std::size_t I = 0; I < Node->Children.size(); ++I) {
+        RenderContext ChildContext = Context;
+        ChildContext.FallthroughBlock =
+            continuationAfterChild(Tree, *Node, I, Context);
+        renderNode(Tree, Node->Children[I], Stmts, ChildContext);
       }
       break;
     case st::StructuredNodeKind::Label:
@@ -3247,15 +3392,30 @@ private:
       emitSyntheticTargetLabel(Stmts, Node->Block);
       if (InlinedTerminalTargets.count(Node->Block) != 0 &&
           TargetedLabels.count(Node->Block) == 0) {
-        break;
+        // A terminal return block can be shared by several predecessors:
+        // one path may inline it through a goto, while another path (for
+        // example the follow block after an if) still needs its own copy.
+        // Only suppress the later BasicBlock node when the block has a single
+        // predecessor, i.e. it is the same path already emitted above.
+        const st::CFGBlock *InlinedBlock = SharedCfg.getBlock(Node->Block);
+        const std::size_t PredCount =
+            InlinedBlock != nullptr
+                ? SharedCfg.predecessorsOf(Node->Block).size()
+                : 0;
+        if (PredCount <= 1) {
+          break;
+        }
       }
       for (st::PayloadRef Ref : Node->Statements) {
         Stmts.push_back(getPayload(Ref));
       }
       if (Node->Block != st::InvalidBlockId) {
         const st::CFGBlock *Block = SharedCfg.getBlock(Node->Block);
-        if (Block != nullptr &&
-            Block->Terminator == st::TerminatorKind::Unreachable) {
+        bool IsUnreachable =
+            UnreachableBlockIds.count(Node->Block) != 0 ||
+            (Block != nullptr &&
+             Block->Terminator == st::TerminatorKind::Unreachable);
+        if (IsUnreachable) {
           appendUnreachableCall(Stmts);
         }
       }
@@ -3839,6 +3999,19 @@ private:
     clang::Stmt *Else = Node.Else == st::InvalidNodeId
                             ? nullptr
                             : renderCompound(Tree, Node.Else, Context);
+    if (Else == nullptr && shouldMaterializeFollowGoto(Tree, Node, Context)) {
+      st::BlockId Follow = ifFollowTarget(
+          Node.Block, Node.ConditionNegated, Node.TrueTarget, Node.FalseTarget);
+      std::vector<clang::Stmt *> ElseStmts;
+      if (!renderTargetedTerminal(Follow, ElseStmts)) {
+        ElseStmts.push_back(SA.makeGotoStmt(getOrCreateLabel(Follow)));
+      }
+      if (!ElseStmts.empty()) {
+        Else = clang::CompoundStmt::Create(
+            Ctx, ElseStmts, clang::FPOptionsOverride(),
+            clang::SourceLocation(), clang::SourceLocation());
+      }
+    }
     // `else { if (...) ... }` 里的 else 体只有一个 if 时，直接挂这个 IfStmt，
     // 打印出来就是 `else if (...)`。长 if/else 链（例如编译器展开的
     // strcmp 循环）可读性差别很大。这里只处理 else 分支，then 分支保留块
@@ -3894,6 +4067,7 @@ private:
     auto *Cond = requireExprPayload(Node.Condition, "switch condition");
     Cond = SA.castRenderSwitchCondition(Cond);
     Context.Breakable = true;
+    Context.MaterializeFollowGotos = false;
 
     auto *Switch = clang::SwitchStmt::Create(
         Ctx, nullptr, nullptr, Cond, clang::SourceLocation(),
@@ -4028,6 +4202,8 @@ private:
                            const st::StructuredNode &Node) {
     RenderContext BodyContext{/*Breakable=*/true, /*Continuable=*/true,
                               Node.BreakTarget};
+    BodyContext.FallthroughBlock = Node.Block;
+    BodyContext.MaterializeFollowGotos = false;
     return clang::WhileStmt::Create(
         Ctx, nullptr, conditionExpr(Node),
         renderCompound(Tree, Node.Body, BodyContext),
@@ -4039,6 +4215,8 @@ private:
                              const st::StructuredNode &Node) {
     RenderContext BodyContext{/*Breakable=*/true, /*Continuable=*/true,
                               Node.BreakTarget};
+    BodyContext.FallthroughBlock = Node.Block;
+    BodyContext.MaterializeFollowGotos = false;
     clang::Stmt *Body = renderCompound(Tree, Node.Body, BodyContext);
     if (Node.Block != st::InvalidBlockId &&
         TargetedLabels.count(Node.Block) != 0 &&
@@ -4067,6 +4245,8 @@ private:
                                   const st::StructuredNode &Node) {
     RenderContext BodyContext{/*Breakable=*/true, /*Continuable=*/true,
                               Node.BreakTarget};
+    BodyContext.FallthroughBlock = Node.Block;
+    BodyContext.MaterializeFollowGotos = false;
     return clang::WhileStmt::Create(
         Ctx, nullptr, trueExpr(), renderCompound(Tree, Node.Body, BodyContext),
         clang::SourceLocation(), clang::SourceLocation(),
@@ -4243,6 +4423,7 @@ public:
   explicit TrailingLabelNormalizer(clang::ASTContext &Ctx) : Ctx(Ctx) {}
 
   void run(std::vector<clang::Stmt *> &Stmts) { normalizeList(Stmts); }
+  void run(clang::Stmt *&Root) { normalizeStmt(Root); }
 };
 
 } // namespace
@@ -4253,6 +4434,14 @@ void cleanupRenderedStatements(clang::ASTContext &Ctx,
   Cleaner.run(Stmts);
   TrailingLabelNormalizer Normalizer(Ctx);
   Normalizer.run(Stmts);
+}
+
+// Final AST-level pass used after local-variable coalescing/final expression
+// normalization, which can drop the statement that used to follow a label and
+// expose a trailing LabelStmt again.
+void normalizeTrailingLabels(clang::ASTContext &Ctx, clang::Stmt *&Root) {
+  TrailingLabelNormalizer Normalizer(Ctx);
+  Normalizer.run(Root);
 }
 
 void StructuringDriver::execute() {
