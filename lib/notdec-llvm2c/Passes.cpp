@@ -1292,15 +1292,100 @@ bool hasForbiddenEvmTailInstr(const llvm::BasicBlock &BB) {
   return false;
 }
 
-unsigned countNonTermNonPhi(const llvm::BasicBlock &BB) {
+// EVM post-TR marker calls (notdec_solidity_*) and debug/lifetime intrinsics
+// generate no code and must not count against EVM small-tail eligibility or
+// the clone budget.
+bool isZeroCodegenEvmMarker(const llvm::Instruction &I) {
+  using namespace llvm;
+  if (I.isDebugOrPseudoInst() || I.isLifetimeStartOrEnd()) {
+    return true;
+  }
+  const auto *CB = dyn_cast<CallBase>(&I);
+  if (CB == nullptr) {
+    return false;
+  }
+  const Function *Callee = CB->getCalledFunction();
+  if (Callee == nullptr || !Callee->isDeclaration()) {
+    return false;
+  }
+  const StringRef Name = Callee->getName();
+  if (Name.starts_with("notdec_solidity_")) {
+    return Callee->isDeclaration() && Callee->getReturnType()->isVoidTy();
+  }
+  return Name.starts_with("llvm.dbg.") || Name.starts_with("llvm.lifetime.");
+}
+
+// Dominance-scoped EVM rewrite markers must stay in the block that dominates
+// their downstream checked-arith / array-bounds uses. Cloning such a block
+// while the final tail block stays shared splits dominance across both copies,
+// so the marker no longer dominates the shared tail.
+bool isDominanceScopedEvmMarker(const llvm::Instruction &I) {
+  using namespace llvm;
+  const auto *CB = dyn_cast<CallBase>(&I);
+  if (CB == nullptr) {
+    return false;
+  }
+  const Function *Callee = CB->getCalledFunction();
+  if (Callee == nullptr || !Callee->isDeclaration()) {
+    return false;
+  }
+  const StringRef Name = Callee->getName();
+  return Name.starts_with("notdec_solidity_rewrite_checked_") ||
+         Name == "notdec_solidity_rewrite_array_bounds_calldata";
+}
+
+unsigned countEffectiveEvmInstrs(const llvm::BasicBlock &BB) {
   unsigned Count = 0;
   for (const llvm::Instruction &I : BB) {
-    if (I.isTerminator() || llvm::isa<llvm::PHINode>(&I)) {
+    if (isZeroCodegenEvmMarker(I)) {
       continue;
     }
     ++Count;
   }
   return Count;
+}
+
+// Effective non-terminator, non-PHI instructions in an EVM terminal tail.
+unsigned countEffectiveEvmTailInstrs(const llvm::BasicBlock &BB) {
+  unsigned Count = 0;
+  for (const llvm::Instruction &I : BB) {
+    if (I.isTerminator() || llvm::isa<llvm::PHINode>(&I) ||
+        isZeroCodegenEvmMarker(I)) {
+      continue;
+    }
+    ++Count;
+  }
+  return Count;
+}
+
+bool isDirectEvmRevertCall(const llvm::Instruction &I) {
+  using namespace llvm;
+  const auto *CB = dyn_cast<CallBase>(&I);
+  if (CB == nullptr) {
+    return false;
+  }
+  const Function *Callee = CB->getCalledFunction();
+  return Callee != nullptr && Callee->getName() == "evm_revert";
+}
+
+bool isPureRevertOrUnreachableTail(const llvm::BasicBlock &FinalBB) {
+  using namespace llvm;
+  const Instruction *Term = FinalBB.getTerminator();
+  if (Term == nullptr) {
+    return false;
+  }
+  if (isa<UnreachableInst>(Term)) {
+    return true;
+  }
+  if (!isa<ReturnInst>(Term)) {
+    return false;
+  }
+  for (const Instruction &I : FinalBB) {
+    if (isDirectEvmRevertCall(I)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // EVM-only: small no-PHI terminal tails (direct return/unreachable or a
@@ -1326,14 +1411,16 @@ bool isEvmSmallTailDupCandidate(
       return false;
     }
   }
-  SmallPtrSet<BasicBlock *, 8> Seen;
+  // Allow up to the revert/unreachable-tail limit of 16 predecessors here;
+  // the tighter non-revert limit (8) is applied once FinalBB is known.
+  SmallPtrSet<BasicBlock *, 16> Seen;
   for (BasicBlock *Pred : predecessors(B)) {
     if (Pred == B) {
       return false;
     }
     if (Seen.insert(Pred).second) {
       UniquePreds.push_back(Pred);
-      if (UniquePreds.size() > 8) {
+      if (UniquePreds.size() > 16) {
         return false;
       }
     }
@@ -1352,37 +1439,53 @@ bool isEvmSmallTailDupCandidate(
   if (Term == nullptr) {
     return false;
   }
+  BasicBlock *FinalBB = nullptr;
+  unsigned EffectiveInstrCount = 0;
   if (isa<ReturnInst>(Term) || isa<UnreachableInst>(Term)) {
-    return countNonTermNonPhi(*B) <= 6;
+    FinalBB = B;
+    EffectiveInstrCount = countEffectiveEvmTailInstrs(*B);
+  } else {
+    auto *BI = dyn_cast<BranchInst>(Term);
+    if (BI == nullptr || !BI->isUnconditional() ||
+        BI->getNumSuccessors() != 1) {
+      return false;
+    }
+    for (const Instruction &I : *B) {
+      if (isDominanceScopedEvmMarker(I)) {
+        return false;
+      }
+    }
+    BasicBlock *Target = BI->getSuccessor(0);
+    if (Target == nullptr || Target == B || Target->isEHPad() ||
+        Target->hasAddressTaken() || !Target->phis().empty()) {
+      return false;
+    }
+    Instruction *TargetTerm = Target->getTerminator();
+    if (TargetTerm == nullptr ||
+        (!isa<ReturnInst>(TargetTerm) && !isa<UnreachableInst>(TargetTerm))) {
+      return false;
+    }
+    if (hasForbiddenEvmTailInstr(*Target)) {
+      return false;
+    }
+    FinalBB = Target;
+    EffectiveInstrCount =
+        countEffectiveEvmTailInstrs(*B) + countEffectiveEvmTailInstrs(*Target);
   }
-  auto *BI = dyn_cast<BranchInst>(Term);
-  if (BI == nullptr || !BI->isUnconditional() ||
-      BI->getNumSuccessors() != 1) {
+  const unsigned MaxPreds = isPureRevertOrUnreachableTail(*FinalBB) ? 16 : 8;
+  if (UniquePreds.size() > MaxPreds) {
     return false;
   }
-  BasicBlock *Target = BI->getSuccessor(0);
-  if (Target == nullptr || Target == B || Target->isEHPad() ||
-      Target->hasAddressTaken() || !Target->phis().empty()) {
-    return false;
-  }
-  Instruction *TargetTerm = Target->getTerminator();
-  if (TargetTerm == nullptr ||
-      (!isa<ReturnInst>(TargetTerm) && !isa<UnreachableInst>(TargetTerm))) {
-    return false;
-  }
-  if (hasForbiddenEvmTailInstr(*Target)) {
-    return false;
-  }
-  return countNonTermNonPhi(*B) + countNonTermNonPhi(*Target) <= 6;
+  return EffectiveInstrCount <= 6;
 }
 
 bool duplicateEvmSmallTerminalTails(llvm::Function &F) {
   using namespace llvm;
   unsigned OriginalInstrCount = 0;
   for (const BasicBlock &BB : F) {
-    OriginalInstrCount += static_cast<unsigned>(BB.size());
+    OriginalInstrCount += countEffectiveEvmInstrs(BB);
   }
-  const unsigned Budget = std::min<unsigned>(120, OriginalInstrCount / 4);
+  const unsigned Budget = std::min<unsigned>(256, OriginalInstrCount / 3);
   if (Budget == 0) {
     return false;
   }
@@ -1399,14 +1502,15 @@ bool duplicateEvmSmallTerminalTails(llvm::Function &F) {
       if (ClonedInstrs >= Budget) {
         break;
       }
-      SmallVector<BasicBlock *, 8> UniquePreds;
+      SmallVector<BasicBlock *, 16> UniquePreds;
       if (!isEvmSmallTailDupCandidate(B, UniquePreds)) {
         continue;
       }
       const unsigned CloneCount =
           static_cast<unsigned>(UniquePreds.size() - 1);
-      const unsigned Cost =
-          CloneCount * static_cast<unsigned>(B->size());
+      const unsigned EffectiveBlockCost =
+          countEffectiveEvmTailInstrs(*B) + 1;
+      const unsigned Cost = CloneCount * EffectiveBlockCost;
       if (ClonedInstrs + Cost > Budget) {
         continue;
       }
@@ -1420,7 +1524,7 @@ bool duplicateEvmSmallTerminalTails(llvm::Function &F) {
                            RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
         }
         Pred->getTerminator()->replaceSuccessorWith(B, Cloned);
-        ClonedInstrs += static_cast<unsigned>(Cloned->size());
+        ClonedInstrs += countEffectiveEvmTailInstrs(*Cloned) + 1;
         Changed = true;
         RoundChanged = true;
       }

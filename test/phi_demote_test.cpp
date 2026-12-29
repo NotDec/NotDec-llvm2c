@@ -5,6 +5,9 @@
 #include <string>
 #include <vector>
 
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/TargetParser/Triple.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -804,6 +807,390 @@ void testColdTailDupMergesIdenticalNoPhiColdBlocks() {
          Merged);
   assert(llvm::cast<llvm::BranchInst>(P2->getTerminator())->getSuccessor(0) ==
          Merged);
+}
+
+void testEvmColdTailDupExcludesZeroCodegenMarkers() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("evm-cold-tail-dup-markers", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
+  llvm::Type *VoidTy = llvm::Type::getVoidTy(Ctx);
+  llvm::Type *I1 = llvm::Type::getInt1Ty(Ctx);
+  llvm::Type *I256 = llvm::Type::getIntNTy(Ctx, 256);
+  llvm::Type *PtrTy = llvm::PointerType::getUnqual(Ctx);
+
+  auto *Revert = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {PtrTy, I256, I256}, false),
+      llvm::GlobalValue::ExternalLinkage, "evm_revert", M);
+  auto makeMarker = [&](const char *Name) {
+    return llvm::Function::Create(
+        llvm::FunctionType::get(VoidTy, {I256}, false),
+        llvm::GlobalValue::ExternalLinkage, Name, M);
+  };
+  auto *Hidden = makeMarker("notdec_solidity_rewrite_hidden");
+  auto *PanicMarker = makeMarker("notdec_solidity_rewrite_revert_panic");
+  auto *RevertMarker = makeMarker("notdec_solidity_rewrite_revert");
+
+  auto *F = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {PtrTy, I1, I256}, false),
+      llvm::GlobalValue::ExternalLinkage, "evm_panic_tail", M);
+  auto ArgIt = F->arg_begin();
+  llvm::Argument *Mem = &*ArgIt++;
+  llvm::Argument *Cond = &*ArgIt++;
+  llvm::Argument *Seed = &*ArgIt++;
+
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", F);
+  auto *P1 = llvm::BasicBlock::Create(Ctx, "p1", F);
+  auto *P2 = llvm::BasicBlock::Create(Ctx, "p2", F);
+  auto *Panic = llvm::BasicBlock::Create(Ctx, "panic", F);
+
+  llvm::IRBuilder<> Builder(Entry);
+  llvm::Value *Acc = Seed;
+  for (int i = 0; i < 30; ++i) {
+    Acc = Builder.CreateAdd(Acc, llvm::ConstantInt::get(I256, i + 1));
+  }
+  Builder.CreateCondBr(Cond, P1, P2);
+  Builder.SetInsertPoint(P1);
+  Builder.CreateBr(Panic);
+  Builder.SetInsertPoint(P2);
+  Builder.CreateBr(Panic);
+
+  Builder.SetInsertPoint(Panic);
+  // 4 effective instructions + 3 zero-codegen marker calls (7 > 6 total,
+  // 4 <= 6 effective) followed by unreachable.
+  auto *A = Builder.CreateAdd(Seed, llvm::ConstantInt::get(I256, 1), "a");
+  Builder.CreateStore(A, Mem);
+  Builder.CreateStore(llvm::ConstantInt::get(I256, 65), Mem);
+  Builder.CreateCall(
+      Revert, {Mem, llvm::ConstantInt::get(I256, 0),
+               llvm::ConstantInt::get(I256, 36)});
+  Builder.CreateCall(Hidden, {llvm::ConstantInt::get(I256, 298807568701158885)});
+  Builder.CreateCall(PanicMarker, {llvm::ConstantInt::get(I256, 65)});
+  Builder.CreateCall(RevertMarker,
+                     {llvm::ConstantInt::get(I256, 5004776367445734928)});
+  Builder.CreateUnreachable();
+
+  llvm::FunctionAnalysisManager FAM;
+  notdec::llvm2c::ColdTailDupPass Pass;
+  (void)Pass.run(*F, FAM);
+
+  assert(verifies(*F));
+  assert(!hasPhi(*F));
+  unsigned RevertBlocks = 0;
+  unsigned DupBlocks = 0;
+  unsigned MarkerCalls = 0;
+  for (llvm::BasicBlock &BB : *F) {
+    if (BB.getName().contains("_evmdup")) {
+      ++DupBlocks;
+    }
+    for (llvm::Instruction &I : BB) {
+      if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        const llvm::Function *Callee = CB->getCalledFunction();
+        if (Callee == nullptr) {
+          continue;
+        }
+        if (Callee == Revert) {
+          ++RevertBlocks;
+        } else if (Callee->getName().starts_with("notdec_solidity_")) {
+          ++MarkerCalls;
+        }
+      }
+    }
+  }
+  assert(DupBlocks == 1);
+  assert(RevertBlocks == 2);
+  assert(MarkerCalls == 6);
+  llvm::BasicBlock *P1Tail =
+      llvm::cast<llvm::BranchInst>(P1->getTerminator())->getSuccessor(0);
+  llvm::BasicBlock *P2Tail =
+      llvm::cast<llvm::BranchInst>(P2->getTerminator())->getSuccessor(0);
+  assert(P1Tail != P2Tail);
+  assert(P1Tail->hasNPredecessors(1));
+  assert(P2Tail->hasNPredecessors(1));
+}
+
+void testEvmColdTailDupRevertTailWith12Preds() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("evm-cold-tail-dup-revert-preds", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
+  llvm::Type *VoidTy = llvm::Type::getVoidTy(Ctx);
+  llvm::Type *I32 = llvm::Type::getInt32Ty(Ctx);
+  llvm::Type *I256 = llvm::Type::getIntNTy(Ctx, 256);
+  llvm::Type *PtrTy = llvm::PointerType::getUnqual(Ctx);
+
+  auto *Revert = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {PtrTy, I256, I256}, false),
+      llvm::GlobalValue::ExternalLinkage, "evm_revert", M);
+  auto *F = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {PtrTy, I32, I256}, false),
+      llvm::GlobalValue::ExternalLinkage, "revert_many_preds", M);
+  auto ArgIt = F->arg_begin();
+  llvm::Argument *Mem = &*ArgIt++;
+  llvm::Argument *Sel = &*ArgIt++;
+  llvm::Argument *Seed = &*ArgIt++;
+
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", F);
+  llvm::SmallVector<llvm::BasicBlock *, 12> Preds;
+  for (unsigned i = 0; i < 12; ++i) {
+    Preds.push_back(llvm::BasicBlock::Create(Ctx, "pred", F));
+  }
+  auto *RevertBB = llvm::BasicBlock::Create(Ctx, "revert_tail", F);
+
+  llvm::IRBuilder<> Builder(Entry);
+  llvm::Value *Acc = Seed;
+  for (int i = 0; i < 90; ++i) {
+    Acc = Builder.CreateAdd(Acc, llvm::ConstantInt::get(I256, i + 1));
+  }
+  auto *SI = Builder.CreateSwitch(Sel, Preds[11], 11);
+  for (unsigned i = 0; i < 11; ++i) {
+    SI->addCase(llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(I32), i),
+                Preds[i]);
+  }
+  for (unsigned i = 0; i < 12; ++i) {
+    Builder.SetInsertPoint(Preds[i]);
+    Builder.CreateBr(RevertBB);
+  }
+  Builder.SetInsertPoint(RevertBB);
+  Builder.CreateCall(
+      Revert, {Mem, llvm::ConstantInt::get(I256, 0),
+               llvm::ConstantInt::get(I256, 0)});
+  Builder.CreateUnreachable();
+
+  llvm::FunctionAnalysisManager FAM;
+  notdec::llvm2c::ColdTailDupPass Pass;
+  (void)Pass.run(*F, FAM);
+
+  assert(verifies(*F));
+  assert(!hasPhi(*F));
+  unsigned RevertBlocks = 0;
+  unsigned DupBlocks = 0;
+  llvm::SmallPtrSet<llvm::BasicBlock *, 16> Tails;
+  for (llvm::BasicBlock &BB : *F) {
+    if (BB.getName().contains("_evmdup")) {
+      ++DupBlocks;
+    }
+    for (llvm::Instruction &I : BB) {
+      if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        if (CB->getCalledFunction() == Revert) {
+          ++RevertBlocks;
+          assert(BB.hasNPredecessors(1));
+        }
+      }
+    }
+  }
+  assert(DupBlocks == 11);
+  assert(RevertBlocks == 12);
+  for (llvm::BasicBlock *Pred : Preds) {
+    llvm::BasicBlock *Tail =
+        llvm::cast<llvm::BranchInst>(Pred->getTerminator())->getSuccessor(0);
+    assert(Tails.insert(Tail).second);
+    assert(Tail->hasNPredecessors(1));
+  }
+  assert(Tails.size() == 12);
+}
+
+void testEvmColdTailDupSkipsNonRevertRetTailWith12Preds() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("evm-cold-tail-dup-plain-ret-preds", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
+  llvm::Type *VoidTy = llvm::Type::getVoidTy(Ctx);
+  llvm::Type *I32 = llvm::Type::getInt32Ty(Ctx);
+
+  auto *F = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I32}, false),
+      llvm::GlobalValue::ExternalLinkage, "plain_ret_many_preds", M);
+  llvm::Argument *Sel = &*F->arg_begin();
+
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", F);
+  llvm::SmallVector<llvm::BasicBlock *, 12> Preds;
+  for (unsigned i = 0; i < 12; ++i) {
+    Preds.push_back(llvm::BasicBlock::Create(Ctx, "pred", F));
+  }
+  auto *RetBB = llvm::BasicBlock::Create(Ctx, "ret_tail", F);
+
+  llvm::IRBuilder<> Builder(Entry);
+  // 45 live adds keep the clone budget (OriginalInstrCount / 3 = 19) above
+  // the 11-instruction replication cost, so the non-revert 8-predecessor
+  // limit (not the budget) is what rejects cloning this tail.
+  llvm::Value *SelVal = Sel;
+  for (int i = 0; i < 45; ++i) {
+    SelVal = Builder.CreateAdd(SelVal, llvm::ConstantInt::get(I32, i + 1));
+  }
+  auto *SI = Builder.CreateSwitch(SelVal, Preds[11], 11);
+  for (unsigned i = 0; i < 11; ++i) {
+    SI->addCase(llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(I32), i),
+                Preds[i]);
+  }
+  for (unsigned i = 0; i < 12; ++i) {
+    Builder.SetInsertPoint(Preds[i]);
+    Builder.CreateBr(RetBB);
+  }
+  Builder.SetInsertPoint(RetBB);
+  Builder.CreateRetVoid();
+
+  llvm::FunctionAnalysisManager FAM;
+  notdec::llvm2c::ColdTailDupPass Pass;
+  (void)Pass.run(*F, FAM);
+
+  assert(verifies(*F));
+  assert(!hasPhi(*F));
+  unsigned DupBlocks = 0;
+  unsigned RetBlocks = 0;
+  for (llvm::BasicBlock &BB : *F) {
+    if (BB.getName().contains("_evmdup")) {
+      ++DupBlocks;
+    }
+    if (llvm::isa<llvm::ReturnInst>(BB.getTerminator())) {
+      ++RetBlocks;
+    }
+  }
+  assert(DupBlocks == 0);
+  assert(RetBlocks == 1);
+  assert(RetBB->hasNPredecessors(12));
+  for (llvm::BasicBlock *Pred : Preds) {
+    assert(llvm::cast<llvm::BranchInst>(Pred->getTerminator())
+               ->getSuccessor(0) == RetBB);
+  }
+}
+
+void testEvmColdTailDupSkipsOneHopDominanceMarkerBlock() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("evm-cold-tail-dup-one-hop-dominance-marker", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
+  llvm::Type *VoidTy = llvm::Type::getVoidTy(Ctx);
+  llvm::Type *I1 = llvm::Type::getInt1Ty(Ctx);
+  llvm::Type *I256 = llvm::Type::getIntNTy(Ctx, 256);
+
+  auto *CheckedAdd = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I256, I256, I256}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "notdec_solidity_rewrite_checked_add", M);
+  auto *F = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I1, I256}, false),
+      llvm::GlobalValue::ExternalLinkage, "one_hop_marker_tail", M);
+  auto ArgIt = F->arg_begin();
+  llvm::Argument *Cond = &*ArgIt++;
+  llvm::Argument *Seed = &*ArgIt++;
+
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", F);
+  auto *P1 = llvm::BasicBlock::Create(Ctx, "p1", F);
+  auto *P2 = llvm::BasicBlock::Create(Ctx, "p2", F);
+  auto *MarkerBB = llvm::BasicBlock::Create(Ctx, "marker_tail", F);
+  auto *RetBB = llvm::BasicBlock::Create(Ctx, "ret_tail", F);
+
+  llvm::IRBuilder<> Builder(Entry);
+  llvm::Value *Acc = Seed;
+  for (int i = 0; i < 45; ++i) {
+    Acc = Builder.CreateAdd(Acc, llvm::ConstantInt::get(I256, i + 1));
+  }
+  Builder.CreateCondBr(Cond, P1, P2);
+  Builder.SetInsertPoint(P1);
+  Builder.CreateBr(MarkerBB);
+  Builder.SetInsertPoint(P2);
+  Builder.CreateBr(MarkerBB);
+  Builder.SetInsertPoint(MarkerBB);
+  Builder.CreateCall(CheckedAdd, {Seed, Acc, Seed});
+  Builder.CreateBr(RetBB);
+  Builder.SetInsertPoint(RetBB);
+  Builder.CreateRetVoid();
+
+  llvm::FunctionAnalysisManager FAM;
+  notdec::llvm2c::ColdTailDupPass Pass;
+  (void)Pass.run(*F, FAM);
+
+  assert(verifies(*F));
+  assert(!hasPhi(*F));
+  unsigned DupBlocks = 0;
+  unsigned MarkerCalls = 0;
+  for (llvm::BasicBlock &BB : *F) {
+    if (BB.getName().contains("_evmdup")) {
+      ++DupBlocks;
+    }
+    for (llvm::Instruction &I : BB) {
+      if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        if (CB->getCalledFunction() == CheckedAdd) {
+          ++MarkerCalls;
+        }
+      }
+    }
+  }
+  assert(DupBlocks == 0);
+  assert(MarkerCalls == 1);
+  assert(MarkerBB->hasNPredecessors(2));
+  assert(llvm::cast<llvm::BranchInst>(P1->getTerminator())->getSuccessor(0) ==
+         MarkerBB);
+  assert(llvm::cast<llvm::BranchInst>(P2->getTerminator())->getSuccessor(0) ==
+         MarkerBB);
+}
+
+void testEvmColdTailDupSkipsOversizedRevertTail() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("evm-cold-tail-dup-oversized-revert", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
+  llvm::Type *VoidTy = llvm::Type::getVoidTy(Ctx);
+  llvm::Type *I1 = llvm::Type::getInt1Ty(Ctx);
+  llvm::Type *I256 = llvm::Type::getIntNTy(Ctx, 256);
+  llvm::Type *PtrTy = llvm::PointerType::getUnqual(Ctx);
+
+  auto *Revert = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {PtrTy, I256, I256}, false),
+      llvm::GlobalValue::ExternalLinkage, "evm_revert", M);
+  auto *Hidden = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I256}, false),
+      llvm::GlobalValue::ExternalLinkage, "notdec_solidity_rewrite_hidden", M);
+  auto *RevertMarker = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {I256}, false),
+      llvm::GlobalValue::ExternalLinkage, "notdec_solidity_rewrite_revert", M);
+  auto *F = llvm::Function::Create(
+      llvm::FunctionType::get(VoidTy, {PtrTy, I1, I256}, false),
+      llvm::GlobalValue::ExternalLinkage, "oversized_revert_tail", M);
+  auto ArgIt = F->arg_begin();
+  llvm::Argument *Mem = &*ArgIt++;
+  llvm::Argument *Cond = &*ArgIt++;
+  llvm::Argument *Seed = &*ArgIt++;
+
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", F);
+  auto *P1 = llvm::BasicBlock::Create(Ctx, "p1", F);
+  auto *P2 = llvm::BasicBlock::Create(Ctx, "p2", F);
+  auto *Tail = llvm::BasicBlock::Create(Ctx, "oversized_tail", F);
+
+  llvm::IRBuilder<> Builder(Entry);
+  Builder.CreateCondBr(Cond, P1, P2);
+  Builder.SetInsertPoint(P1);
+  Builder.CreateBr(Tail);
+  Builder.SetInsertPoint(P2);
+  Builder.CreateBr(Tail);
+
+  Builder.SetInsertPoint(Tail);
+  // 7 effective instructions (excluding markers and terminator) > 6.
+  llvm::Value *Acc = Seed;
+  for (int i = 0; i < 6; ++i) {
+    Acc = Builder.CreateAdd(Acc, llvm::ConstantInt::get(I256, i + 1));
+  }
+  Builder.CreateCall(
+      Revert, {Mem, llvm::ConstantInt::get(I256, 0),
+               llvm::ConstantInt::get(I256, 36)});
+  Builder.CreateCall(Hidden, {llvm::ConstantInt::get(I256, 1)});
+  Builder.CreateCall(RevertMarker, {llvm::ConstantInt::get(I256, 2)});
+  Builder.CreateUnreachable();
+
+  llvm::FunctionAnalysisManager FAM;
+  notdec::llvm2c::ColdTailDupPass Pass;
+  (void)Pass.run(*F, FAM);
+
+  assert(verifies(*F));
+  assert(!hasPhi(*F));
+  unsigned DupBlocks = 0;
+  for (llvm::BasicBlock &BB : *F) {
+    if (BB.getName().contains("_evmdup")) {
+      ++DupBlocks;
+    }
+  }
+  assert(DupBlocks == 0);
+  assert(Tail->hasNPredecessors(2));
+  assert(llvm::cast<llvm::BranchInst>(P1->getTerminator())->getSuccessor(0) ==
+         Tail);
+  assert(llvm::cast<llvm::BranchInst>(P2->getTerminator())->getSuccessor(0) ==
+         Tail);
 }
 
 void testRetDupMultiPhiStructReturn() {
@@ -1728,6 +2115,11 @@ int main() {
   testColdTailDupBranchToExitBlock();
   testColdTailDupSkipsNoPhiSharedColdBlock();
   testColdTailDupMergesIdenticalNoPhiColdBlocks();
+  testEvmColdTailDupExcludesZeroCodegenMarkers();
+  testEvmColdTailDupRevertTailWith12Preds();
+  testEvmColdTailDupSkipsNonRevertRetTailWith12Preds();
+  testEvmColdTailDupSkipsOneHopDominanceMarkerBlock();
+  testEvmColdTailDupSkipsOversizedRevertTail();
   testRetDupMultiPhiStructReturn();
   testRetDupPureChainNoPhi();
   testRetDupVoidReturn();
