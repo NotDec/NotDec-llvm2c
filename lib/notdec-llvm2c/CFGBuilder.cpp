@@ -820,9 +820,10 @@ void CFGBuilder::visitCallInst(llvm::CallInst &I) {
     // Report non-function-pointer callees using the recovered (pre-cast) type
     // before the cast below repairs it to a function pointer type.
     if (!Ty->isFunctionType()) {
-      llvm::errs() << "Warning: indirect call operand is not a function "
-                      "pointer, using inferred call type: "
-                   << I << "\n";
+      FCtx.getSAContext().getDiagnostics().note(
+          FCtx.getFunction().getName(), llvmObjToString(&I),
+          "indirect call operand is not a function pointer; using inferred "
+          "call type");
     }
     CalleeExpr = getTypeBuilder().checkCast(CalleeExpr, FuncPtrTy);
     FRef = CalleeExpr;
@@ -880,8 +881,6 @@ void CFGBuilder::visitCallInst(llvm::CallInst &I) {
       }
     }
 
-    llvm::errs() << "CFGBuilder.visitCallInst: Warning: Func ptr call does no "
-                    "arg casting.\n";
   }
 
   FRef = addParenthesis<clang::CallExpr>(Ctx, FRef, false);

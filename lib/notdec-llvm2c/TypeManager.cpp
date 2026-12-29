@@ -1143,10 +1143,11 @@ clang::QualType ClangTypeResult::convertType(HType *T) {
       clang::QualType RetTy = Ctx.VoidTy;
       if (!FT->getReturnType().empty()) {
         if (FT->getReturnType().size() > 1) {
-          llvm::errs()
-              << "Warning: lowering multi-return function type by keeping the "
-                 "first return: "
-              << T->getAsString() << "\n";
+          if (Diag != nullptr) {
+            Diag->note("", T->getAsString(),
+                       "lowering multi-return function type by keeping the "
+                       "first return");
+          }
         }
         RetTy = convertType(FT->getReturnType().front());
       }
@@ -2777,9 +2778,12 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
       if (!OffsetNum) {
         // TODO try to resolve this case using zero offset conversion?
         if (!Quiet) {
-          llvm::errs()
-              << "Warning: struct/union pointer arithmetic with non-constant "
-                 "index; falling back to byte-wise pointer arithmetic.\n";
+          if (Diag != nullptr) {
+            Diag->note(
+                "", clangObjToString(Base->getType()),
+                "struct/union pointer arithmetic with non-constant index; "
+                "falling back to byte-wise pointer arithmetic");
+          }
         }
         return nullptr;
       }
@@ -2798,10 +2802,14 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
         const ast::FieldDecl *Target = ASTDecl->getFieldAt(*OffsetNum);
         if (Target == nullptr) {
           if (!Quiet) {
-            Decl->dump();
-            llvm::errs()
-                << "Warning: failed to get field at offset " << *OffsetNum
-                << "; falling back to byte-wise pointer arithmetic.\n";
+            if (Diag != nullptr) {
+              Diag->note(
+                  "",
+                  "offset " + std::to_string(*OffsetNum) + " in " +
+                      clangObjToString(clang::QualType(PointeeTy, 0)),
+                  "failed to get field at offset; falling back to byte-wise "
+                  "pointer arithmetic");
+            }
           }
           return nullptr;
         }
@@ -2822,7 +2830,10 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
       } else if (Decl->getTagKind() == clang::TagTypeKind::Union) {
         // assert(false && "todo");
         if (!Quiet) {
-          llvm::errs() << "Warning: TODO how to handle ptradd for union?\n";
+          if (Diag != nullptr) {
+            Diag->note("", clangObjToString(Base->getType()),
+                       "TODO how to handle ptradd for union?");
+          }
         }
         auto Accessible = getUnionAccessibleFields(Decl);
         clang::FieldDecl *ZeroField = nullptr;
@@ -2874,13 +2885,14 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
         if (!CurrentIndex) {
           // failed to create array subscript
           if (!Quiet) {
-            ValTy->dump();
-            llvm::errs()
-                << "Warning: failed to create array subscript, cannot divide "
-                   "by "
-                << *ElemSize
-                << "; falling back to byte-wise pointer arithmetic:\n";
-            Index->dump();
+            if (Diag != nullptr) {
+              Diag->note(
+                  "",
+                  "element size " + std::to_string(*ElemSize) + " in " +
+                      clangObjToString(Base->getType()),
+                  "failed to create array subscript, cannot divide by element "
+                  "size; falling back to byte-wise pointer arithmetic");
+            }
           }
           return nullptr;
         }
@@ -2908,10 +2920,12 @@ clang::Expr *ClangTypeResult::tryHandlePtrAdd(clang::Expr *Base,
       // }
     } else {
       if (!Quiet) {
-        ValTy->dump();
-        llvm::errs()
-            << "Warning: unsupported type for pointer arithmetic; falling "
-               "back to byte-wise pointer arithmetic.\n";
+        if (Diag != nullptr) {
+          Diag->note(
+              "", clangObjToString(Base->getType()),
+              "unsupported type for pointer arithmetic; falling back to "
+              "byte-wise pointer arithmetic");
+        }
       }
       return nullptr;
     }

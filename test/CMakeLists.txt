@@ -39,6 +39,17 @@ add_test(NAME type-manager-set-lowering
   COMMAND type-manager-set-lowering-test
 )
 
+add_executable(diagnostics-noise-test
+  diagnostics_noise_test.cpp
+)
+target_link_libraries(diagnostics-noise-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME diagnostics-noise
+  COMMAND diagnostics-noise-test
+)
+
 add_executable(external-decl-prototype-test
   external_decl_prototype_test.cpp
 )
