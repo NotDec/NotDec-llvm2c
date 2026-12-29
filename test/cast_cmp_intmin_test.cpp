@@ -20,6 +20,8 @@
 #include "notdec-llvm2c/TypeManager.h"
 #include "notdec-llvm2c/Utils.h"
 
+#include <notdec-backends/Core/ExtValuePtr.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -223,6 +225,12 @@ struct Fixture {
 
   clang::ASTContext &clangCtx() { return AM->getASTContext(); }
   llvm2c::TypeBuilder &TB() { return SCtx->getTypeBuilder(); }
+
+  clang::QualType arrayType(unsigned N) {
+    auto &Ctx = clangCtx();
+    return Ctx.getConstantArrayType(Ctx.CharTy, llvm::APInt(32, N), nullptr,
+                                    clang::ArraySizeModifier::Normal, 0);
+  }
 };
 
 clang::DeclRefExpr *makeRef(clang::ASTContext &Ctx, clang::ValueDecl *D) {
@@ -668,6 +676,310 @@ void testC15MinSignedLiterals(Fixture &F) {
 }
 
 // ---------------------------------------------------------------------------
+// C1-3 tests: address-of packed struct/union members.
+// ---------------------------------------------------------------------------
+
+constexpr const char *PackedDeclsSource = R"(
+struct __attribute__((packed)) P { char c; int x; };
+struct __attribute__((packed)) P0 { int x; char c; };
+struct __attribute__((packed)) Inner { char c; int x; };
+struct __attribute__((packed)) Outer {
+  char c;
+  struct Inner in;
+  const struct Inner cin;
+};
+struct __attribute__((packed)) Anon {
+  char c;
+  struct { char d; int x; };
+  union { int ux; long uy; };
+};
+struct Plain { char c; int x; };
+struct __attribute__((packed)) HasPtr { char c; struct P *ptr; };
+const struct P cobj_g = {0, 0};
+volatile struct P vobj_g = {0, 0};
+)";
+
+constexpr const char *PackedFuncsSource = R"(
+void t_packed_off1(struct P *p) { (void)&p->x; }
+void t_packed_off0(struct P0 *p0) { (void)&p0->x; }
+void t_packed_nonarrow0(struct P0 obj0) { (void)&obj0.x; }
+void t_packed_nonarrow1(struct P obj1) { (void)&obj1.x; }
+void t_packed_nested(struct Outer *o) { (void)&o->in.x; }
+void t_packed_nested_const(struct Outer *o) { (void)&o->cin.x; }
+void t_packed_anon_struct(struct Anon *a) { (void)&a->x; }
+void t_packed_anon_union(struct Anon *a) { (void)&a->ux; }
+const int *t_const_ptr(const struct P *cp) { return &cp->x; }
+volatile int *t_volatile_ptr(volatile struct P *vp) { return &vp->x; }
+void t_const_obj(void) { (void)&cobj_g.x; }
+void t_volatile_obj(void) { (void)&vobj_g.x; }
+void t_nonpacked(struct Plain *pl) { (void)&pl->x; }
+void t_packed_char(struct P *p) { (void)&p->c; }
+void t_arrow_chain(struct HasPtr *s) { (void)&s->ptr->x; }
+int t_read(struct P *p) { return p->x; }
+void t_write(struct P *p) { p->x = 5; }
+)";
+
+struct PackedExprCollector : clang::RecursiveASTVisitor<PackedExprCollector> {
+  const clang::FunctionDecl *CurFn = nullptr;
+  llvm::StringMap<clang::UnaryOperator *> AddrOfs;
+  llvm::StringMap<clang::MemberExpr *> Members;
+  llvm::StringMap<clang::BinaryOperator *> Assignments;
+
+  bool VisitUnaryOperator(clang::UnaryOperator *U) {
+    if (CurFn != nullptr && U->getOpcode() == clang::UO_AddrOf) {
+      AddrOfs[CurFn->getName()] = U;
+    }
+    return true;
+  }
+  bool VisitMemberExpr(clang::MemberExpr *M) {
+    if (CurFn != nullptr && Members.count(CurFn->getName()) == 0) {
+      Members[CurFn->getName()] = M;
+    }
+    return true;
+  }
+  bool VisitBinaryOperator(clang::BinaryOperator *B) {
+    if (CurFn != nullptr && B->isAssignmentOp()) {
+      Assignments[CurFn->getName()] = B;
+    }
+    return true;
+  }
+};
+
+unsigned long extractPackedOffset(const std::string &ExprText) {
+  const std::string Marker = " + ";
+  const std::size_t Pos = ExprText.find(Marker);
+  if (Pos == std::string::npos) {
+    return 0;
+  }
+  const std::size_t Start = Pos + Marker.size();
+  const std::size_t End = ExprText.find("UL", Start);
+  if (End == std::string::npos) {
+    return 0;
+  }
+  return std::stoul(ExprText.substr(Start, End - Start));
+}
+
+bool checkPackedExprCompiles(const std::string &ExprText,
+                             const char *OffsetOfTarget,
+                             unsigned long ExpectedOffset, const char *Label) {
+  std::string Code = "#include <stddef.h>\n";
+  Code += PackedDeclsSource;
+  if (OffsetOfTarget != nullptr) {
+    Code += "\n_Static_assert(__builtin_offsetof(";
+    Code += OffsetOfTarget;
+    Code += ") == " + std::to_string(ExpectedOffset) +
+            ", \"packed offset mismatch\");\n";
+  }
+  Code += "\nvoid __check_packed_expr(struct P *p, struct P0 *p0, "
+          "struct Outer *o, struct Anon *a, const struct P *cp, "
+          "volatile struct P *vp, struct Plain *pl, struct HasPtr *s, "
+          "struct P obj1, struct P0 obj0) {\n  (void)";
+  Code += ExprText;
+  Code += ";\n}\n";
+  ClangResult Res = compileWithClang(
+      Code, "-std=c11 -Werror=address-of-packed-member "
+            "-Werror=incompatible-pointer-types-discards-qualifiers "
+            "-Werror=cast-qual");
+  const bool Ok = Res.Rc == 0 && !contains(Res.Diags, "error:") &&
+                  !contains(Res.Diags, "warning:");
+  if (!Ok) {
+    llvm::errs() << "C1-3 [" << Label << "] clang rc=" << Res.Rc
+                 << "\nDiagnostics:\n"
+                 << Res.Diags << "\n----- generated C -----\n"
+                 << Code << "\n----------------------\n";
+  }
+  return Ok;
+}
+
+void testC13PackedMemberAddrOf() {
+  std::string Source = std::string(PackedDeclsSource) + PackedFuncsSource;
+  std::unique_ptr<clang::ASTUnit> AST =
+      clang::tooling::buildASTFromCodeWithArgs(
+          Source,
+          {"-target", "x86_64-unknown-linux-gnu", "-std=c11",
+           "-Wno-address-of-packed-member", "-Wno-unused-value",
+           "-Wno-default-const-init-var-unsafe"},
+          "packed-c13-test.c");
+  check("C1-3 fixture AST built",
+        AST != nullptr && !AST->getDiagnostics().hasErrorOccurred());
+  if (AST == nullptr || AST->getDiagnostics().hasErrorOccurred()) {
+    return;
+  }
+  clang::ASTContext &Ctx = AST->getASTContext();
+  const clang::PrintingPolicy Policy = Ctx.getPrintingPolicy();
+
+  PackedExprCollector Collector;
+  clang::FunctionDecl *ArrowChainFn = nullptr;
+  for (clang::Decl *D : Ctx.getTranslationUnitDecl()->decls()) {
+    auto *FD = llvm::dyn_cast<clang::FunctionDecl>(D);
+    if (FD == nullptr || !FD->hasBody()) {
+      continue;
+    }
+    if (FD->getName() == "t_arrow_chain") {
+      ArrowChainFn = FD;
+    }
+    Collector.CurFn = FD;
+    Collector.TraverseStmt(FD->getBody());
+  }
+
+  auto AddrText = [&](const char *Name) -> std::string {
+    clang::UnaryOperator *U = Collector.AddrOfs.lookup(Name);
+    if (U == nullptr) {
+      return {};
+    }
+    return printExpr(U, &Ctx, Policy);
+  };
+  auto CheckCase = [&](const char *Fn, const char *Expected,
+                       const char *OffsetOfTarget, unsigned long Offset) {
+    const std::string Text = AddrText(Fn);
+    const std::string Label = std::string("C1-3 ") + Fn;
+    const std::string RewrittenMsg = Label + " rewritten";
+    check(RewrittenMsg.c_str(), Text == Expected);
+    if (Text.empty()) {
+      return;
+    }
+    const unsigned long PrintedOffset = extractPackedOffset(Text);
+    const std::string OffsetMsg = Label + " offset";
+    check(OffsetMsg.c_str(), PrintedOffset == Offset);
+    if (OffsetOfTarget != nullptr) {
+      const std::string CompileMsg = Label + " compiles cleanly";
+      check(CompileMsg.c_str(),
+            checkPackedExprCompiles(Text, OffsetOfTarget, PrintedOffset,
+                                    Label.c_str()));
+    }
+  };
+
+  CheckCase("t_packed_off1", "((int *)((char *)(p) + 1UL))", "struct P, x", 1);
+  CheckCase("t_packed_off0", "((int *)(p0))", "struct P0, x", 0);
+  CheckCase("t_packed_nonarrow0", "((int *)(&(obj0)))", "struct P0, x", 0);
+  CheckCase("t_packed_nonarrow1",
+            "((int *)((char *)(&(obj1)) + 1UL))", "struct P, x", 1);
+  CheckCase("t_packed_nested", "((int *)((char *)(o) + 2UL))",
+            "struct Outer, in.x", 2);
+  CheckCase("t_packed_nested_const",
+            "((const int *)((const char *)(o) + 7UL))", "struct Outer, cin.x",
+            7);
+  CheckCase("t_packed_anon_struct", "((int *)((char *)(a) + 5UL))",
+            "struct Anon, x", 5);
+  CheckCase("t_packed_anon_union", "((int *)((char *)(a) + 9UL))",
+            "struct Anon, ux", 9);
+  CheckCase("t_const_ptr", "((const int *)((const char *)(cp) + 1UL))",
+            "struct P, x", 1);
+  CheckCase("t_volatile_ptr",
+            "((volatile int *)((volatile char *)(vp) + 1UL))", "struct P, x",
+            1);
+  CheckCase("t_const_obj",
+            "((const int *)((const char *)(&(cobj_g)) + 1UL))", "struct P, x",
+            1);
+  CheckCase("t_volatile_obj",
+            "((volatile int *)((volatile char *)(&(vobj_g)) + 1UL))",
+            "struct P, x", 1);
+  CheckCase("t_arrow_chain", "((int *)((char *)(s->ptr) + 1UL))",
+            "struct P, x", 1);
+
+  // Real decompiler ASTs synthesized by createMemberExpr / GEPLowering have
+  // no ImplicitCastExpr between chained arrow members:
+  //   MemberExpr(arrow, x) -> MemberExpr(arrow, ptr)
+  // Verify the printer truncates the chain at the outer arrow and applies
+  // `x`'s offset to `s->ptr` instead of rejecting the whole chain.
+  clang::RecordDecl *HasPtrDef = nullptr;
+  clang::RecordDecl *PDef = nullptr;
+  for (clang::Decl *D : Ctx.getTranslationUnitDecl()->decls()) {
+    auto *RD = llvm::dyn_cast<clang::RecordDecl>(D);
+    if (RD == nullptr || RD->getDefinition() == nullptr) {
+      continue;
+    }
+    if (RD->getName() == "HasPtr") {
+      HasPtrDef = RD->getDefinition();
+    } else if (RD->getName() == "P") {
+      PDef = RD->getDefinition();
+    }
+  }
+  clang::FieldDecl *PtrFD = nullptr;
+  clang::FieldDecl *XFD = nullptr;
+  if (HasPtrDef != nullptr) {
+    for (clang::FieldDecl *FD : HasPtrDef->fields()) {
+      if (FD->getName() == "ptr") {
+        PtrFD = FD;
+      }
+    }
+  }
+  if (PDef != nullptr) {
+    for (clang::FieldDecl *FD : PDef->fields()) {
+      if (FD->getName() == "x") {
+        XFD = FD;
+      }
+    }
+  }
+  check("C1-3 synthetic arrow chain declarations found",
+        ArrowChainFn != nullptr && PtrFD != nullptr && XFD != nullptr);
+  if (ArrowChainFn != nullptr && PtrFD != nullptr && XFD != nullptr) {
+    clang::Expr *SRef = makeRef(Ctx, ArrowChainFn->getParamDecl(0));
+    auto MakeArrowME = [&](clang::Expr *Base, clang::FieldDecl *FD) {
+      return clang::MemberExpr::Create(
+          Ctx, Base, /*IsArrow=*/true, clang::SourceLocation(),
+          clang::NestedNameSpecifierLoc(), clang::SourceLocation(), FD,
+          clang::DeclAccessPair::make(FD, FD->getAccess()),
+          clang::DeclarationNameInfo(FD->getDeclName(),
+                                     clang::SourceLocation()),
+          nullptr, FD->getType(), clang::VK_LValue, clang::OK_Ordinary,
+          clang::NOUR_None);
+    };
+    clang::MemberExpr *PtrME = MakeArrowME(SRef, PtrFD);
+    clang::MemberExpr *XME = MakeArrowME(PtrME, XFD);
+    check("C1-3 synthetic chain has no ImplicitCastExpr",
+          llvm::isa<clang::MemberExpr>(XME->getBase()));
+    check("C1-3 synthetic chain is MemberExpr(arrow) -> MemberExpr(arrow)",
+          XME->isArrow() && PtrME->isArrow());
+    auto *SynAddr = clang::UnaryOperator::Create(
+        Ctx, XME, clang::UO_AddrOf, Ctx.getPointerType(XFD->getType()),
+        clang::VK_PRValue, clang::OK_Ordinary, clang::SourceLocation(),
+        /*CanOverflow=*/false, clang::FPOptionsOverride());
+    const std::string SynText = printExpr(SynAddr, &Ctx, Policy);
+    check("C1-3 synthetic arrow chain rewritten",
+          SynText == "((int *)((char *)(s->ptr) + 1UL))");
+    check("C1-3 synthetic arrow chain compiles cleanly",
+          checkPackedExprCompiles(SynText, "struct P, x", 1,
+                                  "synthetic-arrow-chain"));
+  }
+
+  auto CheckUnchanged = [&](const char *Fn, const char *Expected) {
+    const std::string Text = AddrText(Fn);
+    const std::string Msg = std::string("C1-3 ") + Fn + " unchanged";
+    check(Msg.c_str(), Text == Expected);
+  };
+  CheckUnchanged("t_nonpacked", "&pl->x");
+  CheckUnchanged("t_packed_char", "&p->c");
+
+  check("C1-3 non-packed unchanged compiles",
+        checkPackedExprCompiles("&pl->x", nullptr, 0, "nonpacked"));
+  check("C1-3 packed char unchanged compiles",
+        checkPackedExprCompiles("&p->c", nullptr, 0, "packed-char"));
+
+  if (clang::MemberExpr *M = Collector.Members.lookup("t_read")) {
+    check("C1-3 normal read unchanged",
+          printExpr(M, &Ctx, Policy) == "p->x");
+  } else {
+    check("C1-3 t_read expression collected", false);
+  }
+  if (clang::BinaryOperator *B = Collector.Assignments.lookup("t_write")) {
+    check("C1-3 normal write unchanged",
+          printExpr(B, &Ctx, Policy) == "p->x = 5");
+  } else {
+    check("C1-3 t_write expression collected", false);
+  }
+
+  std::string Bad = "#include <stddef.h>\n";
+  Bad += PackedDeclsSource;
+  Bad += "\nvoid __bad(struct P *p) { (void)&p->x; }\n";
+  ClangResult BadRes =
+      compileWithClang(Bad, "-std=c11 -Werror=address-of-packed-member");
+  check("C1-3 old &p->x is rejected by clang",
+        BadRes.Rc != 0 &&
+            contains(BadRes.Diags, "-Waddress-of-packed-member"));
+}
+
+// ---------------------------------------------------------------------------
 // C1-2 helpers and tests (end-to-end decompilation).
 // ---------------------------------------------------------------------------
 
@@ -954,6 +1266,215 @@ void testC12Comparisons() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// C1-9b tests: signed left shift lowered as unsigned bit-pattern shift.
+// ---------------------------------------------------------------------------
+
+void testC19bSignedShift() {
+  Fixture F;
+  check("C1-9b fixture AST ok",
+        F.AST != nullptr && !F.AST->getDiagnostics().hasErrorOccurred());
+  if (F.AST == nullptr || F.AST->getDiagnostics().hasErrorOccurred()) {
+    return;
+  }
+  clang::ASTContext &Ctx = F.clangCtx();
+  const clang::PrintingPolicy Policy = Ctx.getPrintingPolicy();
+  auto *I32 = llvm::Type::getInt32Ty(F.LLVMCtx);
+  auto *Entry = &F.Func->getEntryBlock();
+  auto *Neg = llvm::ConstantInt::getSigned(I32, -1);
+  auto *Cnt = llvm::ConstantInt::get(I32, 8);
+  auto *Shl = llvm::BinaryOperator::Create(llvm::Instruction::Shl, Neg, Cnt,
+                                           "shl", Entry);
+  clang::Expr *E = llvm2c::handleBinary(
+      Ctx, *F.EB, F.TB(), llvm::Instruction::Shl, *Shl, Neg, Cnt, nullptr,
+      Ctx.IntTy);
+  check("C1-9b shl i32 -1, 8 lowers", E != nullptr);
+  if (E == nullptr) {
+    return;
+  }
+  const std::string Text = printExpr(E, &Ctx, Policy);
+  checkContains("C1-9b uses unsigned left operand", Text, "(unsigned int)");
+  const std::string Code = "int __check_shift(void) {\n  int r = " + Text +
+                           ";\n  return r;\n}\n";
+  ClangResult Res =
+      compileWithClang(Code, "-std=c11 -Werror=shift-negative-value");
+  const bool Clean = Res.Rc == 0 && !contains(Res.Diags, "error:") &&
+                     !contains(Res.Diags, "warning:");
+  if (!Clean) {
+    llvm::errs() << "C1-9b clang rc=" << Res.Rc << "\nDiagnostics:\n"
+                 << Res.Diags << "\n----- generated C -----\n"
+                 << Code << "\n----------------------\n";
+  }
+  check("C1-9b clang accepts generated C with 0 errors/warnings", Clean);
+  ClangResult OldRes = compileWithClang(
+      "int __old_shift(void) { int r = -1 << 8; return r; }\n",
+      "-std=c11 -Werror=shift-negative-value");
+  check("C1-9b old negative shift is rejected by clang",
+        OldRes.Rc != 0 && contains(OldRes.Diags, "-Wshift-negative-value"));
+
+  auto CheckNarrowShl = [&](llvm::Type *IRTy, int64_t Val, int64_t Count,
+                            clang::QualType ExpectedTy, const char *VarType,
+                            const char *UnsignedTyFrag,
+                            const char *ResultTyFrag, const char *Label) {
+    auto *Neg = llvm::ConstantInt::getSigned(IRTy, Val);
+    auto *Cnt = llvm::ConstantInt::getSigned(IRTy, Count);
+    auto *Shl = llvm::BinaryOperator::Create(
+        llvm::Instruction::Shl, Neg, Cnt, Label, &F.Func->getEntryBlock());
+    clang::Expr *E = llvm2c::handleBinary(
+        Ctx, *F.EB, F.TB(), llvm::Instruction::Shl, *Shl, Neg, Cnt, nullptr,
+        ExpectedTy);
+    const std::string L(Label);
+    const std::string LoweredMsg = L + " lowers";
+    check(LoweredMsg.c_str(), E != nullptr);
+    if (E == nullptr) {
+      return;
+    }
+    const std::string Text = printExpr(E, &Ctx, Policy);
+    const std::string UnsignedMsg = L + " uses unsigned left operand";
+    checkContains(UnsignedMsg.c_str(), Text, UnsignedTyFrag);
+    const std::string TruncMsg = L + " truncates back to result width";
+    checkContains(TruncMsg.c_str(), Text, ResultTyFrag);
+    const std::string Code = "void __check_narrow_shift(void) {\n  " +
+                             std::string(VarType) + " r = " + Text +
+                             ";\n  (void)r;\n}\n";
+    ClangResult Res = compileWithClang(
+        Code, "-std=c11 -Werror=shift-negative-value "
+              "-Werror=shift-count-overflow");
+    const bool Clean = Res.Rc == 0 && !contains(Res.Diags, "error:") &&
+                       !contains(Res.Diags, "warning:");
+    if (!Clean) {
+      llvm::errs() << "C1-9b [" << Label << "] clang rc=" << Res.Rc
+                   << "\nDiagnostics:\n"
+                   << Res.Diags << "\n----- generated C -----\n"
+                   << Code << "\n----------------------\n";
+    }
+    const std::string CleanMsg = L + " clang accepts generated C cleanly";
+    check(CleanMsg.c_str(), Clean);
+  };
+  CheckNarrowShl(llvm::Type::getInt8Ty(F.LLVMCtx), -1, 7, Ctx.SignedCharTy,
+                 "signed char", "(unsigned char)", "(signed char)",
+                 "C1-9b i8-shl7");
+  CheckNarrowShl(llvm::Type::getInt16Ty(F.LLVMCtx), -1, 15, Ctx.ShortTy,
+                 "short", "(unsigned short)", "(short)", "C1-9b i16-shl15");
+}
+
+// ---------------------------------------------------------------------------
+// C1-4 tests: wide integer non-integral fallback uses __int128/_BitInt(N).
+// ---------------------------------------------------------------------------
+
+void testC14WideIntegerFallback() {
+  Fixture F;
+  check("C1-4 fixture AST ok",
+        F.AST != nullptr && !F.AST->getDiagnostics().hasErrorOccurred());
+  if (F.AST == nullptr || F.AST->getDiagnostics().hasErrorOccurred()) {
+    return;
+  }
+  clang::ASTContext &Ctx = F.clangCtx();
+  const clang::PrintingPolicy Policy = Ctx.getPrintingPolicy();
+  HTTypes Ty(F.HTCtx.get());
+  auto SetUseType = [&](llvm::Value *V, llvm::User *U, long OpInd,
+                        HType *T) {
+    notdec::ExtValuePtr Key = notdec::getExtValuePtr(V, U, OpInd);
+    F.Result->ValueTypesLower[Key] = T;
+    F.Result->ValueTypesUpper[Key] = T;
+  };
+  llvm::LLVMContext &LC = F.LLVMCtx;
+  auto *I64 = llvm::Type::getInt64Ty(LC);
+  auto *I128 = llvm::Type::getIntNTy(LC, 128);
+  auto *I256 = llvm::Type::getIntNTy(LC, 256);
+  llvm::IRBuilder<> Builder(&F.Func->getEntryBlock());
+  auto *L64 = llvm::ConstantInt::get(I64, 0x1234ULL);
+  auto *Sink256 = llvm::Function::Create(
+      llvm::FunctionType::get(I256, {I64, I256}, false),
+      llvm::GlobalValue::ExternalLinkage, "c14_sink_i256", F.Module);
+  auto *Sink128 = llvm::Function::Create(
+      llvm::FunctionType::get(I128, {I64, I128}, false),
+      llvm::GlobalValue::ExternalLinkage, "c14_sink_i128", F.Module);
+
+  auto Run = [&](llvm::Function *Sink, llvm::Value *Rhs,
+                 llvm::Instruction::BinaryOps Op, unsigned ExpectedElems,
+                 const char *ExpectedTyFrag, const char *ForbiddenTyFrag,
+                 const char *Label) -> std::string {
+    auto *Call = Builder.CreateCall(Sink, {L64, Rhs}, Label);
+    SetUseType(L64, Call, 0, Ty.UnsignedLong);
+    clang::Expr *E = llvm2c::handleBinary(
+        Ctx, *F.EB, F.TB(), Op, *Call, L64, Rhs, nullptr,
+        F.arrayType(ExpectedElems));
+    const std::string L(Label);
+    const std::string LoweredMsg = L + " lowered";
+    check(LoweredMsg.c_str(), E != nullptr);
+    if (E == nullptr) {
+      return {};
+    }
+    const std::string Text = printExpr(E, &Ctx, Policy);
+    const std::string WideMsg = L + " uses wide type";
+    checkContains(WideMsg.c_str(), Text, ExpectedTyFrag);
+    if (ForbiddenTyFrag != nullptr && *ForbiddenTyFrag) {
+      const std::string ForbiddenMsg = L + " avoids forbidden type";
+      checkNotContains(ForbiddenMsg.c_str(), Text, ForbiddenTyFrag);
+    }
+    const std::string Code = "char *__check_c14(void) {\n  char *r = " + Text +
+                             ";\n  return r;\n}\n";
+    ClangResult Res = compileWithClang(
+        Code, "-std=c11 -Werror=shift-count-overflow "
+              "-Werror=shift-negative-value -Werror=int-to-pointer-cast "
+              "-Werror=pointer-to-int-cast -Werror=cast-qual "
+              "-Werror=incompatible-pointer-types-discards-qualifiers");
+    const bool Ok = Res.Rc == 0 && !contains(Res.Diags, "error:") &&
+                    !contains(Res.Diags, "warning:");
+    if (!Ok) {
+      llvm::errs() << "C1-4 [" << Label << "] clang rc=" << Res.Rc
+                   << "\nDiagnostics:\n"
+                   << Res.Diags << "\n----- generated C -----\n"
+                   << Code << "\n----------------------\n";
+    }
+    const std::string CleanMsg = L + " clang accepts generated C cleanly";
+    check(CleanMsg.c_str(), Ok);
+    return Text;
+  };
+
+  Run(Sink256, llvm::ConstantInt::get(I256, 64), llvm::Instruction::Shl, 32,
+      "unsigned _BitInt(256)", nullptr, "i256-shl64");
+  Run(Sink256, llvm::ConstantInt::get(I256, 128), llvm::Instruction::Shl, 32,
+      "unsigned _BitInt(256)", nullptr, "i256-shl128");
+  Run(Sink256, llvm::ConstantInt::get(I256, 64), llvm::Instruction::LShr, 32,
+      "unsigned _BitInt(256)", nullptr, "i256-lshr64");
+  Run(Sink256, llvm::ConstantInt::get(I256, 128), llvm::Instruction::LShr, 32,
+      "unsigned _BitInt(256)", nullptr, "i256-lshr128");
+  Run(Sink128, llvm::ConstantInt::get(I128, 64), llvm::Instruction::Shl, 16,
+      "unsigned __int128", "_BitInt(128)", "i128-shl64");
+  const std::string AshrText =
+      Run(Sink256, llvm::ConstantInt::get(I256, 64),
+          llvm::Instruction::AShr, 32, "(_BitInt(256))", nullptr,
+          "i256-ashr64");
+  const std::size_t AshrShiftPos = AshrText.find(">>");
+  check("C1-4 i256-ashr64 prints shift operator",
+        AshrShiftPos != std::string::npos);
+  if (AshrShiftPos != std::string::npos) {
+    const std::string LhsText = AshrText.substr(0, AshrShiftPos);
+    checkContains("C1-4 i256-ashr64 LHS uses signed _BitInt(256)",
+                  LhsText, "(_BitInt(256))");
+    checkNotContains("C1-4 i256-ashr64 LHS avoids unsigned _BitInt(256)",
+                     LhsText, "unsigned _BitInt(256)");
+  }
+
+  // Beyond the old hardcoded 1024-bit cap: x86_64 supports wider _BitInt
+  // up to IntegerType::MAX_INT_BITS, so i2048 must use unsigned _BitInt(2048)
+  // rather than silently collapsing to a 64-bit shift.
+  auto *I2048 = llvm::Type::getIntNTy(LC, 2048);
+  auto *Sink2048 = llvm::Function::Create(
+      llvm::FunctionType::get(I2048, {I64, I2048}, false),
+      llvm::GlobalValue::ExternalLinkage, "c14_sink_i2048", F.Module);
+  Run(Sink2048, llvm::ConstantInt::get(I2048, 64), llvm::Instruction::Shl,
+      256, "unsigned _BitInt(2048)", nullptr, "i2048-shl64");
+
+  ClangResult OldRes = compileWithClang(
+      "char *__old_shift(void) { char *r = (char *)(4660UL << 64UL); return r; }\n",
+      "-std=c11 -Werror=shift-count-overflow");
+  check("C1-4 old 64-bit shift collapse is rejected by clang",
+        OldRes.Rc != 0 && contains(OldRes.Diags, "-Wshift-count-overflow"));
+}
+
 } // namespace
 
 int main() {
@@ -969,6 +1490,9 @@ int main() {
   testC11PrintFallbackCasts(F);
   testC15MinSignedLiterals(F);
   testC12Comparisons();
+  testC13PackedMemberAddrOf();
+  testC19bSignedShift();
+  testC14WideIntegerFallback();
 
   llvm::errs() << "cast-cmp-intmin-test: " << Passed << " passed, " << Failed
                << " failed\n";

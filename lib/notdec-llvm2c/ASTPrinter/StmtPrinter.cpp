@@ -6,7 +6,11 @@
 // assume a pure copy when syncing to a new LLVM release.
 
 #include <clang/AST/Attr.h>
+#include <clang/AST/Decl.h>
+#include <clang/AST/Expr.h>
+#include <clang/AST/RecordLayout.h>
 #include <clang/AST/Type.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -1315,6 +1319,143 @@ void StmtPrinter::VisitParenExpr(ParenExpr *Node) {
 }
 
 void StmtPrinter::VisitUnaryOperator(UnaryOperator *Node) {
+  if (Node->getOpcode() == clang::UO_AddrOf && Context != nullptr) {
+    // Rewrite `&p->field` / `&obj.field` on packed struct/union members into
+    // an explicit char-pointer byte-offset computation so clang does not warn
+    // with -Waddress-of-packed-member while keeping exact layout semantics.
+    auto PrintPackedMemberAddr = [&](clang::UnaryOperator *AddrNode) -> bool {
+      clang::Expr *Sub = AddrNode->getSubExpr()->IgnoreParens();
+      auto *OuterME = llvm::dyn_cast<clang::MemberExpr>(Sub);
+      if (OuterME == nullptr) {
+        return false;
+      }
+      llvm::SmallVector<clang::MemberExpr *, 8> Chain;
+      clang::MemberExpr *CurME = OuterME;
+      while (true) {
+        Chain.push_back(CurME);
+        // Stop at the first arrow member: crossing a pointer dereference means
+        // the remaining members belong to a different object.  Treating the
+        // arrow member itself as innermost keeps `s->ptr->x` sound for both
+        // source ASTs (base wrapped in ImplicitCastExpr LValueToRValue) and
+        // decompiler-synthesized ASTs (MemberExpr(arrow) -> MemberExpr(arrow)).
+        if (CurME->isArrow()) {
+          break;
+        }
+        clang::Expr *Base = CurME->getBase()->IgnoreParens();
+        auto *NextME = llvm::dyn_cast<clang::MemberExpr>(Base);
+        if (NextME == nullptr) {
+          break;
+        }
+        CurME = NextME;
+      }
+      clang::MemberExpr *InnerME = Chain.back();
+      clang::Expr *InnerBase = InnerME->getBase();
+      const bool IsArrow = InnerME->isArrow();
+      uint64_t TotalBytes = 0;
+      bool HasPacked = false;
+      for (clang::MemberExpr *ME : Chain) {
+        auto *FD =
+            llvm::dyn_cast_or_null<clang::FieldDecl>(ME->getMemberDecl());
+        if (FD == nullptr || FD->isBitField()) {
+          return false;
+        }
+        clang::RecordDecl *RD = FD->getParent();
+        if (RD == nullptr) {
+          return false;
+        }
+        clang::RecordDecl *Def = RD->getDefinition();
+        if (Def == nullptr) {
+          return false;
+        }
+        const clang::ASTRecordLayout &Layout = Context->getASTRecordLayout(Def);
+        const uint64_t Bits = Layout.getFieldOffset(FD->getFieldIndex());
+        if (Bits % 8 != 0) {
+          return false;
+        }
+        TotalBytes += Bits / 8;
+        HasPacked = HasPacked || RD->hasAttr<clang::PackedAttr>() ||
+                    Def->hasAttr<clang::PackedAttr>() ||
+                    FD->hasAttr<clang::PackedAttr>();
+      }
+      clang::QualType MemberTy = OuterME->getType();
+      if (MemberTy.isNull()) {
+        return false;
+      }
+      clang::QualType CanonTy = MemberTy.getCanonicalType();
+      if (CanonTy->isArrayType() || CanonTy->isFunctionType() ||
+          CanonTy->isIncompleteType()) {
+        return false;
+      }
+      if (!HasPacked) {
+        return false;
+      }
+      const int64_t Align =
+          Context->getTypeAlignInChars(MemberTy).getQuantity();
+      if (Align <= 1) {
+        return false;
+      }
+      bool IsConst = MemberTy.isConstQualified();
+      bool IsVolatile = MemberTy.isVolatileQualified();
+      clang::QualType BaseTy =
+          InnerBase != nullptr ? InnerBase->getType() : clang::QualType();
+      if (!BaseTy.isNull()) {
+        clang::QualType QualTy = BaseTy;
+        if (IsArrow) {
+          if (!QualTy->isPointerType()) {
+            QualTy = Context->getDecayedType(QualTy);
+          }
+          QualTy = QualTy->isPointerType() ? QualTy->getPointeeType()
+                                           : clang::QualType();
+        }
+        if (!QualTy.isNull()) {
+          IsConst = IsConst || QualTy.isConstQualified();
+          IsVolatile = IsVolatile || QualTy.isVolatileQualified();
+        }
+      }
+      clang::QualType CharElemTy = Context->CharTy;
+      if (IsConst) {
+        CharElemTy = CharElemTy.withConst();
+      }
+      if (IsVolatile) {
+        CharElemTy = CharElemTy.withVolatile();
+      }
+      clang::QualType CharPtrTy = Context->getPointerType(CharElemTy);
+      clang::QualType DstPtrTy = AddrNode->getType();
+      if (DstPtrTy.isNull()) {
+        DstPtrTy = Context->getPointerType(MemberTy);
+      }
+      auto PrintBasePtr = [&]() {
+        if (IsArrow) {
+          OS << "(";
+          PrintExpr(InnerBase);
+          OS << ")";
+        } else {
+          OS << "(&(";
+          PrintExpr(InnerBase);
+          OS << "))";
+        }
+      };
+      if (TotalBytes == 0) {
+        OS << "((";
+        DstPtrTy.print(OS, Policy);
+        OS << ")";
+        PrintBasePtr();
+        OS << ")";
+      } else {
+        OS << "((";
+        DstPtrTy.print(OS, Policy);
+        OS << ")((";
+        CharPtrTy.print(OS, Policy);
+        OS << ")";
+        PrintBasePtr();
+        OS << " + " << TotalBytes << "UL))";
+      }
+      return true;
+    };
+    if (PrintPackedMemberAddr(Node)) {
+      return;
+    }
+  }
   if (!Node->isPostfix()) {
     OS << UnaryOperator::getOpcodeStr(Node->getOpcode());
 

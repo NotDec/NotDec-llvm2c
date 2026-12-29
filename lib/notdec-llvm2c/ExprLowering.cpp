@@ -1,6 +1,7 @@
 #include "notdec-llvm2c/StructuralAnalysis.h"
 
 #include <clang/AST/Expr.h>
+#include <clang/Basic/TargetInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 
@@ -971,9 +972,24 @@ clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
     // 强转成 char* 后再 &/|/>>，生成 `(char *)x >> (char *)8`。
     // 改成在同指针宽度的无符号整型上运算，下面 checkCast 再把结果
     // 转回 ExpectedTy。合法的 ptr+int / int+ptr 已在上面提前走 ptrAdd。
-    ArithTy = Ctx.getIntTypeForBitwidth(TB.getPointerSizeInBits(), 0);
-    if (ArithTy.isNull()) {
-      ArithTy = Ctx.getIntTypeForBitwidth(64, 0);
+    const unsigned PtrBits = TB.getPointerSizeInBits();
+    bool ReplacedWithWideTy = false;
+    if (ResultIsInteger && IRBits > PtrBits) {
+      clang::QualType WideTy = Ctx.getIntTypeForBitwidth(IRBits, /*Signed=*/0);
+      if (WideTy.isNull() && Ctx.getTargetInfo().hasBitIntType() &&
+          IRBits <= Ctx.getTargetInfo().getMaxBitIntWidth()) {
+        WideTy = Ctx.getBitIntType(/*Unsigned=*/true, IRBits);
+      }
+      if (!WideTy.isNull() && WideTy->isIntegralOrEnumerationType()) {
+        ArithTy = WideTy;
+        ReplacedWithWideTy = true;
+      }
+    }
+    if (!ReplacedWithWideTy) {
+      ArithTy = Ctx.getIntTypeForBitwidth(PtrBits, 0);
+      if (ArithTy.isNull()) {
+        ArithTy = Ctx.getIntTypeForBitwidth(64, 0);
+      }
     }
   }
   // 符号性必须在 checkCast 之后仍然保留：AShr/SDiv/SRem 需要 signed 操作数，
@@ -1002,6 +1018,13 @@ clang::Expr *handleBinary(clang::ASTContext &Ctx, ExprBuilder &EB,
     } else if (cv == Unsigned && RhsCanFlip &&
                RhsArithTy->isSignedIntegerType()) {
       RhsArithTy = TB.makeUnsigned(Ctx, RhsArithTy);
+    }
+    if (OpCode == llvm::Instruction::Shl && LhsCanFlip &&
+        LhsArithTy->isSignedIntegerType()) {
+      // LLVM shl shifts bit patterns; a signed C left shift of a negative
+      // value is UB and triggers -Wshift-negative-value. Shift an unsigned
+      // copy instead; the final checkCast restores the result type.
+      LhsArithTy = TB.makeUnsigned(Ctx, LhsArithTy);
     }
   }
   lhs = TB.checkCast(lhs, LhsArithTy);
