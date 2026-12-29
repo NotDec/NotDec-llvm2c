@@ -2848,14 +2848,18 @@ void testRegionIdentifierSkipsAcyclicRegionContainingSyntheticGoto() {
   assert(countRegionsOfKind(Regions, RegionKind::Acyclic) == 0);
 }
 
-void testRegionIdentifierLeavesMultiExitTerminalLoopToParent() {
+void testRegionIdentifierAbsorbsPrivateTerminalExitsIntoLoop() {
   StructuredCFG Cfg;
   Cfg.addBlock(block(0, {1}));
   Cfg.addBlock(switchBlock(1, {4, 2, 3, 5}));
   Cfg.addBlock(block(2, {1}));
   Cfg.addBlock(block(3, {1}));
-  Cfg.addBlock(block(4, {}));
-  Cfg.addBlock(block(5, {}));
+  CFGBlock Revert4 = block(4, {});
+  Revert4.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert4));
+  CFGBlock Revert5 = block(5, {});
+  Revert5.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert5));
 
   RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
   assert(countRegionsOfKind(Regions, RegionKind::Acyclic) == 0);
@@ -2866,7 +2870,12 @@ void testRegionIdentifierLeavesMultiExitTerminalLoopToParent() {
   const Region *Loop = Regions.getRegion(Root->Children.front());
   assert(Loop != nullptr && Loop->Kind == RegionKind::NaturalLoop);
   assert(Loop->Head == 1);
-  assert(Loop->Blocks == std::vector<BlockId>({1, 2, 3}));
+  // H1-a absorbs the loop-private terminal exit blocks (4, 5) into the
+  // innermost natural loop, so the loop now owns all of its exits and has no
+  // external successor left for the parent region.
+  assert(Loop->Blocks == std::vector<BlockId>({1, 2, 3, 4, 5}));
+  assert(Loop->Successors.empty());
+  assert(Loop->Follow == InvalidBlockId);
 }
 
 namespace {
@@ -2911,7 +2920,311 @@ bool regionTreeIsLaminar(const RegionTree &Regions) {
   return true;
 }
 
+unsigned countCfgBlocksWithTerminator(const StructuredCFG &Cfg,
+                                      TerminatorKind Kind) {
+  unsigned Count = 0;
+  for (const CFGBlock &Block : Cfg.blocks()) {
+    if (Block.Terminator == Kind) {
+      ++Count;
+    }
+  }
+  return Count;
+}
+
 } // namespace
+
+void testRegionIdentifierAbsorbsPrivateUnreachableGuards() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 7}));
+  Cfg.addBlock(branchBlock(1, {2, 7}));
+  Cfg.addBlock(branchBlock(2, {3, 8}));
+  Cfg.addBlock(branchBlock(3, {4, 9}));
+  Cfg.addBlock(block(4, {1}));
+  CFGBlock Exit = block(7, {});
+  Exit.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit));
+  CFGBlock Revert8 = block(8, {});
+  Revert8.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert8));
+  CFGBlock Revert9 = block(9, {});
+  Revert9.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert9));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  assert(regionTreeIsLaminar(Regions));
+  assert(countRegionsOfKind(Regions, RegionKind::NaturalLoop) == 1);
+  const Region *Loop = nullptr;
+  for (const Region &R : Regions.regions()) {
+    if (R.Kind == RegionKind::NaturalLoop && R.Head == 1) {
+      Loop = &R;
+    }
+  }
+  assert(Loop != nullptr);
+  assert(Loop->Blocks ==
+         std::vector<BlockId>({1, 2, 3, 4, 8, 9}));
+  assert(Loop->Successors == std::vector<BlockId>({7}));
+  assert(Loop->Follow == 7);
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::While,
+                               1));
+  for (BlockId Id : {0, 2, 3, 4, 7, 8, 9}) {
+    assert(treeBlockCount(Tree, Tree.root(), Id) == 1);
+  }
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::If) >= 2);
+  // Critical 1: no duplicate BlockId-less Unreachable may be emitted after the
+  // loop, and the normal exit Return block must stay rendered/reachable.
+  const unsigned ExpectedUnreachable =
+      countCfgBlocksWithTerminator(Cfg, TerminatorKind::Unreachable);
+  assert(ExpectedUnreachable == 2);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Unreachable) ==
+         ExpectedUnreachable);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Return) == 1);
+  assert(treeBlockCount(Tree, Tree.root(), 7) == 1);
+}
+
+void testRegionIdentifierNestedPrivateAndSharedTerminalOwnership() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 9}));
+  Cfg.addBlock(branchBlock(1, {2, 9}));
+  Cfg.addBlock(branchBlock(2, {3, 10}));
+  Cfg.addBlock(branchBlock(3, {4, 5}));
+  Cfg.addBlock(branchBlock(4, {2, 11}));
+  Cfg.addBlock(branchBlock(5, {1, 11}));
+  CFGBlock Exit9 = block(9, {});
+  Exit9.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit9));
+  CFGBlock Revert10 = block(10, {});
+  Revert10.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert10));
+  CFGBlock Revert11 = block(11, {});
+  Revert11.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert11));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  assert(regionTreeIsLaminar(Regions));
+  const Region *Outer = nullptr;
+  const Region *Inner = nullptr;
+  for (const Region &R : Regions.regions()) {
+    if (R.Kind != RegionKind::NaturalLoop) {
+      continue;
+    }
+    if (R.Head == 1) {
+      Outer = &R;
+    } else if (R.Head == 2) {
+      Inner = &R;
+    }
+  }
+  assert(Outer != nullptr && Inner != nullptr);
+  // The inner-private terminal 10 is owned by the inner loop and propagated
+  // to its outer parent; the cross-layer shared terminal 11 is owned only by
+  // the common outer loop because the inner loop sees an outer predecessor.
+  assert(Inner->Blocks == std::vector<BlockId>({2, 3, 4, 10}));
+  assert(Outer->Blocks ==
+         std::vector<BlockId>({1, 2, 3, 4, 5, 10, 11}));
+  assert(std::find(Inner->Blocks.begin(), Inner->Blocks.end(), 11) ==
+         Inner->Blocks.end());
+  assert(std::find(Outer->Blocks.begin(), Outer->Blocks.end(), 10) !=
+         Outer->Blocks.end());
+  bool InnerChildOfOuter = false;
+  for (RegionId ChildId : Outer->Children) {
+    if (ChildId == Inner->Id) {
+      InnerChildOfOuter = true;
+    }
+  }
+  assert(InnerChildOfOuter);
+}
+
+void testRegionIdentifierAbsorbsPrivateTerminalPrepChain() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 7}));
+  Cfg.addBlock(branchBlock(1, {2, 7}));
+  Cfg.addBlock(branchBlock(2, {3, 8}));
+  Cfg.addBlock(block(3, {1}));
+  CFGBlock Exit7 = block(7, {});
+  Exit7.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit7));
+  Cfg.addBlock(block(8, {10}));
+  CFGBlock Revert10 = block(10, {});
+  Revert10.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert10));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  assert(regionTreeIsLaminar(Regions));
+  const Region *Loop = nullptr;
+  for (const Region &R : Regions.regions()) {
+    if (R.Kind == RegionKind::NaturalLoop && R.Head == 1) {
+      Loop = &R;
+    }
+  }
+  assert(Loop != nullptr);
+  assert(Loop->Blocks == std::vector<BlockId>({1, 2, 3, 8, 10}));
+  assert(Loop->Successors == std::vector<BlockId>({7}));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+  // Medium 3: the collapsed prep -> revert subnode is now absorbed into the
+  // loop, so the loop reduces to a While whose condition block is 1.
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::While,
+                               1));
+  for (BlockId Id : {0, 2, 3, 7, 8, 10}) {
+    assert(treeBlockCount(Tree, Tree.root(), Id) == 1);
+  }
+  // Critical 1: exact Unreachable count and the normal exit Return preserved.
+  const unsigned ExpectedUnreachable =
+      countCfgBlocksWithTerminator(Cfg, TerminatorKind::Unreachable);
+  assert(ExpectedUnreachable == 1);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Unreachable) ==
+         ExpectedUnreachable);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Return) == 1);
+  assert(treeBlockCount(Tree, Tree.root(), 7) == 1);
+}
+
+void testRegionIdentifierDoesNotAbsorbIrreducibleDeadCycle() {
+  // High 2: A <-> B is an irreducible private dead cycle with no terminal
+  // leaf.  A greatest fixed point would keep it; the terminal-reachability
+  // pruning must leave it in the parent region.
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  Cfg.addBlock(branchBlock(1, {2, 7}));
+  Cfg.addBlock(branchBlock(2, {3, 8}));
+  Cfg.addBlock(branchBlock(3, {1, 9}));
+  CFGBlock Exit7 = block(7, {});
+  Exit7.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit7));
+  Cfg.addBlock(block(8, {9}));
+  Cfg.addBlock(block(9, {8}));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  assert(regionTreeIsLaminar(Regions));
+  const Region *Loop = nullptr;
+  for (const Region &R : Regions.regions()) {
+    if (R.Kind == RegionKind::NaturalLoop && R.Head == 1) {
+      Loop = &R;
+    }
+  }
+  assert(Loop != nullptr);
+  assert(Loop->Blocks == std::vector<BlockId>({1, 2, 3}));
+  assert(std::find(Loop->Blocks.begin(), Loop->Blocks.end(), 8) ==
+         Loop->Blocks.end());
+  assert(std::find(Loop->Blocks.begin(), Loop->Blocks.end(), 9) ==
+         Loop->Blocks.end());
+}
+
+void testRegionIdentifierDoesNotAbsorbUnreachableDeadLoop() {
+  // High 2: a dead cycle disconnected from the entry must not be absorbed
+  // even when the dominator initialization leaves the loop head in Dom.
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  Cfg.addBlock(branchBlock(1, {2, 7}));
+  Cfg.addBlock(block(2, {3}));
+  Cfg.addBlock(block(3, {1}));
+  CFGBlock Exit7 = block(7, {});
+  Exit7.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit7));
+  Cfg.addBlock(block(8, {9}));
+  Cfg.addBlock(block(9, {8}));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  assert(regionTreeIsLaminar(Regions));
+  const Region *Loop = nullptr;
+  for (const Region &R : Regions.regions()) {
+    if (R.Kind == RegionKind::NaturalLoop && R.Head == 1) {
+      Loop = &R;
+    }
+  }
+  assert(Loop != nullptr);
+  assert(Loop->Blocks == std::vector<BlockId>({1, 2, 3}));
+  assert(std::find(Loop->Blocks.begin(), Loop->Blocks.end(), 8) ==
+         Loop->Blocks.end());
+  assert(std::find(Loop->Blocks.begin(), Loop->Blocks.end(), 9) ==
+         Loop->Blocks.end());
+}
+
+void testRegionIdentifierAbsorbsPrivateEmptyFallthroughLeaf() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 7}));
+  Cfg.addBlock(branchBlock(1, {2, 7}));
+  Cfg.addBlock(branchBlock(2, {1, 8}));
+  CFGBlock Exit7 = block(7, {});
+  Exit7.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit7));
+  CFGBlock Empty8 = block(8, {});
+  Empty8.Terminator = TerminatorKind::Fallthrough;
+  Cfg.addBlock(std::move(Empty8));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  assert(regionTreeIsLaminar(Regions));
+  const Region *Loop = nullptr;
+  for (const Region &R : Regions.regions()) {
+    if (R.Kind == RegionKind::NaturalLoop && R.Head == 1) {
+      Loop = &R;
+    }
+  }
+  assert(Loop != nullptr);
+  assert(Loop->Blocks == std::vector<BlockId>({1, 2, 8}));
+  assert(Loop->Successors == std::vector<BlockId>({7}));
+  assert(Loop->Follow == 7);
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Goto) == 0);
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::While,
+                               1));
+  assert(treeBlockCount(Tree, Tree.root(), 8) == 1);
+  assert(treeBlockCount(Tree, Tree.root(), 7) == 1);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Unreachable) ==
+         0);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Return) == 1);
+}
+
+void testRegionIdentifierKeepsPrivateReturnExitsOutsideLoop() {
+  // Return leaves are intentionally not absorbed: both full Return
+  // absorption and the non-terminal-exit boundary were measured to regress
+  // C/Wasm source-case structuring when a child loop owned Return exits.
+  StructuredCFG SelfLoopCfg;
+  SelfLoopCfg.addBlock(branchBlock(0, {0, 1}));
+  CFGBlock Return1 = block(1, {});
+  Return1.Terminator = TerminatorKind::Return;
+  SelfLoopCfg.addBlock(std::move(Return1));
+  RegionTree SelfLoopRegions = RegionIdentifier::identifyRoot(SelfLoopCfg);
+  const Region *SelfLoop = nullptr;
+  for (const Region &R : SelfLoopRegions.regions()) {
+    if (R.Kind == RegionKind::NaturalLoop) {
+      SelfLoop = &R;
+    }
+  }
+  assert(SelfLoop != nullptr);
+  assert(SelfLoop->Blocks == std::vector<BlockId>({0}));
+  assert(SelfLoop->Successors == std::vector<BlockId>({1}));
+
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 7}));
+  Cfg.addBlock(branchBlock(1, {2, 4}));
+  Cfg.addBlock(branchBlock(2, {3, 5}));
+  Cfg.addBlock(block(3, {1}));
+  Cfg.addBlock(block(4, {7}));
+  CFGBlock Return5 = block(5, {});
+  Return5.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return5));
+  CFGBlock Return7 = block(7, {});
+  Return7.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return7));
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Loop = nullptr;
+  for (const Region &R : Regions.regions()) {
+    if (R.Kind == RegionKind::NaturalLoop && R.Head == 1) {
+      Loop = &R;
+    }
+  }
+  assert(Loop != nullptr);
+  assert(Loop->Blocks == std::vector<BlockId>({1, 2, 3}));
+  assert(std::find(Loop->Blocks.begin(), Loop->Blocks.end(), 5) ==
+         Loop->Blocks.end());
+}
 
 void testNaturalLoopInnerAcyclicRespectsLoopExitSESE() {
   StructuredCFG Cfg;

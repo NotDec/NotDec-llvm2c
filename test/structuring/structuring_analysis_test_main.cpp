@@ -269,7 +269,14 @@ void testRecursiveStructurerVisitsDissolvedChildMembers();
 void testGotoRegionSkipsChildBlocks();
 void testRegionIdentifierCreatesAcyclicDiamondRegion();
 void testRegionIdentifierSkipsAcyclicRegionContainingSyntheticGoto();
-void testRegionIdentifierLeavesMultiExitTerminalLoopToParent();
+void testRegionIdentifierAbsorbsPrivateTerminalExitsIntoLoop();
+void testRegionIdentifierAbsorbsPrivateUnreachableGuards();
+void testRegionIdentifierNestedPrivateAndSharedTerminalOwnership();
+void testRegionIdentifierAbsorbsPrivateTerminalPrepChain();
+void testRegionIdentifierKeepsPrivateReturnExitsOutsideLoop();
+void testRegionIdentifierDoesNotAbsorbIrreducibleDeadCycle();
+void testRegionIdentifierDoesNotAbsorbUnreachableDeadLoop();
+void testRegionIdentifierAbsorbsPrivateEmptyFallthroughLeaf();
 void testNaturalLoopInnerAcyclicRespectsLoopExitSESE();
 void testVisibleRegionTreeOnlyIncludesFinalizedChildren();
 void testOverlayManagerInitialMembersMatchRegionTree();
@@ -416,6 +423,12 @@ void testCleanupGotoDiamondIgnoresOrphanAndCfgOnlyTargets();
 void testCleanupGotoDiamondRejectsFallbackImplicitDroppedTarget();
 void testCleanupGotoDiamondCountsSharedDagSubtreeReferences();
 void testGotoStructurerOverlayFallthroughSyntheticAndChildBlocks();
+void testVirtualizeEdgeClearsSourceExternalSuccs();
+void testFallbackRendersBranchForStaleTailBlock();
+void testNaturalLoopExternalBranchConditionsStayRendered();
+void testNaturalLoopFallbackKeepsPrivateTerminalMembersReachable();
+void testCritical1EarlyRevertLoopPreservesReturn();
+void testFallbackRendersSwitchForStaleTailBlock();
 
 int main() {
   testCFGBlockUpdateStmtFallsBackWhenSlotIsAlreadyFilled();
@@ -684,7 +697,14 @@ int main() {
   testGotoRegionSkipsChildBlocks();
   testRegionIdentifierCreatesAcyclicDiamondRegion();
   testRegionIdentifierSkipsAcyclicRegionContainingSyntheticGoto();
-  testRegionIdentifierLeavesMultiExitTerminalLoopToParent();
+  testRegionIdentifierAbsorbsPrivateTerminalExitsIntoLoop();
+  testRegionIdentifierAbsorbsPrivateUnreachableGuards();
+  testRegionIdentifierNestedPrivateAndSharedTerminalOwnership();
+  testRegionIdentifierAbsorbsPrivateTerminalPrepChain();
+  testRegionIdentifierKeepsPrivateReturnExitsOutsideLoop();
+  testRegionIdentifierDoesNotAbsorbIrreducibleDeadCycle();
+  testRegionIdentifierDoesNotAbsorbUnreachableDeadLoop();
+  testRegionIdentifierAbsorbsPrivateEmptyFallthroughLeaf();
   testNaturalLoopInnerAcyclicRespectsLoopExitSESE();
   testVisibleRegionTreeOnlyIncludesFinalizedChildren();
   testOverlayManagerInitialMembersMatchRegionTree();
@@ -831,5 +851,11 @@ int main() {
   testCleanupGotoDiamondRejectsFallbackImplicitDroppedTarget();
   testCleanupGotoDiamondCountsSharedDagSubtreeReferences();
   testGotoStructurerOverlayFallthroughSyntheticAndChildBlocks();
+  testVirtualizeEdgeClearsSourceExternalSuccs();
+  testFallbackRendersBranchForStaleTailBlock();
+  testNaturalLoopExternalBranchConditionsStayRendered();
+  testNaturalLoopFallbackKeepsPrivateTerminalMembersReachable();
+  testCritical1EarlyRevertLoopPreservesReturn();
+  testFallbackRendersSwitchForStaleTailBlock();
   return 0;
 }

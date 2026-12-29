@@ -268,6 +268,246 @@ Region makeLoopRegion(const StructuredCFG &Cfg, const LoopCandidate &Candidate) 
   return Loop;
 }
 
+bool isLoopPrivateTerminalLeaf(const CFGBlock &Block) {
+  if (!Block.Successors.empty()) {
+    return false;
+  }
+  switch (Block.Terminator) {
+  case TerminatorKind::Unreachable:
+  case TerminatorKind::Fallthrough:
+    return true;
+  default:
+    return false;
+  }
+}
+
+void sortLoopBlocksById(std::vector<BlockId> &Blocks,
+                        const std::vector<BlockId> &BlockOrder) {
+  std::set<BlockId> BlockSet(Blocks.begin(), Blocks.end());
+  Blocks.clear();
+  for (BlockId Id : BlockOrder) {
+    if (contains(BlockSet, Id)) {
+      Blocks.push_back(Id);
+    }
+  }
+}
+
+std::set<BlockId> computeLoopPrivateFixedPoint(
+    const StructuredCFG &Cfg,
+    const std::map<BlockId, std::set<BlockId>> &Preds,
+    const std::set<BlockId> &LoopSet, const std::set<BlockId> &CandidatesSet) {
+  auto IsTerminalLeaf = [&](BlockId Id) {
+    const CFGBlock *Block = Cfg.getBlock(Id);
+    return Block != nullptr && Block->Successors.empty() &&
+           isLoopPrivateTerminalLeaf(*Block);
+  };
+  auto IsClosureValid = [&](BlockId Id, const std::set<BlockId> &Kept) {
+    const CFGBlock *Block = Cfg.getBlock(Id);
+    if (Block == nullptr) {
+      return false;
+    }
+    bool PredsOk = true;
+    auto PredIt = Preds.find(Id);
+    if (PredIt == Preds.end() || PredIt->second.empty()) {
+      PredsOk = false;
+    } else {
+      for (BlockId Pred : PredIt->second) {
+        if (!contains(LoopSet, Pred) && !contains(Kept, Pred)) {
+          PredsOk = false;
+          break;
+        }
+      }
+    }
+    if (!PredsOk) {
+      return false;
+    }
+    if (Block->Successors.empty()) {
+      return isLoopPrivateTerminalLeaf(*Block);
+    }
+    for (BlockId Succ : Block->Successors) {
+      if (!contains(Kept, Succ)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  std::set<BlockId> Kept = CandidatesSet;
+  bool Changed = true;
+  while (Changed) {
+    Changed = false;
+    // Closure validation: every kept block must have all predecessors in the
+    // loop or the kept set, and must either be a terminal leaf or only have
+    // kept successors.
+    for (BlockId Id : std::vector<BlockId>(Kept.begin(), Kept.end())) {
+      if (!IsClosureValid(Id, Kept)) {
+        Kept.erase(Id);
+        Changed = true;
+      }
+    }
+    if (Kept.empty()) {
+      break;
+    }
+
+    // A greatest fixed point alone would keep private cycles that never reach
+    // any terminal leaf (for example an irreducible dead loop A <-> B).  Keep
+    // only blocks that can reach an Unreachable/empty-Fallthrough leaf through
+    // kept successors: reverse BFS from the kept terminal leaves.
+    {
+      std::set<BlockId> ReachesTerminal;
+      std::vector<BlockId> Work;
+      for (BlockId Id : Kept) {
+        if (IsTerminalLeaf(Id)) {
+          ReachesTerminal.insert(Id);
+          Work.push_back(Id);
+        }
+      }
+      while (!Work.empty()) {
+        BlockId Current = Work.back();
+        Work.pop_back();
+        auto PredIt = Preds.find(Current);
+        if (PredIt == Preds.end()) {
+          continue;
+        }
+        for (BlockId Pred : PredIt->second) {
+          if (contains(Kept, Pred) &&
+              ReachesTerminal.insert(Pred).second) {
+            Work.push_back(Pred);
+          }
+        }
+      }
+      for (BlockId Id : std::vector<BlockId>(Kept.begin(), Kept.end())) {
+        if (!contains(ReachesTerminal, Id)) {
+          Kept.erase(Id);
+          Changed = true;
+        }
+      }
+      if (Kept.empty()) {
+        break;
+      }
+    }
+
+    // Keep only blocks reachable from the loop through kept edges: forward BFS
+    // seeded by kept blocks that have a predecessor in LoopSet.  This rejects
+    // entry-unreachable dead cycles.
+    {
+      std::set<BlockId> ReachableFromLoop;
+      std::vector<BlockId> Work;
+      for (BlockId Id : Kept) {
+        auto PredIt = Preds.find(Id);
+        bool HasLoopPred = false;
+        if (PredIt != Preds.end()) {
+          for (BlockId Pred : PredIt->second) {
+            if (contains(LoopSet, Pred)) {
+              HasLoopPred = true;
+              break;
+            }
+          }
+        }
+        if (HasLoopPred) {
+          ReachableFromLoop.insert(Id);
+          Work.push_back(Id);
+        }
+      }
+      while (!Work.empty()) {
+        BlockId Current = Work.back();
+        Work.pop_back();
+        const CFGBlock *Block = Cfg.getBlock(Current);
+        if (Block == nullptr) {
+          continue;
+        }
+        for (BlockId Succ : Block->Successors) {
+          if (contains(Kept, Succ) &&
+              ReachableFromLoop.insert(Succ).second) {
+            Work.push_back(Succ);
+          }
+        }
+      }
+      for (BlockId Id : std::vector<BlockId>(Kept.begin(), Kept.end())) {
+        if (!contains(ReachableFromLoop, Id)) {
+          Kept.erase(Id);
+          Changed = true;
+        }
+      }
+    }
+  }
+  return Kept;
+}
+
+// H1-a: absorb a loop-private terminal sub-DAG into its innermost natural
+// loop.  Candidates must be dominated by the loop head and not owned by any
+// other natural loop that does not contain this loop (which preserves laminar
+// nesting).  Starting from the candidate superset we compute a greatest fixed
+// point: every kept block has all predecessors either in the loop or in the
+// kept set, and is either a terminal leaf (Unreachable/empty Fallthrough) or a
+// non-terminal block whose successors all stay in the kept set.  Iterating
+// removal from the outside in closes the entire private terminal DAG
+// (including prep -> revert chains) and drops anything with an external
+// predecessor or a successor leaving the private subgraph.
+//
+// Return boundary: Return leaves are deliberately kept in the parent region.
+// Both absorbing all private Return exits and absorbing them only when a
+// non-terminal external exit remains were measured to regress C/Wasm source
+// cases (early `return` exits inside a loop switch) and shared-structurer unit
+// tests, because a child natural loop that owns Return exits changes the
+// fallback/exit structure.  Unreachable and empty-Fallthrough leaves are
+// always absorbed, which covers the EVM revert/Panic terminals H1-a targets
+// without changing Return-exit handling.
+bool absorbLoopPrivateTerminalSubgraph(
+    const StructuredCFG &Cfg,
+    const std::map<BlockId, std::set<BlockId>> &Preds,
+    const std::map<BlockId, std::set<BlockId>> &Dom,
+    const std::vector<BlockId> &BlockOrder,
+    const std::vector<LoopCandidate> &Candidates, std::size_t LoopIndex,
+    BlockId RootHead, std::set<BlockId> &OutAbsorbed) {
+  const LoopCandidate &Loop = Candidates[LoopIndex];
+  std::set<BlockId> LoopSet(Loop.Blocks.begin(), Loop.Blocks.end());
+  const BlockId Head = Loop.Head;
+
+  std::set<BlockId> CandidatesSet;
+  for (BlockId Id : BlockOrder) {
+    const CFGBlock *Block = Cfg.getBlock(Id);
+    if (Block == nullptr || contains(LoopSet, Id) || Id == RootHead ||
+        Id == Head) {
+      continue;
+    }
+    auto PredIt = Preds.find(Id);
+    if (PredIt == Preds.end() || PredIt->second.empty()) {
+      continue;
+    }
+    auto DomIt = Dom.find(Id);
+    if (DomIt == Dom.end() || !contains(DomIt->second, Head)) {
+      continue;
+    }
+    bool OwnedByOtherLoop = false;
+    for (std::size_t OtherIndex = 0; OtherIndex < Candidates.size();
+         ++OtherIndex) {
+      if (OtherIndex == LoopIndex) {
+        continue;
+      }
+      const LoopCandidate &Other = Candidates[OtherIndex];
+      if (!contains(Other.Blocks, Id)) {
+        continue;
+      }
+      // An outer loop containing this loop is allowed; an inner or disjoint
+      // loop that owns the block must keep it to preserve laminar nesting.
+      if (!contains(Other.Blocks, Head)) {
+        OwnedByOtherLoop = true;
+        break;
+      }
+    }
+    if (!OwnedByOtherLoop) {
+      CandidatesSet.insert(Id);
+    }
+  }
+
+  std::set<BlockId> Kept =
+      computeLoopPrivateFixedPoint(Cfg, Preds, LoopSet, CandidatesSet);
+
+  OutAbsorbed = std::move(Kept);
+  return !OutAbsorbed.empty();
+}
+
 void identifyNaturalLoopChildren(const StructuredCFG &Cfg, RegionTree &Tree,
                                  RegionId RootId) {
   Region *Root = Tree.getRegion(RootId);
@@ -287,6 +527,49 @@ void identifyNaturalLoopChildren(const StructuredCFG &Cfg, RegionTree &Tree,
 
   std::vector<LoopCandidate> Candidates =
       filterLaminarLoops(collectLoopCandidates(Cfg, Preds, Dom, BlockOrder));
+  std::stable_sort(Candidates.begin(), Candidates.end(),
+                   [](const LoopCandidate &A, const LoopCandidate &B) {
+                     if (A.Blocks.size() != B.Blocks.size()) {
+                       return A.Blocks.size() < B.Blocks.size();
+                     }
+                     return A.Head < B.Head;
+                   });
+  for (std::size_t LoopIndex = 0; LoopIndex < Candidates.size();
+       ++LoopIndex) {
+    const std::vector<BlockId> OriginalLoopBlocks =
+        Candidates[LoopIndex].Blocks;
+    std::set<BlockId> Absorbed;
+    if (!absorbLoopPrivateTerminalSubgraph(
+            Cfg, Preds, Dom, BlockOrder, Candidates, LoopIndex, Root->Head,
+            Absorbed)) {
+      continue;
+    }
+    std::vector<std::size_t> OuterLoops;
+    for (std::size_t OtherIndex = 0; OtherIndex < Candidates.size();
+         ++OtherIndex) {
+      if (OtherIndex == LoopIndex) {
+        continue;
+      }
+      const std::vector<BlockId> &OtherBlocks = Candidates[OtherIndex].Blocks;
+      if (OtherBlocks.size() > OriginalLoopBlocks.size() &&
+          isSubset(OriginalLoopBlocks, OtherBlocks)) {
+        OuterLoops.push_back(OtherIndex);
+      }
+    }
+    std::set<BlockId> LoopBlocks(Candidates[LoopIndex].Blocks.begin(),
+                                 Candidates[LoopIndex].Blocks.end());
+    LoopBlocks.insert(Absorbed.begin(), Absorbed.end());
+    Candidates[LoopIndex].Blocks.assign(LoopBlocks.begin(), LoopBlocks.end());
+    sortLoopBlocksById(Candidates[LoopIndex].Blocks, BlockOrder);
+    for (std::size_t OuterIndex : OuterLoops) {
+      std::set<BlockId> OuterBlocks(Candidates[OuterIndex].Blocks.begin(),
+                                    Candidates[OuterIndex].Blocks.end());
+      OuterBlocks.insert(Absorbed.begin(), Absorbed.end());
+      Candidates[OuterIndex].Blocks.assign(OuterBlocks.begin(),
+                                           OuterBlocks.end());
+      sortLoopBlocksById(Candidates[OuterIndex].Blocks, BlockOrder);
+    }
+  }
   std::map<RegionId, std::vector<BlockId>> RegionBlocks;
   std::vector<RegionId> LoopRegionIds;
   RegionBlocks[RootId] = Root->Blocks;

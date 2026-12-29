@@ -2102,3 +2102,298 @@ void testCollapsePreservesReturnTailAfterVirtualizedBranchEdge() {
   assert(!treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::If, 0));
   assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Return) == 2);
 }
+
+void testVirtualizeEdgeClearsSourceExternalSuccs() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 3}));
+  Cfg.addBlock(branchBlock(1, {2, 3}));
+  Cfg.addBlock(block(2, {1}));
+  CFGBlock Exit = block(3, {});
+  Exit.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  RegionId LoopId = InvalidRegionId;
+  for (const Region &R : Regions.regions()) {
+    if (R.Kind == RegionKind::NaturalLoop && R.Head == 1) {
+      LoopId = R.Id;
+      break;
+    }
+  }
+  assert(LoopId != InvalidRegionId);
+  OverlayManager Manager(std::move(Regions), Cfg);
+  RegionOverlay *LoopOverlay = Manager.getRegion(LoopId);
+  assert(LoopOverlay != nullptr && LoopOverlay->region() != nullptr);
+  const Region &Loop = *LoopOverlay->region();
+
+  MutableRegionGraph Graph = MutableRegionGraph::build(Cfg, *LoopOverlay);
+  GraphNodeId From = Graph.getNodeForBlock(1);
+  GraphNodeId To = Graph.getNodeForBlock(3);
+  assert(From != InvalidGraphNodeId && To != InvalidGraphNodeId);
+  const MutableRegionNode *SourceBefore = Graph.getNode(From);
+  assert(SourceBefore != nullptr);
+  assert(SourceBefore->hasExternalSuccessor(3));
+  assert(Graph.hasEdge(From, To));
+
+  StructuredTree Tree;
+  HintStructurer Structurer(From, To);
+  assert(Structurer.virtualizeOneEdge(Cfg, Loop, Graph, Tree));
+  const MutableRegionNode *SourceAfter = Graph.getNode(From);
+  assert(SourceAfter != nullptr);
+  assert(!SourceAfter->hasExternalSuccessor(3));
+  assert(!Graph.hasEdge(From, To));
+  assert(Graph.virtualEdges().size() == 1);
+}
+
+namespace {
+class StaleTailFallbackStructurer : public PhoenixStructurer {
+public:
+  NodeId PrebuiltRoot = InvalidNodeId;
+
+protected:
+  bool analyzeAcyclic(const StructuredCFG &Cfg, const RegionTree &Regions,
+                      const Region &R, MutableRegionGraph &Graph,
+                      StructuredTree &Tree,
+                      RegionOverlay *Overlay = nullptr) const override {
+    (void)Cfg;
+    (void)Regions;
+    (void)R;
+    (void)Overlay;
+    if (!Seeded && PrebuiltRoot != InvalidNodeId) {
+      Seeded = true;
+      GraphNodeId Id1 = Graph.getNodeForBlock(1);
+      GraphNodeId Id2 = Graph.getNodeForBlock(2);
+      assert(Id1 != InvalidGraphNodeId && Id2 != InvalidGraphNodeId);
+      GraphNodeId Merged = Graph.collapseNodes({Id1, Id2}, 1, PrebuiltRoot);
+      MutableRegionNode *Node = Graph.getNode(Merged);
+      assert(Node != nullptr);
+      // Simulate a collapsed node whose TailBlock still points at an older
+      // branch block already rendered in PrebuiltRoot while the real tail
+      // block (2) has an unrendered Branch.
+      Node->TailBlock = 1;
+    }
+    (void)Tree;
+    return false;
+  }
+
+  bool lastResortRefinement(const StructuredCFG &Cfg, const Region &R,
+                            MutableRegionGraph &Graph, StructuredTree &Tree,
+                            RegionOverlay *Overlay = nullptr) const override {
+    (void)Cfg;
+    (void)R;
+    (void)Graph;
+    (void)Tree;
+    (void)Overlay;
+    // Exercise appendFallbackNode's stale TailBlock handling directly rather
+    // than letting last-resort edge virtualization rewrite the source first.
+    return false;
+  }
+
+private:
+  mutable bool Seeded = false;
+};
+} // namespace
+
+void testFallbackRendersBranchForStaleTailBlock() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(1, {2}));
+  Cfg.addBlock(branchBlock(2, {3, 4}));
+  CFGBlock Return3 = block(3, {});
+  Return3.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return3));
+  CFGBlock Return4 = block(4, {});
+  Return4.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return4));
+
+  Region Root;
+  Root.Kind = RegionKind::Root;
+  Root.Head = 1;
+  Root.Blocks = {1, 2, 3, 4};
+
+  StructuredTree Tree;
+  StructuredNode ExistingIf;
+  ExistingIf.Kind = StructuredNodeKind::If;
+  ExistingIf.Block = 1;
+  NodeId ExistingIfId = Tree.addNode(std::move(ExistingIf));
+  StructuredNode Prebuilt;
+  Prebuilt.Kind = StructuredNodeKind::Sequence;
+  Prebuilt.Children.push_back(ExistingIfId);
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Prebuilt));
+
+  StaleTailFallbackStructurer Structurer;
+  Structurer.PrebuiltRoot = PrebuiltRoot;
+  NodeId RootId = Structurer.structureRegion(Cfg, Root, Tree);
+  assert(RootId != InvalidNodeId);
+  // The fallback must render the real tail block's Branch as an If instead of
+  // treating the stale already-rendered tail as sufficient and appending only
+  // bare control transfers.
+  assert(treeContainsBlockKind(Tree, RootId, StructuredNodeKind::If, 2));
+}
+
+void testNaturalLoopExternalBranchConditionsStayRendered() {
+  // Natural loop with a chain of conditional revert guards whose shared
+  // Unreachable terminals have an outside predecessor (entry block 0), so
+  // H1-a cannot absorb them.  The loop head carries a statement and its
+  // non-terminal external exit 80 has only a loop predecessor, which forces
+  // lastResort edge virtualization instead of a direct while reduction.
+  StructuredCFG Cfg;
+  Cfg.addBlock(switchBlock(0, {1, 3, 5, 7, 81, 82}));
+  CFGBlock Head = branchBlock(1, {2, 80});
+  Head.Statements.push_back({1});
+  Cfg.addBlock(std::move(Head));
+  Cfg.addBlock(branchBlock(2, {3, 4}));
+  CFGBlock Revert3 = block(3, {});
+  Revert3.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert3));
+  Cfg.addBlock(branchBlock(4, {5, 6}));
+  CFGBlock Revert5 = block(5, {});
+  Revert5.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert5));
+  Cfg.addBlock(branchBlock(6, {7, 8}));
+  CFGBlock Revert7 = block(7, {});
+  Revert7.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert7));
+  Cfg.addBlock(block(8, {1}));
+  Cfg.addBlock(branchBlock(80, {81, 82}));
+  CFGBlock Exit81 = block(81, {});
+  Exit81.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit81));
+  CFGBlock Exit82 = block(82, {});
+  Exit82.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit82));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::If, 2));
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::If, 4));
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::If, 6));
+}
+
+void testNaturalLoopFallbackKeepsPrivateTerminalMembersReachable() {
+  // Natural loop with a getopt-like head branch, a range-check branch and a
+  // switch, plus two loop-private Unreachable terminal members absorbed by
+  // H1-a: block 5 has a single predecessor (switch case) and block 17 has
+  // multiple predecessors (the range-check branch and the switch default).
+  // The loop cannot be reduced to a single loop node because of the switch,
+  // so it exercises the PhoenixStructurer fallback assembly.
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1}));
+  CFGBlock Head1 = branchBlock(1, {18, 2});
+  Head1.Statements.push_back({1});
+  Cfg.addBlock(std::move(Head1));
+  Cfg.addBlock(branchBlock(2, {17, 3}));
+  Cfg.addBlock(switchBlock(3, {17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6,
+                               5, 4}));
+  Cfg.addBlock(block(4, {1}));
+  CFGBlock Terminal5 = block(5, {});
+  Terminal5.Terminator = TerminatorKind::Unreachable;
+  Terminal5.Statements.push_back({2});
+  Cfg.addBlock(std::move(Terminal5));
+  for (BlockId Id = 6; Id <= 16; ++Id) {
+    Cfg.addBlock(block(Id, {1}));
+  }
+  CFGBlock Terminal17 = block(17, {});
+  Terminal17.Terminator = TerminatorKind::Unreachable;
+  Terminal17.Statements.push_back({3});
+  Cfg.addBlock(std::move(Terminal17));
+  Cfg.addBlock(branchBlock(18, {19, 20}));
+  // Use a multi-block follow region so block 18 is represented as a separate
+  // acyclic follow region (as in fortune's main path) while the loop region
+  // still contains the switch and H1-a-absorbed private terminals.
+  Cfg.addBlock(block(19, {21}));
+  CFGBlock Return20 = block(20, {});
+  Return20.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return20));
+  for (BlockId Id = 21; Id < 40; ++Id) {
+    Cfg.addBlock(block(Id, {Id + 1}));
+  }
+  CFGBlock Return40 = block(40, {});
+  Return40.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return40));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  // The loop-exit guard on block 1 and the range-check guard on block 2 must
+  // both keep their condition, and the switch must remain structured.
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::If, 1));
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::If, 2));
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::Switch,
+                               3));
+  // The external follow block must be rendered and the loop exit must target
+  // it rather than dropping the conditional branch.
+  assert(treeBlockCount(Tree, Tree.root(), 18) == 1);
+  assert(treeContainsGotoTarget(Tree, Tree.root(), 18));
+  // Loop-private terminal members absorbed by H1-a must be rendered exactly
+  // once (inside the loop's labelled terminal sections), not duplicated or
+  // hoisted unconditionally between the loop and the external follow block.
+  assert(treeBlockCount(Tree, Tree.root(), 5) == 1);
+  assert(treeBlockCount(Tree, Tree.root(), 17) == 1);
+}
+
+void testCritical1EarlyRevertLoopPreservesReturn() {
+  // Critical 1 reproduction: if (a == 0) { while (b == 0) { ... } return 7; }
+  // with loop-private Unreachable revert guards.  The absorbed terminal leaves
+  // must stay inside the loop body and must not become the collapsed loop
+  // node's TailBlock or emit an extra unconditional Unreachable after the
+  // loop, which used to hide the normal `return 7` exit.
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 7}));
+  Cfg.addBlock(branchBlock(1, {2, 7}));
+  Cfg.addBlock(branchBlock(2, {3, 8}));
+  Cfg.addBlock(branchBlock(3, {4, 9}));
+  Cfg.addBlock(block(4, {1}));
+  CFGBlock Exit7 = block(7, {});
+  Exit7.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit7));
+  CFGBlock Revert8 = block(8, {});
+  Revert8.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert8));
+  CFGBlock Revert9 = block(9, {});
+  Revert9.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert9));
+
+  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  assert(Tree.root() != InvalidNodeId);
+  assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::While,
+                               1));
+  assert(treeBlockCount(Tree, Tree.root(), 7) == 1);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Unreachable) ==
+         2);
+  assert(treeKindCount(Tree, Tree.root(), StructuredNodeKind::Return) == 1);
+}
+
+void testFallbackRendersSwitchForStaleTailBlock() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(1, {2}));
+  Cfg.addBlock(switchBlock(2, {3, 4}));
+  CFGBlock Return3 = block(3, {});
+  Return3.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return3));
+  CFGBlock Return4 = block(4, {});
+  Return4.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return4));
+
+  Region Root;
+  Root.Kind = RegionKind::Root;
+  Root.Head = 1;
+  Root.Blocks = {1, 2, 3, 4};
+
+  StructuredTree Tree;
+  StructuredNode ExistingIf;
+  ExistingIf.Kind = StructuredNodeKind::If;
+  ExistingIf.Block = 1;
+  NodeId ExistingIfId = Tree.addNode(std::move(ExistingIf));
+  StructuredNode Prebuilt;
+  Prebuilt.Kind = StructuredNodeKind::Sequence;
+  Prebuilt.Children.push_back(ExistingIfId);
+  NodeId PrebuiltRoot = Tree.addNode(std::move(Prebuilt));
+
+  StaleTailFallbackStructurer Structurer;
+  Structurer.PrebuiltRoot = PrebuiltRoot;
+  NodeId RootId = Structurer.structureRegion(Cfg, Root, Tree);
+  assert(RootId != InvalidNodeId);
+  // The stale TailBlock correction must also recognize the real Switch tail
+  // and emit the Switch even though the prebuilt root already renders control
+  // at the stale tail block.
+  assert(treeContainsBlockKind(Tree, RootId, StructuredNodeKind::Switch, 2));
+}

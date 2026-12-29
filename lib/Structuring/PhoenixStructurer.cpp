@@ -266,7 +266,8 @@ GraphNodeId collapseNodesAndSyncOverlay(const StructuredCFG &Cfg,
                                         bool SelfLoop = true,
                                         bool DropRefinementMarks = false,
                                         std::optional<OverlayNodeKey>
-                                            AbsorbedSuccessor = std::nullopt);
+                                            AbsorbedSuccessor = std::nullopt,
+                                        BlockId PreferredTail = InvalidBlockId);
 
 bool foldTrailingContinueBreakIfToDoWhile(StructuredNode &LoopNode,
                                           StructuredTree &Tree) {
@@ -388,6 +389,18 @@ NodeId buildLinearNode(const StructuredCFG &Cfg,
     appendBlockLabel(Block, Sequence, Tree);
     appendBlockBody(Cfg, Block, Sequence, Tree);
   }
+  if (!Blocks.empty()) {
+    const CFGBlock *Tail = Cfg.getBlock(Blocks.back());
+    if (Tail != nullptr &&
+        (Tail->Terminator == TerminatorKind::Return ||
+         Tail->Terminator == TerminatorKind::Unreachable)) {
+      StructuredNode Terminal;
+      Terminal.Kind = Tail->Terminator == TerminatorKind::Return
+                          ? StructuredNodeKind::Return
+                          : StructuredNodeKind::Unreachable;
+      Sequence.Children.push_back(Tree.addNode(std::move(Terminal)));
+    }
+  }
   return Tree.addNode(std::move(Sequence));
 }
 
@@ -400,6 +413,23 @@ void appendRegionNode(const StructuredCFG &Cfg, const MutableRegionNode &Node,
   for (BlockId Block : Node.Blocks) {
     appendBlockLabel(Block, Sequence, Tree);
     appendBlockBody(Cfg, Block, Sequence, Tree);
+  }
+  BlockId TailBlock = Node.TailBlock;
+  bool TailInBlocks =
+      std::find(Node.Blocks.begin(), Node.Blocks.end(), TailBlock) !=
+      Node.Blocks.end();
+  if (TailBlock == InvalidBlockId || !TailInBlocks) {
+    TailBlock = Node.Blocks.empty() ? InvalidBlockId : Node.Blocks.back();
+  }
+  const CFGBlock *Tail = Cfg.getBlock(TailBlock);
+  if (Tail != nullptr &&
+      (Tail->Terminator == TerminatorKind::Return ||
+       Tail->Terminator == TerminatorKind::Unreachable)) {
+    StructuredNode Terminal;
+    Terminal.Kind = Tail->Terminator == TerminatorKind::Return
+                        ? StructuredNodeKind::Return
+                        : StructuredNodeKind::Unreachable;
+    Sequence.Children.push_back(Tree.addNode(std::move(Terminal)));
   }
 }
 
@@ -455,7 +485,60 @@ bool isSequenceContinuation(const StructuredCFG &Cfg, GraphNodeId FromId,
     return true;
   }
   const MutableRegionNode *From = Graph.getNode(FromId);
-  return From != nullptr && From->Succs.size() == 1 && From->Succs[0] == ToId;
+  if (From == nullptr || From->Succs.size() != 1 || From->Succs[0] != ToId) {
+    return false;
+  }
+  // Nodes produced by reduceIfOnce's terminal-arm schemas carry a
+  // StructuredRoot that already renders their branch.  A raw CFG branch or
+  // switch whose other successor is an external target (for example a loop
+  // exit represented by a placeholder that is currently outside the graph)
+  // must not be flattened into a straight-line sequence, otherwise its
+  // condition is silently dropped.
+  if (From->StructuredRoot != InvalidNodeId) {
+    return true;
+  }
+  const MutableRegionNode *To = Graph.getNode(ToId);
+  for (BlockId FromBlockId : From->Blocks) {
+    const CFGBlock *Block = Cfg.getBlock(FromBlockId);
+    if (Block == nullptr ||
+        (Block->Terminator != TerminatorKind::Branch &&
+         Block->Terminator != TerminatorKind::Switch) ||
+        Block->Successors.size() <= 1) {
+      continue;
+    }
+    for (BlockId Succ : Block->Successors) {
+      bool InTo = To != nullptr &&
+                  std::find(To->Blocks.begin(), To->Blocks.end(), Succ) !=
+                      To->Blocks.end();
+      bool InFrom =
+          std::find(From->Blocks.begin(), From->Blocks.end(), Succ) !=
+          From->Blocks.end();
+      // Raw CFG nodes (StructuredRoot == InvalidNodeId) do not render branch
+      // conditions in buildSequenceNode.  ExternalSuccs only records graph
+      // connectivity, not a rendered condition, so it must not excuse a
+      // missing successor here.  A truly virtualized edge is different: it is
+      // rendered explicitly by the virtual-edge source builder.
+      if (InTo || InFrom) {
+        continue;
+      }
+      bool ViaVirtualEdge = false;
+      for (const VirtualEdge &Edge : Graph.virtualEdges()) {
+        if (Edge.ToBlock != Succ) {
+          continue;
+        }
+        if (Edge.From == FromId ||
+            std::find(From->Blocks.begin(), From->Blocks.end(),
+                      Edge.FromBlock) != From->Blocks.end()) {
+          ViaVirtualEdge = true;
+          break;
+        }
+      }
+      if (!ViaVirtualEdge) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 bool containsBlock(const std::vector<BlockId> &Blocks, BlockId Id) {
@@ -564,8 +647,18 @@ bool reduceSequenceOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     std::vector<BlockId> Blocks = From->Blocks;
     Blocks.insert(Blocks.end(), To->Blocks.begin(), To->Blocks.end());
     NodeId Root = buildSequenceNode(Cfg, {From, To}, Tree);
-    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, {FromId, ToId},
-                                From->Block, Root);
+    BlockId SequenceTail = To->TailBlock;
+    if (SequenceTail == InvalidBlockId && !To->Blocks.empty()) {
+      SequenceTail = To->Blocks.back();
+    }
+    GraphNodeId Merged = collapseNodesAndSyncOverlay(
+        Cfg, Graph, Overlay, {FromId, ToId}, From->Block, Root);
+    if (MutableRegionNode *MergedNode = Graph.getNode(Merged)) {
+      if (SequenceTail != InvalidBlockId &&
+          containsBlock(MergedNode->Blocks, SequenceTail)) {
+        MergedNode->TailBlock = SequenceTail;
+      }
+    }
     return true;
   }
   return false;
@@ -1862,7 +1955,8 @@ GraphNodeId collapseNodesAndSyncOverlay(const StructuredCFG &Cfg,
                                         bool SelfLoop,
                                         bool DropRefinementMarks,
                                         std::optional<OverlayNodeKey>
-                                            AbsorbedSuccessor) {
+                                            AbsorbedSuccessor,
+                                        BlockId PreferredTail) {
   std::vector<OverlayNodeKey> SourceNodes =
       Overlay == nullptr ? std::vector<OverlayNodeKey>{}
                          : collectSourceNodesForCollapse(Graph, Members);
@@ -1912,21 +2006,56 @@ GraphNodeId collapseNodesAndSyncOverlay(const StructuredCFG &Cfg,
         }
         return false;
       };
-      auto IsValidTail = [&](BlockId Block) {
+      // A collapsed loop (or any node that still has live outgoing edges) must
+      // never use an absorbed terminal leaf as its TailBlock.  Those leaves
+      // were already rendered inside the structured body; selecting one makes
+      // appendFallbackNode emit a duplicate Return/Unreachable after the loop.
+      const bool IsLoopFold = PreferredTail != InvalidBlockId;
+      const bool HasRealOutgoing =
+          !CollapsedNode->Succs.empty() || !ActiveOutgoingTargets.empty();
+      const bool DisallowTerminalTail = IsLoopFold || HasRealOutgoing;
+      auto IsUsableTail = [&](BlockId Block) {
         if (Block == InvalidBlockId || BlockSet.count(Block) == 0) {
           return false;
         }
-        return IsTerminalBlock(Block) || MatchesActiveOutgoingTarget(Block);
+        return !(DisallowTerminalTail && IsTerminalBlock(Block));
       };
-      if (!CollapsedNode->Blocks.empty() &&
-          !IsValidTail(CollapsedNode->TailBlock)) {
+      // Prefer a block that actually drives a still-live outgoing edge of the
+      // collapsed node, then the loop's Latch/Head, and only then any other
+      // non-terminal block.  Never pick an absorbed terminal leaf for a loop
+      // fold or a node with real outgoing edges.
+      BlockId OutgoingTail = InvalidBlockId;
+      if (MatchesActiveOutgoingTarget(CollapsedNode->TailBlock) &&
+          IsUsableTail(CollapsedNode->TailBlock)) {
+        OutgoingTail = CollapsedNode->TailBlock;
+      }
+      if (OutgoingTail == InvalidBlockId) {
         for (auto It = CollapsedNode->Blocks.rbegin();
              It != CollapsedNode->Blocks.rend(); ++It) {
-          if (IsValidTail(*It)) {
-            CollapsedNode->TailBlock = *It;
+          if (MatchesActiveOutgoingTarget(*It) && IsUsableTail(*It)) {
+            OutgoingTail = *It;
             break;
           }
         }
+      }
+      BlockId NewTail = InvalidBlockId;
+      if (OutgoingTail != InvalidBlockId) {
+        NewTail = OutgoingTail;
+      } else if (IsLoopFold && IsUsableTail(PreferredTail)) {
+        NewTail = PreferredTail;
+      } else if (IsUsableTail(CollapsedNode->TailBlock)) {
+        NewTail = CollapsedNode->TailBlock;
+      } else if (!CollapsedNode->Blocks.empty()) {
+        for (auto It = CollapsedNode->Blocks.rbegin();
+             It != CollapsedNode->Blocks.rend(); ++It) {
+          if (IsUsableTail(*It)) {
+            NewTail = *It;
+            break;
+          }
+        }
+      }
+      if (NewTail != InvalidBlockId) {
+        CollapsedNode->TailBlock = NewTail;
       }
     }
   }
@@ -2011,6 +2140,20 @@ VirtualEdgeKind classifyNaturalLoopExit(const StructuredCFG &Cfg,
 bool hasSuccessorTarget(const CFGBlock &Block, BlockId Target) {
   return std::find(Block.Successors.begin(), Block.Successors.end(), Target) !=
          Block.Successors.end();
+}
+
+bool blockTargetsBlock(const CFGBlock &Block, BlockId Target) {
+  if (hasSuccessorTarget(Block, Target)) {
+    return true;
+  }
+  if (Block.Terminator == TerminatorKind::Switch) {
+    for (const SwitchCase &Case : Block.Cases) {
+      if (Case.Target == Target) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 bool nodeHasSuccessorTarget(const StructuredCFG &Cfg,
@@ -2364,7 +2507,22 @@ NodeId buildVirtualizedSource(const StructuredCFG &Cfg,
     return InvalidNodeId;
   }
 
-  const CFGBlock *Tail = Cfg.getBlock(Source.TailBlock);
+  BlockId TailBlock = Source.TailBlock;
+  if (TailBlock == InvalidBlockId || !containsBlock(Source.Blocks, TailBlock)) {
+    TailBlock = Source.Blocks.back();
+  }
+  const CFGBlock *Tail = Cfg.getBlock(TailBlock);
+  if (Tail != nullptr && TailBlock != Source.Blocks.back()) {
+    const CFGBlock *LastTail = Cfg.getBlock(Source.Blocks.back());
+    // Match Switch case targets as well as Branch Successors here so a stale
+    // TailBlock on a collapsed source cannot hide the real Switch tail that
+    // owns the virtualized edge.
+    if (LastTail != nullptr && blockTargetsBlock(*LastTail, Edge.ToBlock) &&
+        !blockTargetsBlock(*Tail, Edge.ToBlock)) {
+      TailBlock = Source.Blocks.back();
+      Tail = LastTail;
+    }
+  }
   if (Tail == nullptr) {
     return InvalidNodeId;
   }
@@ -2412,6 +2570,21 @@ void detachOverlayVirtualEdge(RegionOverlay *Overlay,
   }
 }
 
+void eraseExternalSuccBlock(MutableRegionGraph &Graph, GraphNodeId NodeId,
+                            BlockId Target) {
+  if (Target == InvalidBlockId) {
+    return;
+  }
+  MutableRegionNode *Node = Graph.getNode(NodeId);
+  if (Node == nullptr) {
+    return;
+  }
+  Node->ExternalSuccs.erase(
+      std::remove(Node->ExternalSuccs.begin(), Node->ExternalSuccs.end(),
+                  Target),
+      Node->ExternalSuccs.end());
+}
+
 void markOverlayRefinementEdge(RegionOverlay *Overlay,
                                const std::vector<OverlayNodeKey> &FromNodes,
                                const std::vector<OverlayNodeKey> &ToNodes) {
@@ -2437,6 +2610,16 @@ bool installVirtualizedEdge(const StructuredCFG &Cfg, const Region &R,
 
   const MutableRegionNode *Source = Graph.getNode(Edge.From);
   const MutableRegionNode *Target = Graph.getNode(Edge.To);
+  std::vector<BlockId> VirtualizedTargets;
+  if (Edge.ToBlock != InvalidBlockId) {
+    VirtualizedTargets.push_back(Edge.ToBlock);
+  }
+  if (Target != nullptr && !Target->Blocks.empty() &&
+      Target->Blocks.front() != InvalidBlockId &&
+      std::find(VirtualizedTargets.begin(), VirtualizedTargets.end(),
+                Target->Blocks.front()) == VirtualizedTargets.end()) {
+    VirtualizedTargets.push_back(Target->Blocks.front());
+  }
   std::vector<OverlayNodeKey> FromNodes =
       overlayNodesForGraphNode(Source, Edge.FromBlock);
   std::vector<OverlayNodeKey> ToNodes =
@@ -2460,6 +2643,9 @@ bool installVirtualizedEdge(const StructuredCFG &Cfg, const Region &R,
   // replacement inherit only the remaining real outgoing edges while the
   // rewritten tree keeps the virtualized control transfer explicitly.
   Graph.virtualizeEdge(Edge.From, Edge.To, Edge.Kind);
+  for (BlockId TargetBlock : VirtualizedTargets) {
+    eraseExternalSuccBlock(Graph, Edge.From, TargetBlock);
+  }
   detachOverlayVirtualEdge(Overlay, FromNodes, ToNodes);
 
   if (Overlay != nullptr && Replacement != InvalidNodeId &&
@@ -2526,6 +2712,7 @@ bool rewriteLoopSuccessorExits(const StructuredCFG &Cfg,
             SourceId,
             {OverlayNodeKey::structured(Replacement, Overlay->id())});
         Graph.virtualizeEdge(SourceId, SuccId, VirtualEdgeKind::Break);
+        eraseExternalSuccBlock(Graph, SourceId, FollowBlock);
         detachOverlayVirtualEdge(Overlay, FromNodes, ToNodes);
       }
       Changed = true;
@@ -2762,7 +2949,8 @@ void appendFallbackNode(const StructuredCFG &Cfg,
                         StructuredTree &Tree,
                         bool SuppressTailBranch = false) {
   BlockId TailBlock = Node.TailBlock;
-  if (TailBlock == InvalidBlockId && !Node.Blocks.empty()) {
+  if ((TailBlock == InvalidBlockId || !containsBlock(Node.Blocks, TailBlock)) &&
+      !Node.Blocks.empty()) {
     TailBlock = Node.Blocks.back();
   }
   auto TargetBlockOf = [&](GraphNodeId Id) -> BlockId {
@@ -2799,36 +2987,50 @@ void appendFallbackNode(const StructuredCFG &Cfg,
   };
   if (Node.StructuredRoot != InvalidNodeId) {
     Root.Children.push_back(Node.StructuredRoot);
+    if (!Node.Blocks.empty() && TailBlock != Node.Blocks.back()) {
+      const CFGBlock *LastTail = Cfg.getBlock(Node.Blocks.back());
+      if (LastTail != nullptr &&
+          (LastTail->Terminator == TerminatorKind::Branch ||
+           LastTail->Terminator == TerminatorKind::Switch) &&
+          !nodeTreeRendersBranchAt(Tree, Node.StructuredRoot, LastTail->Id) &&
+          !nodeTreeContainsControlAtBlock(Tree, Node.StructuredRoot,
+                                          LastTail->Id)) {
+        TailBlock = Node.Blocks.back();
+      }
+    }
     const CFGBlock *Tail = Cfg.getBlock(TailBlock);
     if (Node.Blocks.empty() || Tail == nullptr || SuppressTailBranch) {
       return;
     }
     bool TailRendered =
         nodeTreeRendersBranchAt(Tree, Node.StructuredRoot, Tail->Id);
-    bool HasUnrendered = false;
-    for (GraphNodeId SuccId : Node.Succs) {
-      BlockId Target = TargetBlockOf(SuccId);
-      if (Target != InvalidBlockId && hasSuccessorTarget(*Tail, Target) &&
-          !RendersTarget(Target)) {
-        HasUnrendered = true;
-        break;
-      }
+    bool TailControlRendered =
+        nodeTreeContainsControlAtBlock(Tree, Node.StructuredRoot, Tail->Id);
+    if ((Tail->Terminator == TerminatorKind::Return ||
+         Tail->Terminator == TerminatorKind::Unreachable) &&
+        nodeTreeContainsBlock(Tree, Node.StructuredRoot, Tail->Id)) {
+      // The terminal block was already rendered as part of the structured root
+      // (for example inside a While/DoWhile/InfiniteLoop/If body).  Emitting
+      // another BlockId-less Return/Unreachable would add an unconditional
+      // terminal after the root and hide the real continuation.
+      AppendUnrendered();
+      return;
     }
-    for (const VirtualEdge &Edge : VirtualEdges) {
-      if (!HasUnrendered && hasSuccessorTarget(*Tail, Edge.ToBlock) &&
-          !RendersTarget(Edge.ToBlock)) {
-        HasUnrendered = true;
-      }
-    }
-    if (!(Tail->Terminator == TerminatorKind::Branch &&
-          Tail->Successors.size() == 2 && !TailRendered && HasUnrendered)) {
-      if (TailRendered ||
-          nodeTreeContainsControlAtBlock(Tree, Node.StructuredRoot, Tail->Id) ||
-          endsWithUnconditionalRenderedTransfer(Tree, Node.StructuredRoot) ||
-          (Tail->Terminator == TerminatorKind::Branch && !HasUnrendered)) {
+    if (Tail->Terminator == TerminatorKind::Branch ||
+        Tail->Terminator == TerminatorKind::Switch) {
+      // Never silently drop a branch tail's condition: AppendUnrendered is
+      // only allowed when the structured root already rendered control at this
+      // exact tail block.  Otherwise fall through to the switch below and
+      // emit the If/Switch normally.
+      if (TailRendered || TailControlRendered) {
         AppendUnrendered();
         return;
       }
+    } else if (TailRendered || TailControlRendered ||
+               endsWithUnconditionalRenderedTransfer(Tree,
+                                                     Node.StructuredRoot)) {
+      AppendUnrendered();
+      return;
     }
   } else {
     for (BlockId Block : Node.Blocks) {
@@ -2917,7 +3119,7 @@ void appendFallbackNode(const StructuredCFG &Cfg,
 
   for (const VirtualEdge &Edge : VirtualEdges) {
     if (shouldAppendVirtualFallbackTransfer(Cfg, Node, Edge.ToBlock) &&
-        !hasSuccessorTarget(*Tail, Edge.ToBlock)) {
+        !blockTargetsBlock(*Tail, Edge.ToBlock)) {
       appendControlTransfer(Root, Tree, Edge.ToBlock,
                             Edge.Kind == VirtualEdgeKind::Goto
                                 ? classifyNaturalLoopExit(Cfg, R, Edge.ToBlock)
@@ -2991,6 +3193,9 @@ NodeId wrapNaturalLoopFallback(const Region &R, NodeId Body,
   StructuredNode LoopNode;
   LoopNode.Kind = StructuredNodeKind::InfiniteLoop;
   LoopNode.Block = R.Head;
+  if (R.Successors.size() == 1) {
+    LoopNode.BreakTarget = R.Successors.front();
+  }
   LoopNode.Body = Body;
   return Tree.addNode(std::move(LoopNode));
 }
@@ -7293,6 +7498,26 @@ std::vector<BlockId>
 collectNaturalLoopSuccessors(const MutableRegionGraph &Graph,
                              const std::set<GraphNodeId> &Members) {
   std::vector<BlockId> Successors;
+  std::set<BlockId> MemberBlocks;
+  for (GraphNodeId Id : Members) {
+    const MutableRegionNode *Node = Graph.getNode(Id);
+    if (Node != nullptr) {
+      MemberBlocks.insert(Node->Blocks.begin(), Node->Blocks.end());
+    }
+  }
+  auto IsMemberBlock = [&](BlockId Block) {
+    return Block != InvalidBlockId && MemberBlocks.count(Block) != 0;
+  };
+  auto VirtualEdgeLeavesMembers = [&](const VirtualEdge &Edge) {
+    if (Edge.FromBlock == InvalidBlockId || Edge.ToBlock == InvalidBlockId ||
+        IsMemberBlock(Edge.ToBlock)) {
+      return false;
+    }
+    if (Members.count(Edge.From) != 0) {
+      return true;
+    }
+    return IsMemberBlock(Edge.FromBlock);
+  };
   for (GraphNodeId Id : Members) {
     const MutableRegionNode *Node = Graph.getNode(Id);
     if (Node == nullptr) {
@@ -7314,6 +7539,18 @@ collectNaturalLoopSuccessors(const MutableRegionGraph &Graph,
       }
     }
   }
+  // Virtualized exits are no longer graph edges and their stale ExternalSuccs
+  // entries are cleared when the edge is virtualized.  Keep them visible to
+  // loop-exit selection from Graph.virtualEdges(), which is the authoritative
+  // record of explicitly rendered control transfers.
+  for (const VirtualEdge &Edge : Graph.virtualEdges()) {
+    if (!VirtualEdgeLeavesMembers(Edge)) {
+      continue;
+    }
+    if (!containsBlock(Successors, Edge.ToBlock)) {
+      Successors.push_back(Edge.ToBlock);
+    }
+  }
   return Successors;
 }
 
@@ -7324,6 +7561,26 @@ BlockId chooseNaturalLoopSuccessor(const MutableRegionGraph &Graph,
     return InvalidBlockId;
   }
 
+  std::set<BlockId> MemberBlocks;
+  for (GraphNodeId Id : Members) {
+    const MutableRegionNode *Node = Graph.getNode(Id);
+    if (Node != nullptr) {
+      MemberBlocks.insert(Node->Blocks.begin(), Node->Blocks.end());
+    }
+  }
+  auto IsMemberBlock = [&](BlockId Block) {
+    return Block != InvalidBlockId && MemberBlocks.count(Block) != 0;
+  };
+  auto VirtualEdgeLeavesMembers = [&](const VirtualEdge &Edge) {
+    if (Edge.FromBlock == InvalidBlockId || Edge.ToBlock == InvalidBlockId ||
+        IsMemberBlock(Edge.ToBlock)) {
+      return false;
+    }
+    if (Members.count(Edge.From) != 0) {
+      return true;
+    }
+    return IsMemberBlock(Edge.FromBlock);
+  };
   std::map<BlockId, unsigned> EdgeCounts;
   for (BlockId Successor : Successors) {
     EdgeCounts[Successor] = 0;
@@ -7344,6 +7601,11 @@ BlockId chooseNaturalLoopSuccessor(const MutableRegionGraph &Graph,
     }
     for (BlockId Succ : Node->ExternalSuccs) {
       ++EdgeCounts[Succ];
+    }
+  }
+  for (const VirtualEdge &Edge : Graph.virtualEdges()) {
+    if (VirtualEdgeLeavesMembers(Edge)) {
+      ++EdgeCounts[Edge.ToBlock];
     }
   }
 
@@ -8091,6 +8353,121 @@ bool reduceGraphNaturalLoopOnce(const StructuredCFG &Cfg, const Region &R,
         LatchBlock = Latch->Blocks.back();
       }
     }
+    // H1-a may have absorbed loop-private terminal blocks (Unreachable /
+    // empty-Fallthrough leaves and their private prep chain) into this
+    // natural-loop region.  Those nodes are not part of the graph cycle, so
+    // collectNaturalLoopMembers leaves them outside MemberSet.  If they stay
+    // outside, their incoming edges look like loop exits, chooseNaturalLoopSuccessor
+    // can select a terminal member as the loop's follow/break target, and the
+    // terminal nodes are emitted outside the reduced loop node.  Pull the
+    // private terminal DAG into MemberSet so it is rendered inside the loop
+    // body and never mistaken for the loop exit.
+    if (R.Kind == RegionKind::NaturalLoop) {
+      auto IsContainedInRegion = [&](const MutableRegionNode &Node) {
+        if (Node.Blocks.empty()) {
+          return false;
+        }
+        for (BlockId Block : Node.Blocks) {
+          if (std::find(R.Blocks.begin(), R.Blocks.end(), Block) ==
+              R.Blocks.end()) {
+            return false;
+          }
+        }
+        return true;
+      };
+      auto IsLoopPrivateTerminalLeaf = [&](const MutableRegionNode &Node) {
+        if (!Node.Succs.empty() || !Node.ExternalSuccs.empty() ||
+            Node.Blocks.empty()) {
+          return false;
+        }
+        llvm::SmallDenseSet<BlockId> NodeBlockSet;
+        for (BlockId Id : Node.Blocks) {
+          NodeBlockSet.insert(Id);
+        }
+        for (BlockId Id : Node.Blocks) {
+          const CFGBlock *Block = Cfg.getBlock(Id);
+          if (Block == nullptr) {
+            return false;
+          }
+          // A multi-block subregion (for example a collapsed prep -> revert
+          // chain) may have internal edges.  Only blocks with no successor
+          // inside this node are leaves; those must be real CFG leaves with
+          // Unreachable/empty-Fallthrough terminators.
+          bool HasInternalSuccessor = false;
+          for (BlockId Succ : Block->Successors) {
+            if (NodeBlockSet.count(Succ) != 0) {
+              HasInternalSuccessor = true;
+              break;
+            }
+          }
+          if (HasInternalSuccessor) {
+            continue;
+          }
+          if (!Block->Successors.empty()) {
+            return false;
+          }
+          switch (Block->Terminator) {
+          case TerminatorKind::Unreachable:
+          case TerminatorKind::Fallthrough:
+            break;
+          default:
+            return false;
+          }
+        }
+        return true;
+      };
+      std::set<GraphNodeId> Candidates;
+      for (GraphNodeId Id : Graph.activeNodes()) {
+        const MutableRegionNode *Node = Graph.getNode(Id);
+        if (Node == nullptr || Node->ExternalPlaceholder ||
+            !Node->ExternalSuccs.empty() ||
+            MemberSet.count(Id) != 0 || !IsContainedInRegion(*Node)) {
+          continue;
+        }
+        Candidates.insert(Id);
+      }
+      std::set<GraphNodeId> PrivateTerminals;
+      bool Changed = true;
+      while (Changed) {
+        Changed = false;
+        for (GraphNodeId Id : Candidates) {
+          if (PrivateTerminals.count(Id) != 0) {
+            continue;
+          }
+          const MutableRegionNode *Node = Graph.getNode(Id);
+          if (Node == nullptr || !Node->ExternalSuccs.empty()) {
+            continue;
+          }
+          bool PredsOk = !Node->Preds.empty();
+          for (GraphNodeId Pred : Node->Preds) {
+            if (MemberSet.count(Pred) == 0 &&
+                PrivateTerminals.count(Pred) == 0) {
+              PredsOk = false;
+              break;
+            }
+          }
+          if (!PredsOk) {
+            continue;
+          }
+          bool SuccsOk = true;
+          if (Node->Succs.empty()) {
+            SuccsOk = IsLoopPrivateTerminalLeaf(*Node);
+          } else {
+            for (GraphNodeId Succ : Node->Succs) {
+              if (PrivateTerminals.count(Succ) == 0) {
+                SuccsOk = false;
+                break;
+              }
+            }
+          }
+          if (SuccsOk) {
+            PrivateTerminals.insert(Id);
+            Changed = true;
+          }
+        }
+      }
+      MemberSet.insert(PrivateTerminals.begin(), PrivateTerminals.end());
+    }
     if (MemberSet.size() <= 1) {
       continue;
     }
@@ -8203,10 +8580,14 @@ bool reduceGraphNaturalLoopOnce(const StructuredCFG &Cfg, const Region &R,
     } else {
       LoopNode = makeGraphInfiniteLoop(Cfg, Graph, Members, LoopRegion, Tree);
     }
-    collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, Members, LoopRegion.Head,
-                                Tree.addNode(std::move(LoopNode)),
-                                /*SelfLoop=*/true,
-                                /*DropRefinementMarks=*/true);
+    BlockId LoopTailBlock = LoopRegion.Latch != InvalidBlockId
+                                ? LoopRegion.Latch
+                                : LoopRegion.Head;
+    collapseNodesAndSyncOverlay(
+        Cfg, Graph, Overlay, Members, LoopRegion.Head,
+        Tree.addNode(std::move(LoopNode)),
+        /*SelfLoop=*/true, /*DropRefinementMarks=*/true,
+        /*AbsorbedSuccessor=*/std::nullopt, LoopTailBlock);
     return true;
   }
   return false;
