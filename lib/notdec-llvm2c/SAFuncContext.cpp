@@ -11,6 +11,8 @@
 #include <clang/AST/Type.h>
 #include <clang/Analysis/CFG.h>
 #include <clang/Basic/TokenKinds.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -146,7 +148,13 @@ void SAFuncContext::addStmt(CFGBlock &Block, clang::Stmt &Stmt,
   auto NewStmt = NewStmtR.get();
   assert(NewStmt != nullptr);
   if (auto E = llvm::dyn_cast<Expr>(NewStmt)) {
-    NewStmt = getNoCast(E);
+    // Preserve an explicit top-level `(void)` cast used to keep a side-
+    // effecting expression as a statement without triggering
+    // -Wunused-value.
+    const auto *Cast = llvm::dyn_cast<clang::CStyleCastExpr>(E);
+    if (Cast == nullptr || Cast->getCastKind() != clang::CK_ToVoid) {
+      NewStmt = getNoCast(E);
+    }
   }
 
   if (Slot) {
@@ -246,6 +254,294 @@ void SAFuncContext::setTerminator(CFGBlock &block, CFGTerminator Term,
   }
 }
 
+// Returns true when the rendered C expression contains an observable side
+// effect even though the corresponding LLVM instruction has no users and no
+// LLVM-visible side effects (for example an inlined call or a volatile access).
+static bool exprHasSideEffect(const clang::Stmt *S) {
+  if (S == nullptr) {
+    return false;
+  }
+  if (llvm::isa<clang::CallExpr>(S) || llvm::isa<clang::StmtExpr>(S) ||
+      llvm::isa<clang::VAArgExpr>(S) || llvm::isa<clang::AtomicExpr>(S)) {
+    return true;
+  }
+  if (const auto *BO = llvm::dyn_cast<clang::BinaryOperator>(S)) {
+    if (BO->isAssignmentOp()) {
+      return true;
+    }
+  }
+  if (const auto *UO = llvm::dyn_cast<clang::UnaryOperator>(S)) {
+    if (UO->isIncrementDecrementOp()) {
+      return true;
+    }
+  }
+  if (const auto *E = llvm::dyn_cast<clang::Expr>(S)) {
+    if (E->getType().isVolatileQualified()) {
+      return true;
+    }
+  }
+  if (const auto *DRE = llvm::dyn_cast<clang::DeclRefExpr>(S)) {
+    if (const auto *VD = llvm::dyn_cast<clang::VarDecl>(DRE->getDecl())) {
+      if (VD->getType().isVolatileQualified()) {
+        return true;
+      }
+    }
+  }
+  for (const clang::Stmt *Child : S->children()) {
+    if (exprHasSideEffect(Child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static const clang::Expr *stripParenAndImplicitCast(const clang::Expr *E) {
+  while (E != nullptr) {
+    if (const auto *P = llvm::dyn_cast<clang::ParenExpr>(E)) {
+      E = P->getSubExpr();
+      continue;
+    }
+    if (const auto *ICE = llvm::dyn_cast<clang::ImplicitCastExpr>(E)) {
+      E = ICE->getSubExpr();
+      continue;
+    }
+    break;
+  }
+  return E;
+}
+
+static bool isExplicitVoidCast(const clang::Stmt *S) {
+  const auto *Cast = llvm::dyn_cast_or_null<clang::CStyleCastExpr>(S);
+  return Cast != nullptr && Cast->getCastKind() == clang::CK_ToVoid;
+}
+
+static bool topLevelHasSideEffect(const clang::Expr *E) {
+  E = stripParenAndImplicitCast(E);
+  if (E == nullptr) {
+    return false;
+  }
+  // Only expressions that are valid C expression statements on their own
+  // return true here. VAArgExpr/AtomicExpr intentionally return false so the
+  // caller wraps them in `(void)(...)` to keep their side effect while
+  // silencing -Wunused-value.
+  if (llvm::isa<clang::CallExpr>(E)) {
+    return true;
+  }
+  if (const auto *BO = llvm::dyn_cast<clang::BinaryOperator>(E)) {
+    if (BO->isAssignmentOp()) {
+      return true;
+    }
+  }
+  if (const auto *UO = llvm::dyn_cast<clang::UnaryOperator>(E)) {
+    if (UO->isIncrementDecrementOp()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns true when the LLVM instruction (or an operand expression that is
+// still inlined into it rather than materialized as a local variable) has an
+// observable side effect. `Instruction::mayHaveSideEffects()` alone misses
+// volatile/atomic loads, VAArgInst and atomic operations in this LLVM build,
+// so check them explicitly. Do not descend into operands already cached in a
+// local variable or PHIs: their effects are emitted by their own statements.
+static bool llvmInstOrUnmaterializedOperandsHaveSideEffect(
+    const llvm::Instruction &Root, SAFuncContext &FCtx) {
+  llvm::SmallPtrSet<const llvm::Value *, 32> Visited;
+  llvm::SmallVector<const llvm::Value *, 32> Worklist;
+  Worklist.push_back(&Root);
+  while (!Worklist.empty()) {
+    const llvm::Value *V = Worklist.pop_back_val();
+    if (V == nullptr || !Visited.insert(V).second) {
+      continue;
+    }
+    const auto *I = llvm::dyn_cast<llvm::Instruction>(V);
+    if (I == nullptr) {
+      continue;
+    }
+    if (I->mayHaveSideEffects() || llvm::isa<llvm::VAArgInst>(I) ||
+        llvm::isa<llvm::AtomicRMWInst>(I) ||
+        llvm::isa<llvm::AtomicCmpXchgInst>(I) ||
+        llvm::isa<llvm::FenceInst>(I)) {
+      return true;
+    }
+    if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(I)) {
+      if (LI->isVolatile() || LI->isAtomic()) {
+        return true;
+      }
+    }
+    // PHIs are lowered to per-edge assignments, not inlined expressions.
+    if (llvm::isa<llvm::PHINode>(I)) {
+      continue;
+    }
+    // A value mapped to a DeclRefExpr has been materialized as a temporary
+    // local variable; its own statement already carries any side effect.
+    auto *MutableI = const_cast<llvm::Instruction *>(I);
+    if (FCtx.isExpr(MutableI)) {
+      const clang::Expr *Mapped = FCtx.getExpr(MutableI);
+      Mapped = stripParenAndImplicitCast(Mapped);
+      if (llvm::isa_and_nonnull<clang::DeclRefExpr>(Mapped)) {
+        continue;
+      }
+    }
+    for (const llvm::Use &U : I->operands()) {
+      const llvm::Value *Op = U.get();
+      if (Op == nullptr || llvm::isa<llvm::Constant>(Op) ||
+          llvm::isa<llvm::Argument>(Op) || llvm::isa<llvm::BasicBlock>(Op)) {
+        continue;
+      }
+      Worklist.push_back(Op);
+    }
+  }
+  return false;
+}
+
+// Runs after local-variable coalescing/dead-assignment cleanup. That pass can
+// replace a dead assignment `v = expr;` with `expr;`, exposing new bare
+// expression statements. Apply the same C1-6 rule to the final AST: drop pure
+// expressions, wrap side-effecting non-call/assignment/incdec expressions in
+// `(void)` so side effects stay while -Wunused-value stays quiet, and keep
+// explicit `(void)0;` marker statements intact.
+class FinalExprStmtNormalizer {
+  clang::ASTContext &Ctx;
+
+  clang::Expr *makeVoidZero() {
+    clang::Expr *Zero = clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt(32, 0, false), Ctx.IntTy, clang::SourceLocation());
+    return createCStyleCastExpr(Ctx, Ctx.VoidTy, clang::VK_PRValue,
+                                clang::CK_ToVoid, Zero);
+  }
+
+  void normalizeExprStmt(clang::Stmt *&S, bool AllowDrop) {
+    auto *E = llvm::dyn_cast_or_null<clang::Expr>(S);
+    if (E == nullptr || isExplicitVoidCast(E)) {
+      return;
+    }
+    if (!exprHasSideEffect(E)) {
+      S = AllowDrop ? nullptr : makeVoidZero();
+      return;
+    }
+    if (!topLevelHasSideEffect(E) && !E->getType()->isVoidType()) {
+      S = createCStyleCastExpr(Ctx, Ctx.VoidTy, clang::VK_PRValue,
+                               clang::CK_ToVoid, E);
+    }
+  }
+
+  void normalizeList(std::vector<clang::Stmt *> &List) {
+    std::vector<clang::Stmt *> Out;
+    Out.reserve(List.size());
+    for (clang::Stmt *S : List) {
+      if (S == nullptr) {
+        continue;
+      }
+      normalizeStmt(S);
+      normalizeExprStmt(S, /*AllowDrop=*/true);
+      if (S != nullptr) {
+        Out.push_back(S);
+      }
+    }
+    List = std::move(Out);
+  }
+
+  void normalizeBody(clang::Stmt *&Body) {
+    if (Body == nullptr) {
+      return;
+    }
+    if (llvm::isa<clang::Expr>(Body)) {
+      normalizeExprStmt(Body, /*AllowDrop=*/false);
+      return;
+    }
+    normalizeStmt(Body);
+  }
+
+  void normalizeStmt(clang::Stmt *&Stmt) {
+    if (Stmt == nullptr || llvm::isa<clang::Expr>(Stmt)) {
+      return;
+    }
+    if (auto *Compound = llvm::dyn_cast<clang::CompoundStmt>(Stmt)) {
+      std::vector<clang::Stmt *> Body(Compound->body_begin(),
+                                      Compound->body_end());
+      normalizeList(Body);
+      Stmt = clang::CompoundStmt::Create(
+          Ctx, Body, clang::FPOptionsOverride(), clang::SourceLocation(),
+          clang::SourceLocation());
+      return;
+    }
+    if (auto *If = llvm::dyn_cast<clang::IfStmt>(Stmt)) {
+      clang::Stmt *Then = If->getThen();
+      normalizeBody(Then);
+      If->setThen(Then);
+      clang::Stmt *Else = If->getElse();
+      if (Else != nullptr) {
+        normalizeBody(Else);
+        If->setElse(Else);
+      }
+      return;
+    }
+    if (auto *While = llvm::dyn_cast<clang::WhileStmt>(Stmt)) {
+      clang::Stmt *Body = While->getBody();
+      normalizeBody(Body);
+      While->setBody(Body);
+      return;
+    }
+    if (auto *Do = llvm::dyn_cast<clang::DoStmt>(Stmt)) {
+      clang::Stmt *Body = Do->getBody();
+      normalizeBody(Body);
+      Do->setBody(Body);
+      return;
+    }
+    if (auto *For = llvm::dyn_cast<clang::ForStmt>(Stmt)) {
+      clang::Stmt *Body = For->getBody();
+      normalizeBody(Body);
+      For->setBody(Body);
+      return;
+    }
+    if (auto *Switch = llvm::dyn_cast<clang::SwitchStmt>(Stmt)) {
+      clang::Stmt *Body = Switch->getBody();
+      normalizeBody(Body);
+      Switch->setBody(Body);
+      return;
+    }
+    if (auto *Case = llvm::dyn_cast<clang::CaseStmt>(Stmt)) {
+      clang::Stmt *Sub = Case->getSubStmt();
+      normalizeBody(Sub);
+      if (Sub != nullptr) {
+        Case->setSubStmt(Sub);
+      }
+      return;
+    }
+    if (auto *Default = llvm::dyn_cast<clang::DefaultStmt>(Stmt)) {
+      clang::Stmt *Sub = Default->getSubStmt();
+      normalizeBody(Sub);
+      if (Sub != nullptr) {
+        Default->setSubStmt(Sub);
+      }
+      return;
+    }
+    if (auto *Label = llvm::dyn_cast<clang::LabelStmt>(Stmt)) {
+      clang::Stmt *Sub = Label->getSubStmt();
+      normalizeBody(Sub);
+      if (Sub != nullptr) {
+        Label->setSubStmt(Sub);
+      }
+      return;
+    }
+  }
+
+public:
+  explicit FinalExprStmtNormalizer(clang::ASTContext &Ctx) : Ctx(Ctx) {}
+
+  void run(clang::FunctionDecl *FD) {
+    if (FD == nullptr || FD->getBody() == nullptr) {
+      return;
+    }
+    clang::Stmt *Body = FD->getBody();
+    normalizeBody(Body);
+    FD->setBody(Body);
+  }
+};
+
 void SAFuncContext::addExprOrStmt(llvm::Value &V, clang::Stmt &Stmt,
                                   CFGBlock &Block, QualType Ty) {
   // non-instruction or expr-like instruction.
@@ -255,6 +551,34 @@ void SAFuncContext::addExprOrStmt(llvm::Value &V, clang::Stmt &Stmt,
   }
   auto &I = llvm::cast<llvm::Instruction>(V);
   if (V.getNumUses() == 0) {
+    const bool LLVMInstSideEffect =
+        llvmInstOrUnmaterializedOperandsHaveSideEffect(I, *this);
+    // A dead pure expression (plain load, arithmetic, ...) would render as a
+    // bare expression statement and trigger -Wunused-value; drop it. Side
+    // effects hidden inside an inlined CallExpr / assignment / volatile or
+    // atomic access / va_arg / atomic operation in the unmaterialized operand
+    // stack must be preserved instead.
+    if (!LLVMInstSideEffect && !I.mayHaveSideEffects() &&
+        llvm::isa<clang::Expr>(&Stmt) && !exprHasSideEffect(&Stmt)) {
+      return;
+    }
+    if (auto *E = llvm::dyn_cast<clang::Expr>(&Stmt)) {
+      // CallExpr / assignment / increment-decrement are valid C expression
+      // statements by themselves. Everything else that must be preserved
+      // (inlined arithmetic with a call, a dereference of a volatile/atomic
+      // load, or a top-level VAArgExpr/AtomicExpr) is wrapped in `(void)(...)`
+      // so it does not introduce -Wunused-value. Generated `v = *p;`
+      // assignments from cacheExpr are assignments and stay unwrapped.
+      if ((LLVMInstSideEffect || exprHasSideEffect(E)) &&
+          !topLevelHasSideEffect(E) &&
+          !E->getType()->isVoidType()) {
+        clang::Expr *Cast = createCStyleCastExpr(
+            getASTContext(), getASTContext().VoidTy, clang::VK_PRValue,
+            clang::CK_ToVoid, E);
+        addStmt(Block, *Cast, I);
+        return;
+      }
+    }
     // Treat as stmt
     addStmt(Block, Stmt, I);
     return;
@@ -474,6 +798,8 @@ void SAFuncContext::run() {
       }
     }
     coalesceLocalVariables(getASTContext(), FD, CoalescingOpts);
+    FinalExprStmtNormalizer FinalNormalizer(getASTContext());
+    FinalNormalizer.run(FD);
   }
   TUD->addDecl(FD);
 }

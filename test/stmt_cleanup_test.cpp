@@ -93,6 +93,19 @@ bool clangSyntaxOk(const std::string &Path, const char *Label) {
   return Rc == 0;
 }
 
+bool clangSyntaxOkWithFlags(const std::string &Path, const char *Label,
+                            const std::string &Flags) {
+  std::string Cmd = std::string(ClangPath) + " -fsyntax-only -x c " + Flags +
+                    " " + Path;
+  int Rc = std::system(Cmd.c_str());
+  if (Rc != 0) {
+    llvm::errs() << "FAIL: " << Label
+                 << ": clang -fsyntax-only failed (flags=" << Flags
+                 << ", rc=" << Rc << ")\n";
+  }
+  return Rc == 0;
+}
+
 std::unique_ptr<llvm::Module> makeModule(llvm::LLVMContext &Ctx) {
   auto M = std::make_unique<llvm::Module>("stmt-cleanup", Ctx);
   M->setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
@@ -702,6 +715,26 @@ bool astStmtListSyntaxOk(AstCleanupFixture &F,
                                        "int c, int a, int b", Label);
 }
 
+bool astStmtListSyntaxOkWithFlags(AstCleanupFixture &F,
+                                  const std::vector<clang::Stmt *> &Stmts,
+                                  const char *RetType, const char *Params,
+                                  const std::string &Flags,
+                                  const char *Label) {
+  std::string Code = std::string(RetType) + " f(" + Params + ") {\n" +
+                     printStmtList(F, Stmts) + "}\n";
+  std::string Path = tempPath(".c");
+  {
+    std::ofstream Out(Path);
+    Out << Code;
+  }
+  bool Ok = clangSyntaxOkWithFlags(Path, Label, Flags);
+  if (!Ok) {
+    llvm::errs() << "generated AST cleanup output:\n" << Code << "\n";
+  }
+  std::remove(Path.c_str());
+  return Ok;
+}
+
 bool checkStructuredLabelsUniqueAndDefined(const std::string &C) {
   std::map<std::string, int> Defs;
   std::map<std::string, int> Gotos;
@@ -997,6 +1030,199 @@ void testDeadLabelCleanupCountsGotos() {
         astStmtListSyntaxOk(F, Stmts, "void", "dead-label AST"));
 }
 
+void testTrailingLabelNormalization() {
+  // 1) A do-while body ending with a targeted LabelStmt(NullStmt), as
+  // produced when renderDoWhile places a targeted condition-block label at
+  // the end of the body. A visible `(void)0;` sibling is appended while the
+  // LabelStmt keeps its NullStmt sub-stmt.
+  {
+    AstCleanupFixture F;
+    auto *L = makeLabel(F, "structured_block_7");
+    auto *Guard = clang::IfStmt::Create(
+        F.Ctx(), clang::SourceLocation(),
+        clang::IfStatementKind::Ordinary, nullptr, nullptr,
+        makeComparison(F, clang::BO_EQ, "a", 0), clang::SourceLocation(),
+        clang::SourceLocation(), makeGoto(F, L), clang::SourceLocation(),
+        makeAssignStmt(F, "c", "b"));
+    auto *Do = new (F.Ctx()) clang::DoStmt(
+        makeCompound(F, {Guard, makeLabelStmt(F, L)}),
+        makeVarRef(F, "c"), clang::SourceLocation(), clang::SourceLocation(),
+        clang::SourceLocation());
+    std::vector<clang::Stmt *> Stmts = {Do};
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    std::size_t LabelPos = Out.find("structured_block_7:");
+    std::size_t VoidPos = Out.find("(void)0;");
+    check("trailing-label: do-while appends (void)0 after label",
+          LabelPos != std::string::npos && VoidPos != std::string::npos &&
+              LabelPos < VoidPos);
+    auto *Body = llvm::dyn_cast<clang::CompoundStmt>(Do->getBody());
+    bool LabelKeepsNullSub = false;
+    if (Body != nullptr && Body->size() >= 2) {
+      auto It = Body->body_end();
+      --It; // (void)0;
+      --It; // L:
+      if (auto *LabelStmt = llvm::dyn_cast<clang::LabelStmt>(*It)) {
+        LabelKeepsNullSub = llvm::isa<clang::NullStmt>(LabelStmt->getSubStmt());
+      }
+    }
+    check("trailing-label: label sub-stmt remains NullStmt",
+          LabelKeepsNullSub);
+    check("trailing-label: do-while is c11 c23-extensions clean",
+          astStmtListSyntaxOkWithFlags(
+              F, Stmts, "void", "int c, int a, int b",
+              "-std=c11 -Werror=c23-extensions",
+              "trailing-label do-while AST"));
+    check("trailing-label: do-while has no double (void)(void)0",
+          Out.find("(void)(void)0") == std::string::npos);
+  }
+
+  // 2) A bare LabelStmt as a direct control-flow body is wrapped into a
+  // CompoundStmt `{ label; (void)0; }`.
+  {
+    AstCleanupFixture F;
+    auto *L = makeLabel(F, "L_bare");
+    auto *Guard = clang::IfStmt::Create(
+        F.Ctx(), clang::SourceLocation(),
+        clang::IfStatementKind::Ordinary, nullptr, nullptr,
+        makeComparison(F, clang::BO_EQ, "a", 0), clang::SourceLocation(),
+        clang::SourceLocation(), makeGoto(F, L), clang::SourceLocation(),
+        makeAssignStmt(F, "c", "b"));
+    clang::Stmt *Loop = clang::WhileStmt::Create(
+        F.Ctx(), nullptr, makeVarRef(F, "c"), makeLabelStmt(F, L),
+        clang::SourceLocation(), clang::SourceLocation(),
+        clang::SourceLocation());
+    std::vector<clang::Stmt *> Stmts = {Guard, Loop};
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    check("trailing-label: bare label body wrapped with (void)0;",
+          Out.find("L_bare:") != std::string::npos &&
+              Out.find("(void)0;") != std::string::npos &&
+              Out.find("L_bare:") < Out.find("(void)0;"));
+    auto *While = llvm::dyn_cast<clang::WhileStmt>(Stmts[1]);
+    check("trailing-label: bare body became CompoundStmt",
+          While != nullptr &&
+              llvm::isa<clang::CompoundStmt>(While->getBody()));
+    check("trailing-label: bare label is c11 c23-extensions clean",
+          astStmtListSyntaxOkWithFlags(
+              F, Stmts, "void", "int c, int a, int b",
+              "-std=c11 -Werror=c23-extensions",
+              "trailing-label bare body AST"));
+  }
+
+  // 3) Case sub-stmt ending in LabelStmt(NullStmt) is wrapped with (void)0.
+  {
+    AstCleanupFixture F;
+    auto *L = makeLabel(F, "L_case");
+    auto *Case = clang::CaseStmt::Create(
+        F.Ctx(), makeIntLiteral(F, 0), nullptr, clang::SourceLocation(),
+        clang::SourceLocation(), clang::SourceLocation());
+    Case->setSubStmt(makeLabelStmt(F, L));
+    auto *Switch = clang::SwitchStmt::Create(
+        F.Ctx(), nullptr, nullptr, makeVarRef(F, "c"),
+        clang::SourceLocation(), clang::SourceLocation());
+    Switch->setBody(makeCompound(F, {Case}));
+    std::vector<clang::Stmt *> Stmts = {Switch, makeGoto(F, L)};
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    check("trailing-label: case label gets (void)0;",
+          Out.find("L_case:") != std::string::npos &&
+              Out.find("(void)0;") != std::string::npos);
+    check("trailing-label: case label is c11 c23-extensions clean",
+          astStmtListSyntaxOkWithFlags(
+              F, Stmts, "void", "int c, int a, int b",
+              "-std=c11 -Werror=c23-extensions",
+              "trailing-label case AST"));
+  }
+
+  // 4) Consecutive trailing labels `L1: L2:` (a LabelStmt whose sub-stmt is
+  // another trailing LabelStmt ending in NullStmt) get exactly one visible
+  // `(void)0;` and are never double-wrapped into `(void)(void)0;`.
+  {
+    AstCleanupFixture F;
+    auto *L1 = makeLabel(F, "L1");
+    auto *L2 = makeLabel(F, "L2");
+    clang::Stmt *Chain = new (F.Ctx())
+        clang::LabelStmt(clang::SourceLocation(), L1, makeLabelStmt(F, L2));
+    std::vector<clang::Stmt *> Stmts = {makeGoto(F, L1), makeGoto(F, L2),
+                                        Chain};
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    std::size_t L1Pos = Out.find("L1:");
+    std::size_t L2Pos = Out.find("L2:");
+    std::size_t VoidPos = Out.find("(void)0;");
+    check("trailing-label: L1:L2 chain gets (void)0 after labels",
+          L1Pos != std::string::npos && L2Pos != std::string::npos &&
+              VoidPos != std::string::npos && L1Pos < L2Pos &&
+              L2Pos < VoidPos);
+    check("trailing-label: L1:L2 chain has single (void)0",
+          countOccurrences(Out, "(void)0;") == 1 &&
+              Out.find("(void)(void)0") == std::string::npos);
+    check("trailing-label: L1:L2 chain is c11 c23-extensions clean",
+          astStmtListSyntaxOkWithFlags(
+              F, Stmts, "void", "int c, int a, int b",
+              "-std=c11 -Werror=c23-extensions",
+              "trailing-label chain AST"));
+  }
+
+  // 5) A bare LabelStmt as an `if` branch body is wrapped into a
+  // CompoundStmt `{ label; (void)0; }`, keeping the else branch attached.
+  {
+    AstCleanupFixture F;
+    auto *L = makeLabel(F, "L_if");
+    auto *If = clang::IfStmt::Create(
+        F.Ctx(), clang::SourceLocation(),
+        clang::IfStatementKind::Ordinary, nullptr, nullptr,
+        makeComparison(F, clang::BO_EQ, "a", 0), clang::SourceLocation(),
+        clang::SourceLocation(), makeLabelStmt(F, L), clang::SourceLocation(),
+        makeAssignStmt(F, "c", "b"));
+    std::vector<clang::Stmt *> Stmts = {makeGoto(F, L), If};
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    check("trailing-label: if bare label body wrapped with (void)0;",
+          Out.find("L_if:") != std::string::npos &&
+              Out.find("(void)0;") != std::string::npos &&
+              Out.find("L_if:") < Out.find("(void)0;") &&
+              Out.find("else") != std::string::npos);
+    auto *IfStmt = llvm::dyn_cast<clang::IfStmt>(Stmts.back());
+    check("trailing-label: if bare body became CompoundStmt",
+          IfStmt != nullptr &&
+              llvm::isa<clang::CompoundStmt>(IfStmt->getThen()) &&
+              IfStmt->getElse() != nullptr);
+    check("trailing-label: if bare label is c11 c23-extensions clean",
+          astStmtListSyntaxOkWithFlags(
+              F, Stmts, "void", "int c, int a, int b",
+              "-std=c11 -Werror=c23-extensions",
+              "trailing-label if bare body AST"));
+  }
+
+  // 6) A bare LabelStmt as a `for` body is wrapped the same way.
+  {
+    AstCleanupFixture F;
+    auto *L = makeLabel(F, "L_for");
+    auto *For = new (F.Ctx()) clang::ForStmt(
+        F.Ctx(), nullptr, makeComparison(F, clang::BO_EQ, "a", 0), nullptr,
+        nullptr, makeLabelStmt(F, L), clang::SourceLocation(),
+        clang::SourceLocation(), clang::SourceLocation());
+    std::vector<clang::Stmt *> Stmts = {makeGoto(F, L), For};
+    llvm2c::cleanupRenderedStatements(F.Ctx(), Stmts);
+    std::string Out = printStmtList(F, Stmts);
+    check("trailing-label: for bare label body wrapped with (void)0;",
+          Out.find("L_for:") != std::string::npos &&
+              Out.find("(void)0;") != std::string::npos &&
+              Out.find("L_for:") < Out.find("(void)0;"));
+    auto *ForStmt = llvm::dyn_cast<clang::ForStmt>(Stmts.back());
+    check("trailing-label: for bare body became CompoundStmt",
+          ForStmt != nullptr &&
+              llvm::isa<clang::CompoundStmt>(ForStmt->getBody()));
+    check("trailing-label: for bare label is c11 c23-extensions clean",
+          astStmtListSyntaxOkWithFlags(
+              F, Stmts, "void", "int c, int a, int b",
+              "-std=c11 -Werror=c23-extensions",
+              "trailing-label for bare body AST"));
+  }
+}
+
 constexpr const char *PwdLabelIr = R"IR(
 target datalayout = "e-p:64:64"
 target triple = "x86_64-unknown-linux-gnu"
@@ -1073,8 +1299,11 @@ void testPwdLabelRegression() {
         checkStructuredLabelsUniqueAndDefined(C));
   check("pwd regression: stale target not emitted",
         C.find("structured_block_5") == std::string::npos);
+  // C1-6 omits the dead `%unique_4700_829 = add i64 0, 0` in bb_2e02; that
+  // makes the block empty so CFGCleaner deletes/renumbers it and the
+  // redirected label becomes structured_block_2 (was structured_block_7).
   check("pwd regression: redirected label emitted",
-        C.find("structured_block_7:") != std::string::npos);
+        C.find("structured_block_2:") != std::string::npos);
   check("pwd regression: clang syntax ok",
         clangSyntaxOk(Path, "pwd labeled regression"));
   std::remove(Path.c_str());
@@ -1639,6 +1868,7 @@ int main() {
   testSwitchCaseReturnCleanup();
   testFloatingPointConditionInversion();
   testDeadLabelCleanupCountsGotos();
+  testTrailingLabelNormalization();
   testPwdLabelRegression();
   testMvDuplicateLabelRegression();
   testRewrittenSwitchWithoutSharedBlock();

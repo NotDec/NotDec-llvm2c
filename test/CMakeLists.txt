@@ -198,5 +198,10 @@ add_test(NAME cgen-syntax-regressions
           --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
 )
 
+add_test(NAME s16-lowering-regressions
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/s16_lowering_regressions.py
+          --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
+)
+
 add_subdirectory(sysy)
 add_subdirectory(structuring)

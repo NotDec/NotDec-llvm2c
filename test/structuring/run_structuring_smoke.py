@@ -861,10 +861,10 @@ trap:
   unreachable
 }
 """,
-        "contains": ["switch (x)", "case 1:", "case 2:", "a + 1;",
-                     "return 0;"],
-        "absent": ["goto tail", "goto trap", "phi", "reg2mem"],
-        "counts": {"a + 1;": 1},
+        "contains": ["switch (x)", "case 1:", "case 2:",
+                     "__builtin_unreachable();", "return 0;"],
+        "absent": ["goto tail", "goto trap", "phi", "reg2mem", "a + 1;"],
+        "counts": {"__builtin_unreachable();": 1},
     },
     {
         "name": "sailr_prefixed_diamond_return_region",
@@ -900,9 +900,9 @@ ret:
   ret i32 7
 }
 """,
-        "contains": ["switch (x)", "case 1:", "case 2:", "a + 1 == b;",
-                     "return 7;"],
-        "absent": ["goto prefix", "goto ret", "phi", "reg2mem"],
+        "contains": ["switch (x)", "case 1:", "case 2:", "return 7;"],
+        "absent": ["goto prefix", "goto ret", "phi", "reg2mem",
+                   "a + 1 == b;"],
         "counts": {"return 7;": 1},
     },
     {
@@ -937,8 +937,9 @@ ret:
 }
 """,
         "contains": ["switch (x)", "case 1:", "case 2:", "if (a == b)",
-                     "a + 1;", "return 7;"],
-        "absent": ["goto head", "goto tail", "goto ret", "phi", "reg2mem"],
+                     "return 7;"],
+        "absent": ["goto head", "goto tail", "goto ret", "phi", "reg2mem",
+                   "a + 1;"],
         "counts": {"return 7;": 1},
     },
     {
@@ -1061,13 +1062,12 @@ left_ret2:
 }
 """,
         "contains": ["switch (x)", "case 1:", "case 2:", "if (a == b)",
-                     "if (a > b)", "a + 1;", "return 7;", "return 8;",
+                     "if (a > b)", "return 7;", "return 8;",
                      "return 9;"],
         "absent": ["goto head", "goto left_tail", "goto left_branch",
                    "goto right_ret", "goto left_ret", "goto left_ret2",
-                   "phi", "reg2mem"],
-        "counts": {"a + 1;": 1, "return 7;": 1, "return 8;": 1,
-                   "return 9;": 1},
+                   "phi", "reg2mem", "a + 1;"],
+        "counts": {"return 7;": 1, "return 8;": 1, "return 9;": 1},
     },
     {
         "name": "sailr_branch_prefixed_diamond_return_region",

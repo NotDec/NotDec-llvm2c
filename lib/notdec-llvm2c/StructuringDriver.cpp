@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -15,6 +16,7 @@
 #include <clang/AST/StmtCXX.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/ADT/APInt.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/Support/Casting.h>
 
 #include "notdec-backends/Structuring/StructurerRegistry.h"
@@ -1927,6 +1929,7 @@ class StructuringDriverAdapter {
   CFG &Cfg;
   clang::ASTContext &Ctx;
   StructuringDriver &SA;
+  SAFuncContext &FCtx;
 
   std::vector<clang::Stmt *> Payloads;
   st::StructuredCFG SharedCfg;
@@ -1974,8 +1977,9 @@ class StructuringDriverAdapter {
   };
 
 public:
-  StructuringDriverAdapter(StructuringDriver &SA)
-      : Cfg(SA.getRenderCFG()), Ctx(SA.getRenderASTContext()), SA(SA) {}
+  StructuringDriverAdapter(StructuringDriver &SA, SAFuncContext &FCtx)
+      : Cfg(SA.getRenderCFG()), Ctx(SA.getRenderASTContext()), SA(SA),
+        FCtx(FCtx) {}
 
   void execute() {
     std::unique_ptr<st::Structurer> Structurer =
@@ -2955,6 +2959,27 @@ private:
         clang::SourceLocation(), clang::FPOptionsOverride());
   }
 
+  static bool isUnreachableCallStmt(const clang::Stmt *Stmt) {
+    const auto *Call = llvm::dyn_cast_or_null<clang::CallExpr>(Stmt);
+    if (Call == nullptr) {
+      return false;
+    }
+    const clang::Expr *Callee = Call->getCallee();
+    while (const auto *Cast = llvm::dyn_cast<clang::CastExpr>(Callee)) {
+      Callee = Cast->getSubExpr();
+    }
+    const auto *DeclRef = llvm::dyn_cast_or_null<clang::DeclRefExpr>(Callee);
+    return DeclRef != nullptr && DeclRef->getDecl() != nullptr &&
+           DeclRef->getDecl()->getName() == "__builtin_unreachable";
+  }
+
+  void appendUnreachableCall(std::vector<clang::Stmt *> &Stmts) {
+    if (!Stmts.empty() && isUnreachableCallStmt(Stmts.back())) {
+      return;
+    }
+    Stmts.push_back(makeUnreachableCall());
+  }
+
   void emitSyntheticTargetLabel(std::vector<clang::Stmt *> &Stmts,
                                 st::BlockId Block) {
     if (Block == st::InvalidBlockId || TargetedLabels.count(Block) == 0 ||
@@ -3076,6 +3101,18 @@ private:
       st::CFGBlock NewBlock;
       NewBlock.Id = Block->getBlockID();
       bool HasReturnStmt = false;
+      bool LLVMUnreachable = false;
+      if (!Block->isSAILRDephicationEdge()) {
+        try {
+          if (llvm::BasicBlock *LLVMBB = FCtx.getBlock(*Block)) {
+            if (llvm::Instruction *Term = LLVMBB->getTerminator()) {
+              LLVMUnreachable = llvm::isa<llvm::UnreachableInst>(Term);
+            }
+          }
+        } catch (const std::out_of_range &) {
+          LLVMUnreachable = false;
+        }
+      }
       std::vector<st::PayloadRef> Statements;
       if (Block->isSAILRDephicationEdge()) {
         NewBlock.Origin = st::CFGBlockOrigin::Synthetic;
@@ -3104,10 +3141,14 @@ private:
       if (HasReturnStmt ||
           llvm::isa_and_nonnull<clang::ReturnStmt>(Block->getTerminatorStmt())) {
         NewBlock.Terminator = st::TerminatorKind::Return;
-      } else if (Block->succ_size() == 0 && Block->size() == 0 &&
-                 Block->getTerminatorStmt() == nullptr) {
+      } else if ((LLVMUnreachable && Block->succ_size() == 0) ||
+                 (Block->succ_size() == 0 && Block->size() == 0 &&
+                  Block->getTerminatorStmt() == nullptr)) {
         // LLVM unreachable lowers to an empty, closed CFG block in this C CFG.
-        // Mark only that narrow shape as a SAILR terminal.
+        // A block that still carries statements (for example call noreturn();
+        // unreachable) is also a SAILR terminal when its LLVM terminator is
+        // UnreachableInst and it has no CFG successors. Keep the original
+        // narrow fallback for CFG blocks without a reverse LLVM mapping.
         NewBlock.Terminator = st::TerminatorKind::Unreachable;
       } else {
         for (CFGBlock *Succ : Block->succs()) {
@@ -3211,6 +3252,13 @@ private:
       for (st::PayloadRef Ref : Node->Statements) {
         Stmts.push_back(getPayload(Ref));
       }
+      if (Node->Block != st::InvalidBlockId) {
+        const st::CFGBlock *Block = SharedCfg.getBlock(Node->Block);
+        if (Block != nullptr &&
+            Block->Terminator == st::TerminatorKind::Unreachable) {
+          appendUnreachableCall(Stmts);
+        }
+      }
       break;
     case st::StructuredNodeKind::If:
       emitSyntheticTargetLabel(Stmts, Node->Block);
@@ -3238,7 +3286,7 @@ private:
     case st::StructuredNodeKind::Return:
       break;
     case st::StructuredNodeKind::Unreachable:
-      Stmts.push_back(makeUnreachableCall());
+      appendUnreachableCall(Stmts);
       break;
     case st::StructuredNodeKind::Break:
       if (!canRenderBreak(Context, Node->Target) &&
@@ -4045,16 +4093,170 @@ private:
   }
 };
 
+bool labelChainEndsWithNullStmt(const clang::Stmt *Stmt) {
+  while (Stmt != nullptr) {
+    if (llvm::isa<clang::NullStmt>(Stmt)) {
+      return true;
+    }
+    if (const auto *Label = llvm::dyn_cast<clang::LabelStmt>(Stmt)) {
+      Stmt = Label->getSubStmt();
+      continue;
+    }
+    if (const auto *Case = llvm::dyn_cast<clang::CaseStmt>(Stmt)) {
+      Stmt = Case->getSubStmt();
+      continue;
+    }
+    if (const auto *Default = llvm::dyn_cast<clang::DefaultStmt>(Stmt)) {
+      Stmt = Default->getSubStmt();
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+clang::Expr *makeVoidZeroExpr(clang::ASTContext &Ctx) {
+  clang::Expr *Zero = clang::IntegerLiteral::Create(
+      Ctx, llvm::APInt(32, 0, false), Ctx.IntTy, clang::SourceLocation());
+  return clang::CStyleCastExpr::Create(
+      Ctx, Ctx.VoidTy, clang::VK_PRValue, clang::CK_ToVoid, Zero, nullptr,
+      clang::FPOptionsOverride(), Ctx.getTrivialTypeSourceInfo(Ctx.VoidTy),
+      clang::SourceLocation(), clang::SourceLocation());
+}
+
+// StmtPrinter::VisitNullStmt is intentionally silent, so a trailing LabelStmt
+// whose sub-stmt chain ends in NullStmt prints as a dangling label before `}`
+// or a do-while condition (clang -Wc23-extensions). Append an explicit,
+// side-effect-free `(void)0;` sibling while keeping the LabelStmt's own
+// sub-stmt as NullStmt for GotoFallback assertions and folding.
+class TrailingLabelNormalizer {
+  clang::ASTContext &Ctx;
+
+  void normalizeList(std::vector<clang::Stmt *> &List) {
+    for (clang::Stmt *&Stmt : List) {
+      normalizeStmt(Stmt);
+    }
+    // NullStmt placeholders (for example unused load slots) print nothing, so
+    // the effective end of the statement list is the last non-NullStmt child.
+    std::size_t LastVisible = List.size();
+    while (LastVisible > 0 &&
+           (List[LastVisible - 1] == nullptr ||
+            llvm::isa<clang::NullStmt>(List[LastVisible - 1]))) {
+      --LastVisible;
+    }
+    if (LastVisible > 0) {
+      if (auto *Label = llvm::dyn_cast_or_null<clang::LabelStmt>(
+              List[LastVisible - 1])) {
+        if (labelChainEndsWithNullStmt(Label->getSubStmt())) {
+          List.insert(List.begin() + static_cast<std::ptrdiff_t>(LastVisible),
+                      makeVoidZeroExpr(Ctx));
+        }
+      }
+    }
+  }
+
+  void normalizeBody(clang::Stmt *&Body) {
+    if (Body == nullptr) {
+      return;
+    }
+    if (auto *Label = llvm::dyn_cast<clang::LabelStmt>(Body)) {
+      if (labelChainEndsWithNullStmt(Label->getSubStmt())) {
+        std::vector<clang::Stmt *> BodyList = {Label, makeVoidZeroExpr(Ctx)};
+        Body = clang::CompoundStmt::Create(
+            Ctx, BodyList, clang::FPOptionsOverride(),
+            clang::SourceLocation(), clang::SourceLocation());
+        return;
+      }
+    }
+    normalizeStmt(Body);
+  }
+
+  void normalizeStmt(clang::Stmt *&Stmt) {
+    if (Stmt == nullptr) {
+      return;
+    }
+    if (auto *Compound = llvm::dyn_cast<clang::CompoundStmt>(Stmt)) {
+      std::vector<clang::Stmt *> Body(Compound->body_begin(),
+                                      Compound->body_end());
+      normalizeList(Body);
+      Stmt = clang::CompoundStmt::Create(
+          Ctx, Body, clang::FPOptionsOverride(), clang::SourceLocation(),
+          clang::SourceLocation());
+      return;
+    }
+    if (auto *If = llvm::dyn_cast<clang::IfStmt>(Stmt)) {
+      clang::Stmt *Then = If->getThen();
+      normalizeBody(Then);
+      If->setThen(Then);
+      clang::Stmt *Else = If->getElse();
+      if (Else != nullptr) {
+        normalizeBody(Else);
+        If->setElse(Else);
+      }
+      return;
+    }
+    if (auto *While = llvm::dyn_cast<clang::WhileStmt>(Stmt)) {
+      clang::Stmt *Body = While->getBody();
+      normalizeBody(Body);
+      While->setBody(Body);
+      return;
+    }
+    if (auto *Do = llvm::dyn_cast<clang::DoStmt>(Stmt)) {
+      clang::Stmt *Body = Do->getBody();
+      normalizeBody(Body);
+      Do->setBody(Body);
+      return;
+    }
+    if (auto *For = llvm::dyn_cast<clang::ForStmt>(Stmt)) {
+      clang::Stmt *Body = For->getBody();
+      normalizeBody(Body);
+      For->setBody(Body);
+      return;
+    }
+    if (auto *Switch = llvm::dyn_cast<clang::SwitchStmt>(Stmt)) {
+      clang::Stmt *Body = Switch->getBody();
+      normalizeBody(Body);
+      Switch->setBody(Body);
+      return;
+    }
+    if (auto *Case = llvm::dyn_cast<clang::CaseStmt>(Stmt)) {
+      clang::Stmt *Sub = Case->getSubStmt();
+      normalizeBody(Sub);
+      Case->setSubStmt(Sub);
+      return;
+    }
+    if (auto *Default = llvm::dyn_cast<clang::DefaultStmt>(Stmt)) {
+      clang::Stmt *Sub = Default->getSubStmt();
+      normalizeBody(Sub);
+      Default->setSubStmt(Sub);
+      return;
+    }
+    if (auto *Label = llvm::dyn_cast<clang::LabelStmt>(Stmt)) {
+      clang::Stmt *Sub = Label->getSubStmt();
+      normalizeStmt(Sub);
+      Label->setSubStmt(Sub);
+      return;
+    }
+  }
+
+public:
+  explicit TrailingLabelNormalizer(clang::ASTContext &Ctx) : Ctx(Ctx) {}
+
+  void run(std::vector<clang::Stmt *> &Stmts) { normalizeList(Stmts); }
+};
+
 } // namespace
 
 void cleanupRenderedStatements(clang::ASTContext &Ctx,
                                std::vector<clang::Stmt *> &Stmts) {
   RenderedStmtCleaner Cleaner(Ctx);
   Cleaner.run(Stmts);
+  TrailingLabelNormalizer Normalizer(Ctx);
+  Normalizer.run(Stmts);
 }
 
 void StructuringDriver::execute() {
-  StructuringDriverAdapter Adapter(*this);
+  StructuringDriverAdapter Adapter(*this, FCtx);
   Adapter.execute();
 }
 
