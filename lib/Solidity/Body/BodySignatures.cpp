@@ -249,22 +249,21 @@ lookupKnownEvent(const llvm::Instruction &I) {
   auto FinalizeKnownEvent =
       [&](BodyBuilder::KnownEventSpec Known)
       -> std::optional<BodyBuilder::KnownEventSpec> {
-    if (Known.Params.size() == IndexedCount + 1 &&
-        !Known.Params.empty() && !Known.Params.back().Indexed &&
-        (Known.Params.back().Type == "string" ||
-         Known.Params.back().Type == "bytes")) {
-      // External single-dynamic events are only restored when the payload is
-      // a safely decoded constant literal; otherwise keep Event_0x... so the
-      // declaration and emit sites remain consistent and compilable.
-      std::optional<std::string> Payload =
-          decodeConstSingleDynamicEventLiteral(I, ConstDataWords);
-      if (!Payload.has_value()) {
+    // A dynamic type must never be marked indexed: a topic only stores the
+    // keccak256 hash of a dynamic value, so emitting the decoded data
+    // parameter as indexed would silently change the event ABI.
+    unsigned KnownIndexedCount = 0;
+    for (const BodyBuilder::KnownEventParam &Param : Known.Params) {
+      if (Param.Indexed) {
+        ++KnownIndexedCount;
+      }
+      if (Param.Indexed && isDynamicAbiType(Param.Type)) {
         return std::nullopt;
       }
-      if (Known.Params.back().Type == "string" &&
-          !isPrintableUtf8EventString(*Payload)) {
-        return std::nullopt;
-      }
+    }
+    if (knownEventHasDynamicData(Known) &&
+        KnownIndexedCount != IndexedCount) {
+      return std::nullopt;
     }
     return Known;
   };

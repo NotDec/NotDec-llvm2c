@@ -391,7 +391,15 @@ renderStructuredBody(const structuring::StructuredTree &Tree,
 std::optional<std::string>
 getStringMetadata(const llvm::Instruction &I,
                                llvm::StringRef Kind);
-std::string resolveEventSignaturesPath();
+std::vector<std::string> resolveEventSignaturesPaths();
+bool isFixedScalarAbiType(llvm::StringRef Type);
+bool isDynamicAbiType(llvm::StringRef Type);
+bool isSupportedDynamicEventAbiType(llvm::StringRef Type);
+bool knownEventHasDynamicData(const BodyBuilder::KnownEventSpec &Spec);
+bool eventTypeNeedsMemoryLocation(llvm::StringRef Type);
+bool resolveEventDataRange(const llvm::Instruction &I,
+                           ExprPtr &OffsetExpr, ExprPtr &LengthExpr,
+                           bool PreserveState = false);
 std::optional<BodyBuilder::KnownEventSpec>
 lookupKnownEvent(const llvm::Instruction &I);
 std::optional<BodyBuilder::KnownCustomErrorSpec>

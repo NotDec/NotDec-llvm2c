@@ -5,21 +5,28 @@ namespace notdec::backend::solidity::detail {
 
 
 
-std::string resolveEventSignaturesPath() {
+namespace {
+
+std::string trimAsciiWhitespace(llvm::StringRef Text) {
+  std::size_t Begin = 0;
+  while (Begin < Text.size() &&
+         std::isspace(static_cast<unsigned char>(Text[Begin]))) {
+    ++Begin;
+  }
+  std::size_t End = Text.size();
+  while (End > Begin &&
+         std::isspace(static_cast<unsigned char>(Text[End - 1]))) {
+    --End;
+  }
+  return Text.slice(Begin, End).str();
+}
+
+} // namespace
+
+std::vector<std::string> resolveEventSignaturesPaths() {
   if (const char *EnvPath = std::getenv("NOTDEC_EVENT_SIGNATURES");
       EnvPath != nullptr) {
-    std::string Value(EnvPath);
-    std::size_t Begin = 0;
-    while (Begin < Value.size() &&
-           std::isspace(static_cast<unsigned char>(Value[Begin]))) {
-      ++Begin;
-    }
-    std::size_t End = Value.size();
-    while (End > Begin &&
-           std::isspace(static_cast<unsigned char>(Value[End - 1]))) {
-      --End;
-    }
-    std::string Trimmed = Value.substr(Begin, End - Begin);
+    std::string Trimmed = trimAsciiWhitespace(EnvPath);
     if (!Trimmed.empty()) {
       std::string Lower;
       Lower.reserve(Trimmed.size());
@@ -28,29 +35,107 @@ std::string resolveEventSignaturesPath() {
       }
       if (Lower == "0" || Lower == "off" || Lower == "false" ||
           Lower == "none") {
-        return std::string();
+        return {};
       }
-      return Trimmed;
+      std::vector<std::string> Paths;
+      std::size_t Begin = 0;
+      while (Begin <= Trimmed.size()) {
+        std::size_t Colon = Trimmed.find(':', Begin);
+        llvm::StringRef Part =
+            Colon == std::string::npos
+                ? llvm::StringRef(Trimmed).drop_front(Begin)
+                : llvm::StringRef(Trimmed).slice(Begin, Colon);
+        std::string Path = trimAsciiWhitespace(Part);
+        if (!Path.empty()) {
+          Paths.push_back(std::move(Path));
+        }
+        if (Colon == std::string::npos) {
+          break;
+        }
+        Begin = Colon + 1;
+      }
+      return Paths;
     }
   }
   std::string ExePath = llvm::sys::fs::getMainExecutable(
-      nullptr, reinterpret_cast<void *>(&resolveEventSignaturesPath));
+      nullptr, reinterpret_cast<void *>(&resolveEventSignaturesPaths));
   if (ExePath.empty()) {
-    return std::string();
+    return {};
   }
   llvm::StringRef ExeDir = llvm::sys::path::parent_path(ExePath);
-  llvm::SmallString<256> Candidate(ExeDir);
-  llvm::sys::path::append(Candidate, "EventSignature.facts");
-  if (llvm::sys::fs::is_regular_file(Candidate)) {
-    return std::string(Candidate.str());
+  std::vector<std::string> Paths;
+  auto AddIfFile = [&](const llvm::SmallString<256> &Candidate) {
+    if (!llvm::sys::fs::is_regular_file(Candidate)) {
+      return;
+    }
+    std::string Path = Candidate.str().str();
+    if (std::find(Paths.begin(), Paths.end(), Path) == Paths.end()) {
+      Paths.push_back(std::move(Path));
+    }
+  };
+  // Extra files always take precedence over base files, regardless of
+  // whether they live next to the executable or in share/notdec.
+  for (const char *Name :
+       {"EventSignatureExtra.facts", "EventSignature.facts"}) {
+    llvm::SmallString<256> ExeCandidate(ExeDir);
+    llvm::sys::path::append(ExeCandidate, Name);
+    AddIfFile(ExeCandidate);
+    llvm::SmallString<256> ShareCandidate(ExeDir);
+    llvm::sys::path::append(ShareCandidate, "..", "share", "notdec", Name);
+    AddIfFile(ShareCandidate);
   }
-  llvm::SmallString<256> ShareCandidate(ExeDir);
-  llvm::sys::path::append(ShareCandidate, "..", "share", "notdec",
-                          "EventSignature.facts");
-  if (llvm::sys::fs::is_regular_file(ShareCandidate)) {
-    return std::string(ShareCandidate.str());
+  return Paths;
+}
+
+bool isFixedScalarAbiType(llvm::StringRef T) {
+  if (T == "address" || T == "bool") {
+    return true;
   }
-  return std::string();
+  if (T.starts_with("uint") || T.starts_with("int")) {
+    llvm::StringRef Suffix =
+        T.starts_with("uint") ? T.drop_front(4) : T.drop_front(3);
+    unsigned Bits = 0;
+    return !Suffix.empty() && !Suffix.getAsInteger(10, Bits) &&
+           Bits >= 8 && Bits <= 256 && Bits % 8 == 0;
+  }
+  if (T.starts_with("bytes")) {
+    llvm::StringRef Suffix = T.drop_front(5);
+    unsigned N = 0;
+    return !Suffix.empty() && !Suffix.getAsInteger(10, N) &&
+           N >= 1 && N <= 32;
+  }
+  return false;
+}
+
+bool isDynamicAbiType(llvm::StringRef T) {
+  return T == "string" || T == "bytes" || T.ends_with("[]");
+}
+
+bool isSupportedDynamicEventAbiType(llvm::StringRef T) {
+  if (T == "string" || T == "bytes") {
+    return true;
+  }
+  if (!T.ends_with("[]")) {
+    return false;
+  }
+  llvm::StringRef Elem = T.drop_back(2);
+  if (Elem.empty() || Elem.contains("[") || Elem.contains("]")) {
+    return false;
+  }
+  return isFixedScalarAbiType(Elem);
+}
+
+bool knownEventHasDynamicData(const BodyBuilder::KnownEventSpec &Spec) {
+  for (const BodyBuilder::KnownEventParam &Param : Spec.Params) {
+    if (!Param.Indexed && isDynamicAbiType(Param.Type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool eventTypeNeedsMemoryLocation(llvm::StringRef Type) {
+  return isDynamicAbiType(Type);
 }
 
 std::optional<BodyBuilder::KnownEventSpec> lookupKnownEventTable(
@@ -118,6 +203,12 @@ std::optional<BodyBuilder::KnownEventSpec> lookupKnownEventTable(
       {"C3D58168C5AE7397731D063D5BBF3D657854427343F4C083240F7AACAA2D0F62", 3, 2,
        "TransferSingle",
        {{"address", "operator", true}, {"address", "from", true}, {"address", "to", true}, {"uint256", "id", false}, {"uint256", "value", false}}},
+      {"4A39DC06D4C0DBC64B70AF90FD698A233A518AA5D07E595D983B8C0526C8F7FB", 3, 0,
+       "TransferBatch",
+       {{"address", "operator", true}, {"address", "from", true}, {"address", "to", true}, {"uint256[]", "ids", false}, {"uint256[]", "values", false}}},
+      {"6BB7FF708619BA0610CBA295A58592E0451DEE2622938C8755667688DAF3529B", 1, 0,
+       "URI",
+       {{"string", "value", false}, {"uint256", "id", true}}},
       {"9D8F7706EA1113D1A167B526ECA956215946DD36CC7DF39EB16180222D8B5DF7", 1, 1,
        "ExcludeFromFees",
        {{"address", "account", true}, {"bool", "isExcluded", false}}},
@@ -291,13 +382,37 @@ std::optional<BodyBuilder::KnownEventSpec> lookupKnownEventTable(
        {{"address", "l1Token", false}, {"address", "from", true}, {"address", "to", true}, {"uint256", "exitNum", true}, {"uint256", "amount", false}}},
   };
   for (const Entry &E : kKnownEvents) {
-    if (E.IndexedCount == IndexedCount &&
-        (!ConstDataWords.has_value() || E.DataWords == *ConstDataWords) &&
-        TopicHex == E.TopicHex) {
-      return KnownEventSpec{
-          E.Name, std::vector<KnownEventParam>(E.Params.begin(), E.Params.end()),
-          E.DataWords};
+    if (E.IndexedCount != IndexedCount || TopicHex != E.TopicHex) {
+      continue;
     }
+    bool Dynamic = false;
+    unsigned NonIndexedParams = 0;
+    unsigned DynamicNonIndexedParams = 0;
+    for (const KnownEventParam &Param : E.Params) {
+      if (!Param.Indexed && isDynamicAbiType(Param.Type)) {
+        Dynamic = true;
+      }
+      if (!Param.Indexed) {
+        ++NonIndexedParams;
+        if (isDynamicAbiType(Param.Type)) {
+          ++DynamicNonIndexedParams;
+        }
+      }
+    }
+    if (Dynamic && ConstDataWords.has_value() &&
+        *ConstDataWords < NonIndexedParams + DynamicNonIndexedParams) {
+      // Every non-indexed parameter owns at least one head word, and each
+      // dynamic non-indexed parameter also owns a length word in the tail.
+      // A shorter log is truncated and must not claim the full signature.
+      continue;
+    }
+    if (!Dynamic && ConstDataWords.has_value() &&
+        E.DataWords != *ConstDataWords) {
+      continue;
+    }
+    return KnownEventSpec{
+        E.Name, std::vector<KnownEventParam>(E.Params.begin(), E.Params.end()),
+        Dynamic ? 0u : E.DataWords};
   }
   return std::nullopt;
 }
@@ -307,133 +422,147 @@ std::optional<BodyBuilder::KnownEventSpec> lookupExternalEventSignature(
     std::optional<unsigned> ConstDataWords) {
   // Optional external event signature DB (Gigahorse EventSignature.facts
   // format: "0x<64hex>\tEventName(type1,type2,...)"). Resolved from
-  // NOTDEC_EVENT_SIGNATURES (with explicit OFF semantics) or auto-detected
-  // relative to the executable. Cached per resolved path with a mutex.
-  if (ConstDataWords.has_value()) {
-    struct ExternalEventSignaturesCache {
-      std::mutex Mutex;
-      std::string Path;
-      std::unordered_map<std::string, std::string> Signatures;
-    };
-    static ExternalEventSignaturesCache Cache;
-    std::string ResolvedPath = resolveEventSignaturesPath();
-    std::string Sig;
-    bool Found = false;
-    bool PathMatches = false;
-    {
-      std::lock_guard<std::mutex> Lock(Cache.Mutex);
-      PathMatches = (Cache.Path == ResolvedPath);
-      if (PathMatches) {
-        auto It = Cache.Signatures.find(TopicHex);
-        if (It != Cache.Signatures.end()) {
-          Sig = It->second;
-          Found = true;
-        }
-      }
-    }
-    if (!PathMatches) {
-      std::unordered_map<std::string, std::string> Loaded;
-      if (!ResolvedPath.empty()) {
-        std::ifstream In(ResolvedPath);
-        std::string Line;
-        while (std::getline(In, Line)) {
-          std::size_t Tab = Line.find('\t');
-          if (Tab == std::string::npos) {
-            continue;
-          }
-          std::string Key = Line.substr(0, Tab);
-          if (Key.size() >= 2 && Key[0] == '0' &&
-              (Key[1] == 'x' || Key[1] == 'X')) {
-            Key = Key.substr(2);
-          }
-          if (Key.size() > 64) {
-            continue;
-          }
-          std::string Padded(64 - Key.size(), '0');
-          for (char C : Key) {
-            Padded.push_back(static_cast<char>(
-                std::toupper(static_cast<unsigned char>(C))));
-          }
-          std::string EntrySig = Line.substr(Tab + 1);
-          while (!EntrySig.empty() &&
-                 (EntrySig.back() == '\r' || EntrySig.back() == '\n' ||
-                  EntrySig.back() == ' ')) {
-            EntrySig.pop_back();
-          }
-          Loaded.emplace(std::move(Padded), std::move(EntrySig));
-        }
-      }
-      std::lock_guard<std::mutex> Lock(Cache.Mutex);
-      Cache.Signatures = std::move(Loaded);
-      Cache.Path = ResolvedPath;
+  // NOTDEC_EVENT_SIGNATURES (colon-separated list with explicit OFF
+  // semantics) or auto-detected relative to the executable.  Earlier paths
+  // override later paths (Extra before Base).  Cached per resolved path list
+  // with a mutex.
+  struct ExternalEventSignaturesCache {
+    std::mutex Mutex;
+    std::vector<std::string> Paths;
+    std::unordered_map<std::string, std::string> Signatures;
+  };
+  static ExternalEventSignaturesCache Cache;
+  std::vector<std::string> ResolvedPaths = resolveEventSignaturesPaths();
+  std::string Sig;
+  bool Found = false;
+  bool PathsMatch = false;
+  {
+    std::lock_guard<std::mutex> Lock(Cache.Mutex);
+    PathsMatch = (Cache.Paths == ResolvedPaths);
+    if (PathsMatch) {
       auto It = Cache.Signatures.find(TopicHex);
       if (It != Cache.Signatures.end()) {
         Sig = It->second;
         Found = true;
       }
     }
-    if (Found) {
-      llvm::StringRef SigRef(Sig);
-      std::size_t LParen = SigRef.find('(');
-      if (LParen != llvm::StringRef::npos && SigRef.ends_with(")")) {
-        llvm::StringRef EvName = SigRef.take_front(LParen);
-        llvm::StringRef ArgList = SigRef.slice(LParen + 1, SigRef.size() - 1);
-        // Require PascalCase identifier to avoid colliding with camelCase functions.
-        bool ValidName = !EvName.empty() &&
-                         std::isupper(static_cast<unsigned char>(EvName.front())) &&
-                         llvm::all_of(EvName, [](char C) {
-                           return std::isalnum(static_cast<unsigned char>(C)) ||
-                                  C == '_';
-                         });
-        if (ValidName) {
-          llvm::SmallVector<llvm::StringRef, 8> RawTypes;
-          if (!ArgList.empty()) {
-            ArgList.split(RawTypes, ',');
+  }
+  if (!PathsMatch) {
+    std::unordered_map<std::string, std::string> Loaded;
+    for (const std::string &Path : ResolvedPaths) {
+      std::ifstream In(Path);
+      if (!In) {
+        continue;
+      }
+      std::string Line;
+      while (std::getline(In, Line)) {
+        std::size_t Tab = Line.find('\t');
+        if (Tab == std::string::npos) {
+          continue;
+        }
+        std::string Key = Line.substr(0, Tab);
+        if (Key.size() >= 2 && Key[0] == '0' &&
+            (Key[1] == 'x' || Key[1] == 'X')) {
+          Key = Key.substr(2);
+        }
+        if (Key.size() > 64) {
+          continue;
+        }
+        std::string Padded(64 - Key.size(), '0');
+        for (char C : Key) {
+          Padded.push_back(static_cast<char>(
+              std::toupper(static_cast<unsigned char>(C))));
+        }
+        std::string EntrySig = Line.substr(Tab + 1);
+        while (!EntrySig.empty() &&
+               (EntrySig.back() == '\r' || EntrySig.back() == '\n' ||
+                EntrySig.back() == ' ')) {
+          EntrySig.pop_back();
+        }
+        // First file in priority order wins per topic.
+        Loaded.emplace(std::move(Padded), std::move(EntrySig));
+      }
+    }
+    std::lock_guard<std::mutex> Lock(Cache.Mutex);
+    Cache.Signatures = std::move(Loaded);
+    Cache.Paths = ResolvedPaths;
+    auto It = Cache.Signatures.find(TopicHex);
+    if (It != Cache.Signatures.end()) {
+      Sig = It->second;
+      Found = true;
+    }
+  }
+  if (Found) {
+    llvm::StringRef SigRef(Sig);
+    std::size_t LParen = SigRef.find('(');
+    if (LParen != llvm::StringRef::npos && SigRef.ends_with(")")) {
+      llvm::StringRef EvName = SigRef.take_front(LParen);
+      llvm::StringRef ArgList = SigRef.slice(LParen + 1, SigRef.size() - 1);
+      // Require PascalCase identifier to avoid colliding with camelCase functions.
+      bool ValidName = !EvName.empty() &&
+                       std::isupper(static_cast<unsigned char>(EvName.front())) &&
+                       llvm::all_of(EvName, [](char C) {
+                         return std::isalnum(static_cast<unsigned char>(C)) ||
+                                C == '_';
+                       });
+      if (ValidName) {
+        llvm::SmallVector<llvm::StringRef, 8> RawTypes;
+        if (!ArgList.empty()) {
+          ArgList.split(RawTypes, ',');
+        }
+        const bool AllFixedScalar =
+            llvm::all_of(RawTypes, isFixedScalarAbiType);
+        const bool AllSupported = llvm::all_of(
+            RawTypes, [](llvm::StringRef T) {
+              return isFixedScalarAbiType(T) ||
+                     isSupportedDynamicEventAbiType(T);
+            });
+        const bool HasDynamic = llvm::any_of(
+            RawTypes, isSupportedDynamicEventAbiType);
+        bool DynamicSafe = false;
+        if (HasDynamic && AllSupported) {
+          if (IndexedCount == 0) {
+            // Condition 1: all parameters are non-indexed and supported,
+            // with at least one dynamic type.  There is no indexed-position
+            // ambiguity at all.
+            // External .facts entries do not record which parameters are
+            // marked `indexed`, so any IndexedCount > 0 could hide a dynamic
+            // parameter in a topic (e.g. Payment(address, string indexed
+            // memo)).  Dynamic events with indexed parameters must come from
+            // the curated built-in table instead.
+            unsigned DynamicNonIndexedParams = 0;
+            for (llvm::StringRef Type : RawTypes) {
+              if (isSupportedDynamicEventAbiType(Type)) {
+                ++DynamicNonIndexedParams;
+              }
+            }
+            const unsigned MinRequiredDataWords =
+                static_cast<unsigned>(RawTypes.size()) +
+                DynamicNonIndexedParams;
+            DynamicSafe = !ConstDataWords.has_value() ||
+                          *ConstDataWords >= MinRequiredDataWords;
           }
-          auto isFixedScalarAbiType = [](llvm::StringRef T) -> bool {
-            if (T == "address" || T == "bool") {
-              return true;
-            }
-            if (T.starts_with("uint") || T.starts_with("int")) {
-              llvm::StringRef Suffix =
-                  T.starts_with("uint") ? T.drop_front(4) : T.drop_front(3);
-              unsigned Bits = 0;
-              return !Suffix.empty() && !Suffix.getAsInteger(10, Bits) &&
-                     Bits >= 8 && Bits <= 256 && Bits % 8 == 0;
-            }
-            if (T.starts_with("bytes")) {
-              llvm::StringRef Suffix = T.drop_front(5);
-              unsigned N = 0;
-              return !Suffix.empty() && !Suffix.getAsInteger(10, N) &&
-                     N >= 1 && N <= 32;
-            }
-            return false;
-          };
-          const bool AllFixedScalar =
-              llvm::all_of(RawTypes, isFixedScalarAbiType);
-          const bool SingleDynamicStringOrBytes =
-              RawTypes.size() == IndexedCount + 1 &&
-              !RawTypes.empty() &&
-              (RawTypes.back() == "string" ||
-               RawTypes.back() == "bytes") &&
-              std::all_of(RawTypes.begin(),
-                          RawTypes.begin() + IndexedCount,
-                          isFixedScalarAbiType) &&
-              *ConstDataWords >= 2;
-          const bool FixedScalarMatch =
-              RawTypes.size() == IndexedCount + *ConstDataWords &&
-              AllFixedScalar;
-          if (FixedScalarMatch || SingleDynamicStringOrBytes) {
-            std::vector<KnownEventParam> Params;
-            Params.reserve(RawTypes.size());
-            for (std::size_t P = 0; P < RawTypes.size(); ++P) {
-              Params.push_back(KnownEventParam{
-                  RawTypes[P].str(), "arg" + std::to_string(P),
-                  P < IndexedCount});
-            }
-            return KnownEventSpec{EvName.str(), std::move(Params),
-                                  *ConstDataWords};
+        }
+        const bool FixedScalarMatch =
+            ConstDataWords.has_value() && AllFixedScalar &&
+            RawTypes.size() == IndexedCount + *ConstDataWords;
+        // Pure-indexed static event: all parameters live in topics, so the
+        // non-indexed data word count is legitimately 0 (or unknown when the
+        // offset/len are passed through function arguments).
+        const bool PureIndexedMatch =
+            AllFixedScalar && RawTypes.size() == IndexedCount &&
+            (!ConstDataWords.has_value() || *ConstDataWords == 0);
+        if (DynamicSafe || FixedScalarMatch || PureIndexedMatch) {
+          std::vector<KnownEventParam> Params;
+          Params.reserve(RawTypes.size());
+          for (std::size_t P = 0; P < RawTypes.size(); ++P) {
+            Params.push_back(KnownEventParam{
+                RawTypes[P].str(), "arg" + std::to_string(P),
+                P < IndexedCount});
           }
+          const unsigned DataWords =
+              DynamicSafe ? 0u : ConstDataWords.value_or(0u);
+          return KnownEventSpec{EvName.str(), std::move(Params), DataWords};
         }
       }
     }

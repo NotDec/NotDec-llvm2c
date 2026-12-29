@@ -31,6 +31,251 @@ private:
   AllocLocalStateSnapshot AllocState;
 };
 
+bool sameMemorySlotPointer(const llvm::Value *A, const llvm::Value *B) {
+  if (A == nullptr || B == nullptr) {
+    return false;
+  }
+  A = A->stripPointerCasts();
+  B = B->stripPointerCasts();
+  if (A == B) {
+    return true;
+  }
+  std::optional<llvm::APInt> CA = constantIntToPtrValue(A);
+  std::optional<llvm::APInt> CB = constantIntToPtrValue(B);
+  return CA.has_value() && CB.has_value() && *CA == *CB;
+}
+
+bool equivalentMemoryLoads(const llvm::LoadInst *A,
+                           const llvm::LoadInst *B) {
+  if (A == nullptr || B == nullptr || A->getType() != B->getType() ||
+      A->getFunction() != B->getFunction() ||
+      A->getParent() != B->getParent()) {
+    return false;
+  }
+  if (!sameMemorySlotPointer(A->getPointerOperand(),
+                             B->getPointerOperand())) {
+    return false;
+  }
+  const llvm::Instruction *Earlier =
+      A->comesBefore(B) ? static_cast<const llvm::Instruction *>(A)
+                        : static_cast<const llvm::Instruction *>(B);
+  const llvm::Instruction *Later =
+      Earlier == A ? static_cast<const llvm::Instruction *>(B)
+                   : static_cast<const llvm::Instruction *>(A);
+  for (const llvm::Instruction *Cur = Earlier->getNextNode();
+       Cur != nullptr && Cur != Later; Cur = Cur->getNextNode()) {
+    if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Cur)) {
+      if (sameMemorySlotPointer(Store->getPointerOperand(),
+                                A->getPointerOperand())) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool equivalentLengthBase(const llvm::Value *A, const llvm::Value *B) {
+  if (A == B) {
+    return true;
+  }
+  if (const auto *LA = llvm::dyn_cast_or_null<llvm::LoadInst>(A)) {
+    if (const auto *LB = llvm::dyn_cast_or_null<llvm::LoadInst>(B)) {
+      return equivalentMemoryLoads(LA, LB);
+    }
+  }
+  return false;
+}
+
+struct AffineWord {
+  const llvm::Value *Base = nullptr;
+  bool IsConst = false;
+  llvm::APInt Const = llvm::APInt(256, 0);
+  std::uint64_t Offset = 0;
+  bool Valid = false;
+};
+
+std::optional<AffineWord>
+extractAffineWord(
+    const llvm::Value *V,
+    const std::map<const llvm::Value *, const llvm::Value *> &Subst,
+    unsigned Depth) {
+  if (V == nullptr || Depth > 12) {
+    return std::nullopt;
+  }
+  for (unsigned Guard = 0; Guard < 12; ++Guard) {
+    auto It = Subst.find(V);
+    if (It == Subst.end() || It->second == V) {
+      break;
+    }
+    V = It->second;
+  }
+  if (std::optional<llvm::APInt> C = evalConstantWord(V)) {
+    AffineWord W;
+    W.IsConst = true;
+    W.Const = *C;
+    W.Offset = 0;
+    W.Valid = true;
+    return W;
+  }
+  auto CombineAdd =
+      [&](const llvm::APInt &ConstValue,
+          const llvm::Value *OtherSide) -> std::optional<AffineWord> {
+    if (ConstValue.getActiveBits() > 64) {
+      return std::nullopt;
+    }
+    std::optional<AffineWord> Other =
+        extractAffineWord(OtherSide, Subst, Depth + 1);
+    if (!Other.has_value() || !Other->Valid) {
+      return std::nullopt;
+    }
+    const std::uint64_t C = ConstValue.getZExtValue();
+    if (Other->IsConst) {
+      Other->Const += llvm::APInt(Other->Const.getBitWidth(), C);
+    } else {
+      if (C > ~std::uint64_t{0} - Other->Offset) {
+        return std::nullopt;
+      }
+      Other->Offset += C;
+    }
+    return Other;
+  };
+  if (const auto *Bin = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (Bin->getOpcode() == llvm::Instruction::Add) {
+      std::optional<llvm::APInt> CL = evalConstantWord(Bin->getOperand(0));
+      std::optional<llvm::APInt> CR = evalConstantWord(Bin->getOperand(1));
+      if (CL.has_value() && !CR.has_value()) {
+        return CombineAdd(*CL, Bin->getOperand(1));
+      }
+      if (CR.has_value() && !CL.has_value()) {
+        return CombineAdd(*CR, Bin->getOperand(0));
+      }
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    llvm::StringRef Name =
+        Callee == nullptr ? llvm::StringRef() : Callee->getName();
+    if (Name == "evm_add" && Call->arg_size() >= 2) {
+      std::optional<llvm::APInt> CL =
+          evalConstantWord(Call->getArgOperand(0));
+      std::optional<llvm::APInt> CR =
+          evalConstantWord(Call->getArgOperand(1));
+      if (CL.has_value() && !CR.has_value()) {
+        return CombineAdd(*CL, Call->getArgOperand(1));
+      }
+      if (CR.has_value() && !CL.has_value()) {
+        return CombineAdd(*CR, Call->getArgOperand(0));
+      }
+      return std::nullopt;
+    }
+    if (Callee != nullptr && !Callee->isDeclaration() &&
+        Callee->size() == 1 && Callee->getReturnType()->isIntegerTy(256)) {
+      const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(
+          Callee->getEntryBlock().getTerminator());
+      if (Ret != nullptr && Ret->getReturnValue() != nullptr) {
+        std::map<const llvm::Value *, const llvm::Value *> Combined = Subst;
+        for (unsigned I = 0;
+             I < Call->arg_size() && I < Callee->arg_size(); ++I) {
+          Combined[Callee->getArg(I)] = Call->getArgOperand(I);
+        }
+        return extractAffineWord(Ret->getReturnValue(), Combined,
+                                 Depth + 1);
+      }
+    }
+    return std::nullopt;
+  }
+  AffineWord W;
+  W.Base = V;
+  W.IsConst = false;
+  W.Offset = 0;
+  W.Valid = true;
+  return W;
+}
+
+// Word count of the ABI data payload passed to an evm_log call when the
+// length operand is a statically known word multiple.  Mirrors the event
+// signature lookup helper so the constant-literal short-circuit only fires
+// when the log actually carries the complete literal encoding.
+std::optional<unsigned> eventDataWordCount(const llvm::CallBase &Call) {
+  if (Call.arg_size() < 3) {
+    return std::nullopt;
+  }
+  const llvm::Value *LengthVal = Call.getArgOperand(2);
+  if (std::optional<llvm::APInt> C = constantIntValue(LengthVal)) {
+    if (C->ugt(512) || (C->getZExtValue() % 32) != 0) {
+      return std::nullopt;
+    }
+    return static_cast<unsigned>(C->getZExtValue() / 32);
+  }
+  const auto *Sub = llvm::dyn_cast<llvm::BinaryOperator>(LengthVal);
+  if (Sub == nullptr || Sub->getOpcode() != llvm::Instruction::Sub) {
+    return std::nullopt;
+  }
+  const std::map<const llvm::Value *, const llvm::Value *> Empty;
+  std::optional<AffineWord> End =
+      extractAffineWord(Sub->getOperand(0), Empty, 0);
+  std::optional<AffineWord> Start =
+      extractAffineWord(Sub->getOperand(1), Empty, 0);
+  if (!End.has_value() || !Start.has_value() || !End->Valid ||
+      !Start->Valid) {
+    return std::nullopt;
+  }
+  std::uint64_t Diff = 0;
+  if (End->IsConst && Start->IsConst) {
+    if (End->Const.getBitWidth() != Start->Const.getBitWidth()) {
+      return std::nullopt;
+    }
+    llvm::APInt D = End->Const - Start->Const;
+    if (D.getActiveBits() > 64) {
+      return std::nullopt;
+    }
+    Diff = D.getZExtValue();
+  } else if (!End->IsConst && !Start->IsConst) {
+    if (!equivalentLengthBase(End->Base, Start->Base) ||
+        End->Offset < Start->Offset) {
+      return std::nullopt;
+    }
+    Diff = End->Offset - Start->Offset;
+  } else {
+    return std::nullopt;
+  }
+  if (Diff > 512 || Diff % 32 != 0) {
+    return std::nullopt;
+  }
+  return static_cast<unsigned>(Diff / 32);
+}
+
+std::string allocateEventDecodeLocalName(bool Reserve,
+                                         unsigned &PreviewIndex) {
+  if (!Reserve) {
+    // Preview formatting discards the statement; do not consume the shared
+    // function-wide temp counter or permanently reserve its names.
+    return "_ev_dec_" + std::to_string(PreviewIndex++);
+  }
+  static thread_local unsigned FallbackIndex = 0;
+  BodyBuilderContext &Context = currentContext();
+  while (true) {
+    const unsigned Index =
+        Context.NextTempIndex != nullptr ? (*Context.NextTempIndex)++
+                                         : FallbackIndex++;
+    std::string Name = "_ev_dec_" + std::to_string(Index);
+    if (Context.ReservedTempNames != nullptr &&
+        Context.ReservedTempNames->count(Name) != 0) {
+      continue;
+    }
+    if (nameIsTaken(Name, Context.ParameterTypes, Context.ArgumentNames,
+                    Context.StorageSlots)) {
+      continue;
+    }
+    if (Context.ReservedTempNames != nullptr) {
+      Context.ReservedTempNames->insert(Name);
+    }
+    return Name;
+  }
+}
+
 EventDataRecovery recoverEventDataWords(const llvm::CallBase &Call,
                                         unsigned DataWords,
                                         std::set<const llvm::StoreInst *>
@@ -206,7 +451,79 @@ ExprPtr convertEventArgument(ExprPtr Arg, llvm::StringRef Type) {
   return Arg;
 }
 
+ExprPtr defaultEventArgumentExpr(llvm::StringRef Type) {
+  if (Type == "address") {
+    return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
+                             {makeExpr(LiteralExpr{"0", ""})}, {}});
+  }
+  if (Type == "bool") {
+    return makeExpr(LiteralExpr{"false", ""});
+  }
+  if (Type == "string") {
+    return makeExpr(LiteralExpr{"\"\"", ""});
+  }
+  if (Type == "bytes") {
+    return makeExpr(LiteralExpr{"hex\"\"", ""});
+  }
+  if (Type.ends_with("[]")) {
+    return makeExpr(CallExpr{makeExpr(NewExpr{TypeRef{Type.str()}}),
+                             {makeExpr(LiteralExpr{"0", ""})}, {}});
+  }
+  if (isFixedScalarAbiType(Type)) {
+    return makeExpr(CallExpr{makeExpr(IdentifierExpr{Type.str()}),
+                             {makeExpr(LiteralExpr{"0", ""})}, {}});
+  }
+  return makeExpr(LiteralExpr{"0", ""});
+}
+
+ExprPtr makeEvmMsliceExpr(ExprPtr Offset, ExprPtr Length) {
+  recordIntrinsicUse("__evm_mslice");
+  return makeExpr(CallExpr{makeExpr(IdentifierExpr{"__evm_mslice"}),
+                           {std::move(Offset), std::move(Length)}, {}});
+}
+
+ExprPtr makeAbiDecodeCall(ExprPtr Slice,
+                          const std::vector<std::string> &Types) {
+  std::vector<ExprPtr> TupleElements;
+  TupleElements.reserve(Types.size());
+  for (const std::string &Type : Types) {
+    TupleElements.push_back(makeExpr(TypeNameExpr{TypeRef{Type}}));
+  }
+  std::vector<ExprPtr> Args;
+  Args.push_back(std::move(Slice));
+  Args.push_back(makeExpr(TupleExpr{std::move(TupleElements)}));
+  return makeExpr(CallExpr{
+      makeExpr(MemberAccessExpr{makeExpr(IdentifierExpr{"abi"}), "decode"}),
+      std::move(Args), {}});
+}
+
 } // namespace
+
+bool resolveEventDataRange(const llvm::Instruction &I, ExprPtr &OffsetExpr,
+                           ExprPtr &LengthExpr, bool PreserveState) {
+  const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+  if (Call == nullptr || Call->arg_size() < 3 ||
+      Call->getCalledFunction() == nullptr ||
+      !Call->getCalledFunction()->getName().starts_with("evm_log") ||
+      Call->getCalledFunction()->getName().size() != 8) {
+    return false;
+  }
+  EventRenderStateSnapshot Snapshot;
+  const llvm::Value *OffsetVal = Call->getArgOperand(1);
+  const llvm::Value *LengthVal = Call->getArgOperand(2);
+  bool Ok = false;
+  OffsetExpr = wordOperandExpr(valueExpr(*OffsetVal), *OffsetVal);
+  if (!containsUnresolvedValue(OffsetExpr) &&
+      !containsBareDynamicValue(OffsetExpr)) {
+    LengthExpr = wordOperandExpr(valueExpr(*LengthVal), *LengthVal);
+    Ok = !containsUnresolvedValue(LengthExpr) &&
+         !containsBareDynamicValue(LengthExpr);
+  }
+  if (!Ok || !PreserveState) {
+    Snapshot.restore();
+  }
+  return Ok;
+}
 
 bool isPrintableUtf8EventString(llvm::StringRef Text) {
   std::size_t I = 0;
@@ -611,50 +928,158 @@ Statement formatEventStatement(
   if (std::optional<KnownEventSpec> Known = lookupKnownEvent(I)) {
     const auto *Call = llvm::cast<llvm::CallBase>(&I);
     std::vector<ExprPtr> TopicArgs = getEventTopicArguments(I);
-    const unsigned IndexedCountForKnown =
-        Call->arg_size() >= 4
-            ? static_cast<unsigned>(Call->arg_size() - 4)
-            : 0;
-    const bool SingleDynamicKnown =
-        Known->Params.size() == IndexedCountForKnown + 1 &&
-        !Known->Params.empty() && !Known->Params.back().Indexed &&
-        (Known->Params.back().Type == "string" ||
-         Known->Params.back().Type == "bytes");
-    if (SingleDynamicKnown) {
-      std::vector<const llvm::StoreInst *> UsedStores;
-      std::optional<std::string> Payload =
-          decodeConstSingleDynamicEventLiteral(I, std::nullopt,
-                                               &UsedStores);
-      if (Payload.has_value() &&
-          (Known->Params.back().Type == "bytes" ||
-           isPrintableUtf8EventString(*Payload)) &&
-          TopicArgs.size() >= IndexedCountForKnown) {
-        if (ConsumedStores != nullptr) {
-          ConsumedStores->insert(UsedStores.begin(), UsedStores.end());
+    std::vector<const KnownEventParam *> IndexedParams;
+    std::vector<const KnownEventParam *> DataParams;
+    bool HasDynamicData = false;
+    for (const KnownEventParam &Param : Known->Params) {
+      if (Param.Indexed) {
+        IndexedParams.push_back(&Param);
+      } else {
+        DataParams.push_back(&Param);
+        if (isDynamicAbiType(Param.Type)) {
+          HasDynamicData = true;
         }
-        std::vector<ExprPtr> Args;
-        Args.reserve(Known->Params.size());
-        for (unsigned P = 0; P < IndexedCountForKnown; ++P) {
-          Args.push_back(convertEventArgument(
-              std::move(TopicArgs[P]), Known->Params[P].Type));
-        }
-        if (Known->Params.back().Type == "string") {
-          Args.push_back(makeExpr(
-              LiteralExpr{solidityStringLiteral(*Payload), ""}));
-        } else {
-          std::string Hex = "hex\"";
-          static constexpr char Digits[] = "0123456789abcdef";
-          for (char RawC : *Payload) {
-            const unsigned char C = static_cast<unsigned char>(RawC);
-            Hex.push_back(Digits[(C >> 4) & 0xf]);
-            Hex.push_back(Digits[C & 0xf]);
-          }
-          Hex.push_back('"');
-          Args.push_back(makeExpr(LiteralExpr{std::move(Hex), ""}));
-        }
-        return makeStmt(EmitStatement{
-            makeExpr(IdentifierExpr{Known->Name}), std::move(Args), ""});
       }
+    }
+    if (HasDynamicData && TopicArgs.size() >= IndexedParams.size()) {
+      auto buildIndexedArg = [&](std::size_t &TopicIdx,
+                                 const KnownEventParam &Param) {
+        return convertEventArgument(std::move(TopicArgs[TopicIdx++]),
+                                    Param.Type);
+      };
+      // Prefer the readable constant literal when the sole dynamic
+      // non-indexed parameter is a string/bytes payload we can prove constant.
+      if (DataParams.size() == 1 &&
+          (DataParams[0]->Type == "string" ||
+           DataParams[0]->Type == "bytes")) {
+        std::vector<const llvm::StoreInst *> UsedStores;
+        std::optional<std::string> Payload =
+            decodeConstSingleDynamicEventLiteral(I, eventDataWordCount(*Call),
+                                                 &UsedStores);
+        if (Payload.has_value() &&
+            (DataParams[0]->Type == "bytes" ||
+             isPrintableUtf8EventString(*Payload))) {
+          if (ConsumedStores != nullptr) {
+            ConsumedStores->insert(UsedStores.begin(), UsedStores.end());
+          }
+          std::vector<ExprPtr> Args;
+          Args.reserve(Known->Params.size());
+          std::size_t TopicIdx = 0;
+          for (const KnownEventParam &Param : Known->Params) {
+            if (Param.Indexed) {
+              Args.push_back(buildIndexedArg(TopicIdx, Param));
+            } else if (Param.Type == "string") {
+              Args.push_back(makeExpr(
+                  LiteralExpr{solidityStringLiteral(*Payload), ""}));
+            } else {
+              std::string Hex = "hex\"";
+              static constexpr char Digits[] = "0123456789abcdef";
+              for (char RawC : *Payload) {
+                const unsigned char C = static_cast<unsigned char>(RawC);
+                Hex.push_back(Digits[(C >> 4) & 0xf]);
+                Hex.push_back(Digits[C & 0xf]);
+              }
+              Hex.push_back('"');
+              Args.push_back(makeExpr(LiteralExpr{std::move(Hex), ""}));
+            }
+          }
+          return makeStmt(EmitStatement{
+              makeExpr(IdentifierExpr{Known->Name}), std::move(Args), ""});
+        }
+      }
+      // Runtime ABI decode through the overflow/alias-safe memory slice
+      // helper.
+      ExprPtr OffsetExpr;
+      ExprPtr LengthExpr;
+      if (resolveEventDataRange(I, OffsetExpr, LengthExpr,
+                                /*PreserveState=*/true)) {
+        std::vector<std::string> DataTypes;
+        DataTypes.reserve(DataParams.size());
+        for (const KnownEventParam *Param : DataParams) {
+          DataTypes.push_back(Param->Type);
+        }
+        ExprPtr Slice =
+            makeEvmMsliceExpr(std::move(OffsetExpr), std::move(LengthExpr));
+        if (DataParams.size() == 1) {
+          ExprPtr Decoded = makeAbiDecodeCall(std::move(Slice), DataTypes);
+          std::vector<ExprPtr> Args;
+          Args.reserve(Known->Params.size());
+          std::size_t TopicIdx = 0;
+          for (const KnownEventParam &Param : Known->Params) {
+            if (Param.Indexed) {
+              Args.push_back(buildIndexedArg(TopicIdx, Param));
+            } else {
+              Args.push_back(std::move(Decoded));
+            }
+          }
+          return makeStmt(EmitStatement{
+              makeExpr(IdentifierExpr{Known->Name}), std::move(Args), ""});
+        }
+        // Multiple non-indexed parameters: keep the decoded locals inside a
+        // block so they never widen the function scope or collide across
+        // repeated emit sites.  Declare each local separately and assign the
+        // tuple afterwards: BodyRender may split a tuple declaration whose
+        // initializer carries unchecked-role arithmetic into an invalid
+        // type-only tuple declaration.
+        Block Body;
+        // Reserve collision-free decode locals in the final rendering pass;
+        // the preview call (with ConsumedStores) discards its statement.
+        const bool ReserveDecodeNames = (ConsumedStores == nullptr);
+        unsigned PreviewDecodeIndex = 0;
+        std::vector<std::string> DecodeNames;
+        DecodeNames.reserve(DataParams.size());
+        for (std::size_t P = 0; P < DataParams.size(); ++P) {
+          const std::string &Type = DataParams[P]->Type;
+          DecodeNames.push_back(allocateEventDecodeLocalName(
+              ReserveDecodeNames, PreviewDecodeIndex));
+          Body.Statements.push_back(makeStmt(VariableDeclarationStatement{
+              std::vector<std::optional<VariableDeclaration>>{
+                  VariableDeclaration{
+                      TypeRef{Type},
+                      eventTypeNeedsMemoryLocation(Type) ? "memory" : "",
+                      DecodeNames.back()}},
+              nullptr}));
+        }
+        std::vector<ExprPtr> Targets;
+        Targets.reserve(DataParams.size());
+        for (const std::string &Name : DecodeNames) {
+          Targets.push_back(makeExpr(IdentifierExpr{Name}));
+        }
+        Body.Statements.push_back(makeStmt(ExpressionStatement{makeExpr(
+            AssignmentExpr{makeExpr(TupleExpr{std::move(Targets)}), "=",
+                           makeAbiDecodeCall(std::move(Slice), DataTypes)})}));
+        std::vector<ExprPtr> EmitArgs;
+        EmitArgs.reserve(Known->Params.size());
+        std::size_t TopicIdx = 0;
+        std::size_t DataIdx = 0;
+        for (const KnownEventParam &Param : Known->Params) {
+          if (Param.Indexed) {
+            EmitArgs.push_back(buildIndexedArg(TopicIdx, Param));
+          } else {
+            EmitArgs.push_back(
+                makeExpr(IdentifierExpr{DecodeNames[DataIdx++]}));
+          }
+        }
+        Statement EmitStmt = makeStmt(EmitStatement{
+            makeExpr(IdentifierExpr{Known->Name}), std::move(EmitArgs), ""});
+        Body.Statements.push_back(std::move(EmitStmt));
+        return makeStmt(BlockStatement{makeBlock(std::move(Body))});
+      }
+      // Offset/len are unresolved in this body: keep the declaration and
+      // emit site consistent with compilable typed defaults.
+      std::vector<ExprPtr> Args;
+      Args.reserve(Known->Params.size());
+      std::size_t TopicIdx = 0;
+      for (const KnownEventParam &Param : Known->Params) {
+        if (Param.Indexed) {
+          Args.push_back(buildIndexedArg(TopicIdx, Param));
+        } else {
+          Args.push_back(defaultEventArgumentExpr(Param.Type));
+        }
+      }
+      return makeStmt(EmitStatement{
+          makeExpr(IdentifierExpr{Known->Name}), std::move(Args),
+          "TODO: recover event data"});
     }
     EventDataRecovery Data;
     if (Known->DataWords > 0) {
@@ -665,8 +1090,16 @@ Statement formatEventStatement(
     std::size_t TopicIdx = 0;
     std::size_t DataIdx = 0;
     for (const KnownEventParam &Param : Known->Params) {
-      ExprPtr Arg =
-          Param.Indexed ? TopicArgs[TopicIdx++] : Data.Args[DataIdx++];
+      ExprPtr Arg;
+      if (Param.Indexed) {
+        Arg = TopicIdx < TopicArgs.size()
+                  ? std::move(TopicArgs[TopicIdx++])
+                  : makeExpr(UnresolvedValueExpr{"event topic"});
+      } else {
+        Arg = DataIdx < Data.Args.size()
+                  ? std::move(Data.Args[DataIdx++])
+                  : makeExpr(LiteralExpr{"0", ""});
+      }
       Args.push_back(convertEventArgument(std::move(Arg), Param.Type));
     }
     return makeStmt(EmitStatement{

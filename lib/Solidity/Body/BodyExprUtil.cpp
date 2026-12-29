@@ -609,6 +609,7 @@ bool isSideEffectingBuiltinName(const std::string &Name) {
          Name == "__evm_create2" || Name == "__evm_tstore" ||
          Name == "__evm_alloc" || Name == "__evm_finalize_alloc" ||
          Name == "__evm_mstore" || Name == "__evm_mstore8" ||
+         Name == "__evm_mslice" ||
          Name == "__evm_returndatacopy" || Name == "__evm_codecopy" ||
          Name == "__evm_mcopy" || Name == "__evm_calldatacopy" ||
          Name == "selfdestruct";

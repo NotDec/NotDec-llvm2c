@@ -3353,6 +3353,52 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     // solcv8.25 defaults to a Cancun-compatible EVM version where Yul mcopy is
     // available (verified against solcv8.25 --bin; shanghai rejects it).
     Asm.Body = "mcopy(destOffset, srcOffset, size)";
+  } else if (Name == "__evm_mslice") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "ptr", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "len", "", false});
+    Fn.Returns.push_back(
+        Parameter{TypeRef{"bytes"}, "out", "memory", false});
+    // Copy [ptr, ptr+len) into a freshly allocated bytes buffer.  The source
+    // range may alias scratch memory or the free memory pointer word at 0x40,
+    // so allocate the destination away from 0x40..0x5f, finish the whole copy
+    // and tail mask first, and only then advance mstore(0x40, nextFree).  All
+    // size/end additions are overflow-checked; len == 0 still allocates a
+    // valid empty buffer with a zero length word.  The tail mask keeps only
+    // the first `len % 32` bytes of the final word (big-endian ABI bytes).
+    Asm.Body =
+        "switch iszero(len) "
+        "case 1 { "
+        "out := mload(0x40) "
+        "if lt(out, 0x80) { out := 0x80 } "
+        "if gt(out, sub(not(0), 63)) { revert(0, 0) } "
+        "out := and(add(out, 31), not(31)) "
+        "mstore(out, 0) "
+        "mstore(0x40, add(out, 32)) "
+        "} "
+        "default { "
+        "let rawEnd := add(ptr, len) "
+        "if or(lt(rawEnd, ptr), gt(rawEnd, sub(not(0), 31))) { revert(0, 0) } "
+        "let end := and(add(rawEnd, 31), not(31)) "
+        "let cur := mload(0x40) "
+        "if gt(cur, sub(not(0), 31)) { revert(0, 0) } "
+        "out := and(add(cur, 31), not(31)) "
+        "if lt(out, end) { out := end } "
+        "if lt(out, 0x80) { out := 0x80 } "
+        "if gt(len, sub(not(0), 31)) { revert(0, 0) } "
+        "let size := and(add(len, 31), not(31)) "
+        "let dst := add(out, 32) "
+        "let nextFree := add(dst, size) "
+        "if or(lt(dst, out), lt(nextFree, dst)) { revert(0, 0) } "
+        "mstore(out, len) "
+        "for { let i := 0 } lt(i, len) { i := add(i, 32) } "
+        "{ mstore(add(dst, i), mload(add(ptr, i))) } "
+        "let rem := and(len, 31) "
+        "if rem { let last := add(dst, and(len, not(31))) "
+        "mstore(last, and(mload(last), "
+        "not(sub(shl(mul(8, sub(32, rem)), 1), 1)))) } "
+        "mstore(0x40, nextFree) "
+        "}";
   } else if (Name == "__evm_msize") {
     Fn.Name = Name.str();
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
