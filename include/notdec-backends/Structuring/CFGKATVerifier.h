@@ -259,6 +259,46 @@ CFExpr buildFromStructuredCFG(
     const std::map<BlockId, ActionId> &BlockActions = {},
     std::string *Error = nullptr);
 
+// Builds a CFExpr directly from a StructuredTree rooted at Tree.root().
+// Reachable nodes are translated in renderer order; BasicBlock statements come
+// from Node->Statements and a Return/Unreachable terminator is appended from
+// the shared CFG block (or its body block) when present.  Explicit Label nodes
+// are emitted once per block; Goto targets without an explicit Label get an
+// implicit label before the first matching control node (or before a DoWhile's
+// condition is evaluated).  Switch nodes wrap their expression with a fresh
+// exit label and route Break nodes inside case/default bodies to that label.
+// If/While/DoWhile/Switch nodes must carry their own Condition; missing
+// conditions are rejected instead of being recovered from the shared CFG.
+// Fallback If nodes without Then/Else/Children may carry explicit
+// TrueTarget/FalseTarget blocks, and legacy Children-only Switch nodes are
+// rejected.
+// BlockActions, CondIds and SwitchIds override the default block/payload ids.
+// On malformed, cyclic or over-limit trees, sets Error and returns the same
+// sentinel invalid expression as buildFromStructuredCFG.
+CFExpr buildFromStructuredTree(
+    const StructuredTree &Tree, const StructuredCFG &Cfg,
+    const std::map<BlockId, ActionId> &BlockActions = {},
+    const std::map<PayloadId, CondId> &CondIds = {},
+    const std::map<PayloadId, SwitchId> &SwitchIds = {},
+    std::string *Error = nullptr);
+
+// Verifies that Tree is equivalent to the StructuredCFG rooted at Entry.
+// Payloads are canonicalized across OriginalCfg, PostCfg and the reachable
+// tree exclusively through the explicit payloadOrigin chains maintained by
+// StructuredCFG; payloadKey values are deliberately ignored because distinct
+// void/discarded statements can share a structural key.  Action signatures
+// (canonical statement payload sequences) and switch case keys are aligned
+// through the same origin classes.
+// This interface verifies StructuredCFG <-> StructuredTree abstract control-
+// flow equivalence.  For Solidity, final rendered semantics additionally rely
+// on the zero-goto rendering contract (together with this verifier).
+// OriginalCfg is lowered with buildFromStructuredCFG and Tree with
+// buildFromStructuredTree, then both expressions are compared with verifyExprs.
+VerifyResult verifyStructuredTreeEquivalence(
+    const StructuredCFG &OriginalCfg, BlockId Entry,
+    const StructuredCFG &PostCfg, const StructuredTree &Tree,
+    VerifyMode Mode = VerifyMode::WholeFunction);
+
 } // namespace notdec::backend::structuring::cfgkat
 
 #endif // NOTDEC_BACKENDS_STRUCTURING_CFGKATVERIFIER_H

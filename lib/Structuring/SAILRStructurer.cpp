@@ -109,10 +109,19 @@ filterByReturnTarget(const StructuredCFG &Cfg, const MutableRegionGraph &Graph,
 } // namespace
 
 StructuredTree SAILRStructurer::structure(const StructuredCFG &Cfg) {
+  return structure(Cfg, nullptr);
+}
+
+StructuredTree SAILRStructurer::structure(const StructuredCFG &Cfg,
+                                          StructuredCFG *OutCfg) {
   StructuringOptimizationPipeline Pipeline =
       buildSAILRDeoptimizationPipeline(DeoptOptions);
   StructuringOptimizationPipelineResult Result = Pipeline.run(Cfg, *this);
-  return PhoenixStructurer::structure(Result.Changed ? Result.Output : Cfg);
+  const StructuredCFG &StructuredCfg = Result.Changed ? Result.Output : Cfg;
+  if (OutCfg != nullptr) {
+    *OutCfg = StructuredCfg;
+  }
+  return PhoenixStructurer::structure(StructuredCfg);
 }
 
 std::vector<VirtualEdge> SAILRStructurer::orderVirtualizableEdges(

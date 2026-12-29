@@ -1,4 +1,8 @@
 #include "notdec-backends/Structuring/CFGKATVerifier.h"
+#include "notdec-backends/Structuring/PhoenixStructurer.h"
+#include "notdec-backends/Structuring/RegionSimplifier.h"
+#include "notdec-backends/Structuring/SAILRStructurer.h"
+#include "notdec-backends/Structuring/StructurerRegistry.h"
 
 #include <algorithm>
 #include <chrono>
@@ -119,6 +123,147 @@ void expectError(const std::string &Name, const CFExpr &Lhs, const CFExpr &Rhs,
   check(!Result.Witness.has_value(), Name + ": error result must not have witness");
   check(Result.Error.find(Needle) != std::string::npos,
         Name + ": error '" + Result.Error + "' lacks '" + Needle + "'");
+}
+
+StructuredNode treeNode(StructuredNodeKind Kind,
+                        BlockId Block = InvalidBlockId) {
+  StructuredNode Node;
+  Node.Kind = Kind;
+  Node.Block = Block;
+  return Node;
+}
+
+StructuredNode treeBasicBlock(BlockId Block,
+                              std::vector<PayloadId> Statements = {}) {
+  StructuredNode Node = treeNode(StructuredNodeKind::BasicBlock, Block);
+  for (PayloadId Id : Statements) {
+    Node.Statements.push_back(PayloadRef{Id});
+  }
+  return Node;
+}
+
+StructuredNode treeLabel(BlockId Block) {
+  return treeNode(StructuredNodeKind::Label, Block);
+}
+
+StructuredNode treeGoto(BlockId Target) {
+  StructuredNode Node = treeNode(StructuredNodeKind::Goto);
+  Node.Target = Target;
+  return Node;
+}
+
+StructuredNode treeIf(PayloadId Condition, NodeId Then, NodeId Else,
+                      bool Negated = false,
+                      BlockId Block = InvalidBlockId) {
+  StructuredNode Node = treeNode(StructuredNodeKind::If, Block);
+  Node.Condition = PayloadRef{Condition};
+  Node.ConditionNegated = Negated;
+  Node.Then = Then;
+  Node.Else = Else;
+  return Node;
+}
+
+StructuredNode treeWhile(PayloadId Condition, NodeId Body,
+                         bool Negated = false,
+                         BlockId Block = InvalidBlockId) {
+  StructuredNode Node = treeNode(StructuredNodeKind::While, Block);
+  Node.Condition = PayloadRef{Condition};
+  Node.ConditionNegated = Negated;
+  Node.Body = Body;
+  return Node;
+}
+
+StructuredNode treeDoWhile(PayloadId Condition, NodeId Body,
+                           bool Negated = false,
+                           BlockId Block = InvalidBlockId) {
+  StructuredNode Node = treeNode(StructuredNodeKind::DoWhile, Block);
+  Node.Condition = PayloadRef{Condition};
+  Node.ConditionNegated = Negated;
+  Node.Body = Body;
+  return Node;
+}
+
+CFExpr buildTreeChecked(
+    const std::string &Name, const StructuredTree &Tree,
+    const StructuredCFG &Cfg,
+    const std::map<BlockId, ActionId> &BlockActions = {},
+    const std::map<PayloadId, CondId> &CondIds = {},
+    const std::map<PayloadId, SwitchId> &SwitchIds = {}) {
+  std::string Error = "stale";
+  CFExpr Expr = buildFromStructuredTree(Tree, Cfg, BlockActions, CondIds,
+                                        SwitchIds, &Error);
+  check(Error.empty(), Name + ": build failed: '" + Error + "'");
+  if (!Error.empty()) {
+    return CFExpr::Empty();
+  }
+  std::string CompileError;
+  CFAutomaton Automaton = buildAutomaton(Expr, &CompileError);
+  check(Automaton.valid(),
+        Name + ": built expression failed compilation: " + CompileError);
+  return Expr;
+}
+
+void expectTreeBuildError(const std::string &Name, const StructuredTree &Tree,
+                          const StructuredCFG &Cfg,
+                          const std::string &Needle) {
+  std::string Error = "stale";
+  CFExpr Bad = buildFromStructuredTree(Tree, Cfg, {}, {}, {}, &Error);
+  check(!Error.empty(), Name + ": expected explicit build error");
+  check(Error.find(Needle) != std::string::npos,
+        Name + ": error '" + Error + "' lacks '" + Needle + "'");
+  VerifyResult Invalid = verifyExprs(Bad, CFExpr::Empty());
+  check(!Invalid.Equivalent, Name + ": invalid expression must not verify");
+  check(!Invalid.Error.empty(),
+        Name + ": invalid expression must fail validation: '" + Invalid.Error +
+            "'");
+  check(!Invalid.Witness.has_value(),
+        Name + ": invalid expression must not produce witness");
+}
+
+VerifyResult expectStructuredTreeEquivalent(
+    const std::string &Name, const StructuredCFG &OriginalCfg, BlockId Entry,
+    const StructuredCFG &PostCfg, const StructuredTree &Tree,
+    VerifyMode Mode = VerifyMode::WholeFunction) {
+  VerifyResult Result =
+      verifyStructuredTreeEquivalence(OriginalCfg, Entry, PostCfg, Tree, Mode);
+  check(Result.Equivalent,
+        Name + ": expected equivalent, got error='" + Result.Error + "'");
+  check(Result.Error.empty(), Name + ": unexpected error '" + Result.Error +
+                                  "'");
+  check(!Result.Witness.has_value(),
+        Name + ": equivalent result must not have witness");
+  return Result;
+}
+
+VerifyResult expectStructuredTreeNotEquivalent(
+    const std::string &Name, const StructuredCFG &OriginalCfg, BlockId Entry,
+    const StructuredCFG &PostCfg, const StructuredTree &Tree,
+    VerifyMode Mode = VerifyMode::WholeFunction) {
+  VerifyResult Result =
+      verifyStructuredTreeEquivalence(OriginalCfg, Entry, PostCfg, Tree, Mode);
+  check(!Result.Equivalent, Name + ": expected non-equivalent");
+  check(Result.Error.empty(), Name + ": unexpected error '" + Result.Error +
+                                  "'");
+  check(Result.Witness.has_value(), Name + ": missing counterexample witness");
+  if (Result.Witness) {
+    checkWitnessShape(*Result.Witness, Name);
+  }
+  return Result;
+}
+
+VerifyResult expectStructuredTreeError(
+    const std::string &Name, const StructuredCFG &OriginalCfg, BlockId Entry,
+    const StructuredCFG &PostCfg, const StructuredTree &Tree,
+    const std::string &Needle) {
+  VerifyResult Result =
+      verifyStructuredTreeEquivalence(OriginalCfg, Entry, PostCfg, Tree);
+  check(!Result.Equivalent, Name + ": error result must not be equivalent");
+  check(!Result.Error.empty(), Name + ": expected explicit error");
+  check(!Result.Witness.has_value(),
+        Name + ": error result must not have witness");
+  check(Result.Error.find(Needle) != std::string::npos,
+        Name + ": error '" + Result.Error + "' lacks '" + Needle + "'");
+  return Result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,6 +1179,1532 @@ void testComplexityLimitIndicatorSpace() {
 }
 
 // ---------------------------------------------------------------------------
+// StructuredTree construction and end-to-end verification
+// ---------------------------------------------------------------------------
+
+void testStructuredTreeBasicBlocksAndTerminals() {
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {1000})));
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built = buildTreeChecked("tree_basic_sequence", Tree, EmptyCfg);
+    expectEquivalent(
+        "tree_basic_sequence", Built,
+        CFExpr::Seq(CFExpr::Action(0), CFExpr::Action(1), CFExpr::Return()));
+  }
+
+  {
+    StructuredCFG RetCfg;
+    RetCfg.addBlock(
+        makeCFGBlock(0, {}, TerminatorKind::Return, /*HasStatements=*/false));
+    RetCfg.addBlock(makeCFGBlock(
+        1, {}, TerminatorKind::Unreachable, /*HasStatements=*/false));
+
+    StructuredTree ImplicitRet;
+    ImplicitRet.setRoot(ImplicitRet.addNode(treeBasicBlock(0, {500})));
+    CFExpr BuiltRet =
+        buildTreeChecked("tree_terminal_return_implicit", ImplicitRet, RetCfg);
+    expectEquivalent("tree_terminal_return_implicit", BuiltRet,
+                     CFExpr::Seq(CFExpr::Action(0), CFExpr::Return()));
+
+    StructuredTree ExplicitRet;
+    {
+      StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+      Root.Children.push_back(ExplicitRet.addNode(treeBasicBlock(0, {500})));
+      Root.Children.push_back(
+          ExplicitRet.addNode(treeNode(StructuredNodeKind::Return)));
+      ExplicitRet.setRoot(ExplicitRet.addNode(std::move(Root)));
+    }
+    CFExpr BuiltExplicitRet = buildTreeChecked(
+        "tree_terminal_return_explicit", ExplicitRet, RetCfg);
+    expectEquivalent("tree_terminal_return_explicit", BuiltExplicitRet,
+                     CFExpr::Seq(CFExpr::Action(0), CFExpr::Return()));
+
+    StructuredTree EmptyRet;
+    EmptyRet.setRoot(EmptyRet.addNode(treeBasicBlock(0, {})));
+    CFExpr BuiltEmptyRet =
+        buildTreeChecked("tree_terminal_return_empty", EmptyRet, RetCfg);
+    expectEquivalent("tree_terminal_return_empty", BuiltEmptyRet,
+                     CFExpr::Return());
+
+    StructuredTree EmptyExplicitRet;
+    {
+      StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+      Root.Children.push_back(EmptyExplicitRet.addNode(treeBasicBlock(0, {})));
+      Root.Children.push_back(
+          EmptyExplicitRet.addNode(treeNode(StructuredNodeKind::Return)));
+      EmptyExplicitRet.setRoot(EmptyExplicitRet.addNode(std::move(Root)));
+    }
+    CFExpr BuiltEmptyExplicitRet = buildTreeChecked(
+        "tree_terminal_return_empty_explicit", EmptyExplicitRet, RetCfg);
+    expectEquivalent("tree_terminal_return_empty_explicit",
+                     BuiltEmptyExplicitRet, CFExpr::Return());
+
+    StructuredTree ImplicitUnreachable;
+    ImplicitUnreachable.setRoot(
+        ImplicitUnreachable.addNode(treeBasicBlock(1, {501})));
+    CFExpr BuiltUnreachable = buildTreeChecked(
+        "tree_terminal_unreachable_implicit", ImplicitUnreachable, RetCfg);
+    expectEquivalent(
+        "tree_terminal_unreachable_implicit", BuiltUnreachable,
+        CFExpr::Seq(CFExpr::Action(1), CFExpr::Unreachable()));
+
+    StructuredTree ExplicitUnreachable;
+    {
+      StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+      Root.Children.push_back(
+          ExplicitUnreachable.addNode(treeBasicBlock(1, {501})));
+      Root.Children.push_back(ExplicitUnreachable.addNode(
+          treeNode(StructuredNodeKind::Unreachable)));
+      ExplicitUnreachable.setRoot(
+          ExplicitUnreachable.addNode(std::move(Root)));
+    }
+    CFExpr BuiltExplicitUnreachable = buildTreeChecked(
+        "tree_terminal_unreachable_explicit", ExplicitUnreachable, RetCfg);
+    expectEquivalent(
+        "tree_terminal_unreachable_explicit", BuiltExplicitUnreachable,
+        CFExpr::Seq(CFExpr::Action(1), CFExpr::Unreachable()));
+
+    StructuredTree EmptyUnreachable;
+    EmptyUnreachable.setRoot(
+        EmptyUnreachable.addNode(treeBasicBlock(1, {})));
+    CFExpr BuiltEmptyUnreachable = buildTreeChecked(
+        "tree_terminal_unreachable_empty", EmptyUnreachable, RetCfg);
+    expectEquivalent("tree_terminal_unreachable_empty", BuiltEmptyUnreachable,
+                     CFExpr::Unreachable());
+  }
+
+  {
+    StructuredCFG EmptyCfg;
+    StructuredTree MissingBlockTree;
+    {
+      StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+      Root.Children.push_back(
+          MissingBlockTree.addNode(treeBasicBlock(77, {900})));
+      Root.Children.push_back(
+          MissingBlockTree.addNode(treeNode(StructuredNodeKind::Return)));
+      MissingBlockTree.setRoot(MissingBlockTree.addNode(std::move(Root)));
+    }
+    CFExpr Built = buildTreeChecked("tree_missing_cfg_block",
+                                    MissingBlockTree, EmptyCfg);
+    expectEquivalent("tree_missing_cfg_block", Built,
+                     CFExpr::Seq(CFExpr::Action(77), CFExpr::Return()));
+
+    StructuredTree MissingBlockNoTerminal;
+    MissingBlockNoTerminal.setRoot(
+        MissingBlockNoTerminal.addNode(treeBasicBlock(77, {900})));
+    CFExpr NoTerminal = buildTreeChecked("tree_missing_cfg_block_no_terminal",
+                                         MissingBlockNoTerminal, EmptyCfg);
+    expectEquivalent("tree_missing_cfg_block_no_terminal", NoTerminal,
+                     CFExpr::Action(77));
+
+    StructuredTree ExplicitTerminalOnly;
+    ExplicitTerminalOnly.setRoot(ExplicitTerminalOnly.addNode(
+        treeNode(StructuredNodeKind::Unreachable)));
+    CFExpr TerminalOnly = buildTreeChecked(
+        "tree_explicit_unreachable_only", ExplicitTerminalOnly, EmptyCfg);
+    expectEquivalent("tree_explicit_unreachable_only", TerminalOnly,
+                     CFExpr::Unreachable());
+  }
+}
+
+void testStructuredTreeIfWhileDoWhileInfinite() {
+  {
+    StructuredTree Tree;
+    StructuredNode IfNode = treeIf(7, InvalidNodeId, InvalidNodeId);
+    IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    IfNode.Else = Tree.addNode(treeNode(StructuredNodeKind::Unreachable));
+    Tree.setRoot(Tree.addNode(std::move(IfNode)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built = buildTreeChecked(
+        "tree_if_semantic", Tree, EmptyCfg, {}, {{7, 3}}, {});
+    expectEquivalent("tree_if_semantic", Built,
+                     CFExpr::If(cond(3), CFExpr::Return(),
+                                CFExpr::Unreachable()));
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If);
+    IfNode.Condition = PayloadRef{7};
+    IfNode.Children.push_back(
+        Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(IfNode)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built = buildTreeChecked(
+        "tree_if_children_fallback", Tree, EmptyCfg, {}, {{7, 3}}, {});
+    expectEquivalent("tree_if_children_fallback", Built,
+                     CFExpr::If(cond(3), CFExpr::Return(), CFExpr::Empty()));
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode WhileNode = treeWhile(8, InvalidNodeId);
+    StructuredNode Body = treeNode(StructuredNodeKind::Sequence);
+    Body.Children.push_back(Tree.addNode(treeBasicBlock(1, {100})));
+    StructuredNode IfNode = treeIf(9, InvalidNodeId, InvalidNodeId);
+    IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Break));
+    IfNode.Else = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+    Body.Children.push_back(Tree.addNode(std::move(IfNode)));
+    WhileNode.Body = Tree.addNode(std::move(Body));
+    Tree.setRoot(Tree.addNode(std::move(WhileNode)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built = buildTreeChecked(
+        "tree_while_break", Tree, EmptyCfg, {}, {{8, 4}, {9, 5}}, {});
+    expectEquivalent(
+        "tree_while_break", Built,
+        CFExpr::While(cond(4),
+                      CFExpr::Seq(CFExpr::Action(1),
+                                  CFExpr::If(cond(5), CFExpr::Break(),
+                                             CFExpr::Empty()))));
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode WhileNode = treeWhile(8, InvalidNodeId);
+    StructuredNode Body = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode IfNode = treeIf(9, InvalidNodeId, InvalidNodeId);
+    IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Continue));
+    IfNode.Else = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+    Body.Children.push_back(Tree.addNode(std::move(IfNode)));
+    Body.Children.push_back(Tree.addNode(treeBasicBlock(1, {100})));
+    WhileNode.Body = Tree.addNode(std::move(Body));
+    Tree.setRoot(Tree.addNode(std::move(WhileNode)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built = buildTreeChecked(
+        "tree_while_continue", Tree, EmptyCfg, {}, {{8, 4}, {9, 5}}, {});
+    expectEquivalent(
+        "tree_while_continue", Built,
+        CFExpr::While(cond(4),
+                      CFExpr::Seq(
+                          CFExpr::If(cond(5), CFExpr::Continue(),
+                                     CFExpr::Empty()),
+                          CFExpr::Action(1))));
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode DoWhileNode = treeDoWhile(10, InvalidNodeId);
+    StructuredNode Body = treeNode(StructuredNodeKind::Sequence);
+    Body.Children.push_back(Tree.addNode(treeBasicBlock(3, {300})));
+    StructuredNode ContinueIf = treeIf(11, InvalidNodeId, InvalidNodeId);
+    ContinueIf.Then =
+        Tree.addNode(treeNode(StructuredNodeKind::Continue));
+    ContinueIf.Else = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+    Body.Children.push_back(Tree.addNode(std::move(ContinueIf)));
+    StructuredNode BreakIf = treeIf(12, InvalidNodeId, InvalidNodeId);
+    BreakIf.Then = Tree.addNode(treeNode(StructuredNodeKind::Break));
+    BreakIf.Else = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+    Body.Children.push_back(Tree.addNode(std::move(BreakIf)));
+    DoWhileNode.Body = Tree.addNode(std::move(Body));
+    Tree.setRoot(Tree.addNode(std::move(DoWhileNode)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built = buildTreeChecked(
+        "tree_do_while_break_continue", Tree, EmptyCfg, {},
+        {{10, 6}, {11, 7}, {12, 8}}, {});
+    expectEquivalent(
+        "tree_do_while_break_continue", Built,
+        CFExpr::DoWhile(
+            CFExpr::Seq(
+                CFExpr::Action(3),
+                CFExpr::If(cond(7), CFExpr::Continue(), CFExpr::Empty()),
+                CFExpr::If(cond(8), CFExpr::Break(), CFExpr::Empty())),
+            cond(6)));
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Loop = treeNode(StructuredNodeKind::InfiniteLoop);
+    StructuredNode Body = treeNode(StructuredNodeKind::Sequence);
+    Body.Children.push_back(Tree.addNode(treeBasicBlock(2, {200})));
+    StructuredNode BreakIf = treeIf(11, InvalidNodeId, InvalidNodeId);
+    BreakIf.Then = Tree.addNode(treeNode(StructuredNodeKind::Break));
+    BreakIf.Else = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+    Body.Children.push_back(Tree.addNode(std::move(BreakIf)));
+    StructuredNode ContinueIf = treeIf(12, InvalidNodeId, InvalidNodeId);
+    ContinueIf.Then =
+        Tree.addNode(treeNode(StructuredNodeKind::Continue));
+    ContinueIf.Else = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+    Body.Children.push_back(Tree.addNode(std::move(ContinueIf)));
+    Loop.Body = Tree.addNode(std::move(Body));
+    Tree.setRoot(Tree.addNode(std::move(Loop)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built = buildTreeChecked(
+        "tree_infinite_loop", Tree, EmptyCfg, {}, {{11, 7}, {12, 8}}, {});
+    expectEquivalent(
+        "tree_infinite_loop", Built,
+        CFExpr::While(
+            BoolExpr::True(),
+            CFExpr::Seq(
+                CFExpr::Action(2),
+                CFExpr::If(cond(7), CFExpr::Break(), CFExpr::Empty()),
+                CFExpr::If(cond(8), CFExpr::Continue(), CFExpr::Empty()))));
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode IfNode =
+        treeIf(7, InvalidNodeId, InvalidNodeId, /*Negated=*/true);
+    IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Unreachable));
+    IfNode.Else = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    Tree.setRoot(Tree.addNode(std::move(IfNode)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built = buildTreeChecked(
+        "tree_if_negated", Tree, EmptyCfg, {}, {{7, 3}}, {});
+    expectEquivalent("tree_if_negated", Built,
+                     CFExpr::If(cond(3), CFExpr::Return(),
+                                CFExpr::Unreachable()));
+  }
+}
+
+void testStructuredTreeGotoAndLabels() {
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {100})));
+    Root.Children.push_back(Tree.addNode(treeGoto(1)));
+    Root.Children.push_back(Tree.addNode(treeLabel(1)));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built =
+        buildTreeChecked("tree_goto_explicit_label", Tree, EmptyCfg);
+    expectEquivalent(
+        "tree_goto_explicit_label", Built,
+        CFExpr::Seq(CFExpr::Action(0), CFExpr::Goto(0), CFExpr::Label(0),
+                    CFExpr::Return()));
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(treeLabel(1)));
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {100})));
+    Root.Children.push_back(Tree.addNode(treeLabel(1)));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built =
+        buildTreeChecked("tree_duplicate_label_dedup", Tree, EmptyCfg);
+    expectEquivalent("tree_duplicate_label_dedup", Built,
+                     CFExpr::Seq(CFExpr::Label(0), CFExpr::Action(0),
+                                 CFExpr::Return()));
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {100})));
+    Root.Children.push_back(Tree.addNode(treeGoto(1)));
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(1, {200})));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built =
+        buildTreeChecked("tree_goto_implicit_label", Tree, EmptyCfg);
+    expectEquivalent(
+        "tree_goto_implicit_label", Built,
+        CFExpr::Seq(CFExpr::Action(0), CFExpr::Goto(0), CFExpr::Label(0),
+                    CFExpr::Action(1), CFExpr::Return()));
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Body = treeNode(StructuredNodeKind::Sequence);
+    Body.Children.push_back(Tree.addNode(treeBasicBlock(0, {100})));
+    StructuredNode GotoIf = treeIf(21, InvalidNodeId, InvalidNodeId);
+    GotoIf.Then = Tree.addNode(treeGoto(1));
+    GotoIf.Else = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+    Body.Children.push_back(Tree.addNode(std::move(GotoIf)));
+    StructuredNode Loop = treeDoWhile(20, InvalidNodeId);
+    Loop.Block = 1;
+    Loop.Body = Tree.addNode(std::move(Body));
+    Tree.setRoot(Tree.addNode(std::move(Loop)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built = buildTreeChecked(
+        "tree_do_while_implicit_label", Tree, EmptyCfg, {},
+        {{20, 0}, {21, 1}}, {});
+    expectEquivalent("tree_do_while_implicit_label", Built,
+                     CFExpr::DoWhile(CFExpr::Action(0), cond(0)));
+  }
+}
+
+void testStructuredTreeTopLevelTargetedBreakContinue() {
+  StructuredCFG EmptyCfg;
+
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode BreakNode = treeNode(StructuredNodeKind::Break);
+    BreakNode.Target = 1;
+    Root.Children.push_back(Tree.addNode(std::move(BreakNode)));
+    Root.Children.push_back(Tree.addNode(treeLabel(1)));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+
+    CFExpr Built =
+        buildTreeChecked("tree_top_level_targeted_break", Tree, EmptyCfg);
+    check(Built.Kind == CFExpr::Kind::Seq && Built.Children.size() == 3 &&
+              Built.Children[0].Kind == CFExpr::Kind::Goto &&
+              Built.Children[0].LabelValue == 0 &&
+              Built.Children[1].Kind == CFExpr::Kind::Label &&
+              Built.Children[1].LabelValue == 0 &&
+              Built.Children[2].Kind == CFExpr::Kind::Return,
+          "tree_top_level_targeted_break: expected Goto(0)/Label(0)/Return");
+    expectEquivalent(
+        "tree_top_level_targeted_break", Built,
+        CFExpr::Seq(CFExpr::Goto(0), CFExpr::Label(0), CFExpr::Return()));
+    expectEquivalent("tree_top_level_targeted_break_vs_return", Built,
+                     CFExpr::Return());
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode ContinueNode = treeNode(StructuredNodeKind::Continue);
+    ContinueNode.Target = 1;
+    Root.Children.push_back(Tree.addNode(std::move(ContinueNode)));
+    Root.Children.push_back(Tree.addNode(treeLabel(1)));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+
+    CFExpr Built =
+        buildTreeChecked("tree_top_level_targeted_continue", Tree, EmptyCfg);
+    check(Built.Kind == CFExpr::Kind::Seq && Built.Children.size() == 3 &&
+              Built.Children[0].Kind == CFExpr::Kind::Goto &&
+              Built.Children[0].LabelValue == 0 &&
+              Built.Children[1].Kind == CFExpr::Kind::Label &&
+              Built.Children[1].LabelValue == 0 &&
+              Built.Children[2].Kind == CFExpr::Kind::Return,
+          "tree_top_level_targeted_continue: expected Goto(0)/Label(0)/"
+          "Return");
+    expectEquivalent(
+        "tree_top_level_targeted_continue", Built,
+        CFExpr::Seq(CFExpr::Goto(0), CFExpr::Label(0), CFExpr::Return()));
+    expectEquivalent("tree_top_level_targeted_continue_vs_return", Built,
+                     CFExpr::Return());
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode BreakNode = treeNode(StructuredNodeKind::Break);
+    BreakNode.Target = 1;
+    Root.Children.push_back(Tree.addNode(std::move(BreakNode)));
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(1, {200})));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+
+    CFExpr Built = buildTreeChecked(
+        "tree_top_level_targeted_break_implicit_label", Tree, EmptyCfg);
+    expectEquivalent(
+        "tree_top_level_targeted_break_implicit_label", Built,
+        CFExpr::Seq(CFExpr::Goto(0), CFExpr::Label(0), CFExpr::Action(1),
+                    CFExpr::Return()));
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Break)));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    expectTreeBuildError("tree_break_outside_loop_invalid_target", Tree,
+                         EmptyCfg, "break outside loop or switch");
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(
+        Tree.addNode(treeNode(StructuredNodeKind::Continue)));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    expectTreeBuildError("tree_continue_outside_loop_invalid_target", Tree,
+                         EmptyCfg, "continue outside loop");
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode BreakNode = treeNode(StructuredNodeKind::Break);
+    BreakNode.Target = 42;
+    Root.Children.push_back(Tree.addNode(std::move(BreakNode)));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    expectTreeBuildError("tree_break_outside_loop_undefined_target", Tree,
+                         EmptyCfg, "undefined goto target block");
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode ContinueNode = treeNode(StructuredNodeKind::Continue);
+    ContinueNode.Target = 42;
+    Root.Children.push_back(Tree.addNode(std::move(ContinueNode)));
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    expectTreeBuildError("tree_continue_outside_loop_undefined_target", Tree,
+                         EmptyCfg, "undefined goto target block");
+  }
+}
+
+void testStructuredTreeSwitchBreakSemantics() {
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(7, {700})));
+
+  StructuredNode CaseBody = treeNode(StructuredNodeKind::Sequence);
+  CaseBody.Children.push_back(Tree.addNode(treeBasicBlock(8, {800})));
+  StructuredNode EarlyBreakIf = treeIf(52, InvalidNodeId, InvalidNodeId);
+  EarlyBreakIf.Then = Tree.addNode(treeNode(StructuredNodeKind::Break));
+  EarlyBreakIf.Else = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+  CaseBody.Children.push_back(Tree.addNode(std::move(EarlyBreakIf)));
+  CaseBody.Children.push_back(Tree.addNode(treeBasicBlock(9, {900})));
+  CaseBody.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Break)));
+  NodeId CaseBodyId = Tree.addNode(std::move(CaseBody));
+
+  StructuredNode DefaultBody = treeNode(StructuredNodeKind::Sequence);
+  DefaultBody.Children.push_back(Tree.addNode(treeBasicBlock(10, {1000})));
+  DefaultBody.Children.push_back(
+      Tree.addNode(treeNode(StructuredNodeKind::Return)));
+  NodeId DefaultBodyId = Tree.addNode(std::move(DefaultBody));
+
+  StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch);
+  SwitchNode.Condition = PayloadRef{50};
+  SwitchNode.StructuredCases.push_back(
+      {PayloadRef{51}, InvalidBlockId, CaseBodyId});
+  SwitchNode.Default = DefaultBodyId;
+  Root.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  StructuredCFG EmptyCfg;
+  std::map<BlockId, ActionId> Actions = {
+      {7, 10}, {8, 20}, {9, 30}, {10, 40}};
+  CFExpr Built = buildTreeChecked("tree_switch_breaks", Tree, EmptyCfg,
+                                  Actions, {{52, 5}}, {{50, 6}});
+  CFExpr Expected = CFExpr::Seq(
+      CFExpr::Action(10),
+      CFExpr::Seq(
+          CFExpr::Switch(
+              6,
+              {{51, CFExpr::Seq(CFExpr::Action(20),
+                                CFExpr::If(cond(5), CFExpr::Goto(0),
+                                           CFExpr::Empty()),
+                                CFExpr::Action(30), CFExpr::Goto(0))}},
+              CFExpr::Seq(CFExpr::Action(40), CFExpr::Return())),
+          CFExpr::Label(0)));
+  expectEquivalent("tree_switch_breaks", Built, Expected,
+                   VerifyMode::LocalRegion);
+}
+
+void testStructuredTreeCustomMappingsAndDefaults() {
+  {
+    StructuredTree Tree;
+    Tree.setRoot(Tree.addNode(treeBasicBlock(5, {700})));
+    StructuredCFG Cfg;
+    Cfg.addBlock(
+        makeCFGBlock(5, {}, TerminatorKind::Return, /*HasStatements=*/false));
+    CFExpr Built = buildFromStructuredTree(Tree, Cfg);
+    expectEquivalent("tree_default_arguments", Built,
+                     CFExpr::Seq(CFExpr::Action(5), CFExpr::Return()));
+  }
+
+  {
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeBranchBlock(0, {1, 2}, 77, false));
+    Cfg.addBlock(makeCFGBlock(1, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Return, true));
+    StructuredTree Tree;
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If, 0);
+    IfNode.Condition = PayloadRef{77};
+    IfNode.Then = Tree.addNode(treeBasicBlock(1, {1001}));
+    IfNode.Else = Tree.addNode(treeBasicBlock(2, {1002}));
+    Tree.setRoot(Tree.addNode(std::move(IfNode)));
+    std::map<BlockId, ActionId> Actions = {{1, 11}, {2, 22}};
+    std::map<PayloadId, CondId> CondIds = {{77, 9}};
+    CFExpr Built = buildTreeChecked("tree_custom_condition_actions", Tree, Cfg,
+                                    Actions, CondIds);
+    CFExpr Expected = CFExpr::If(
+        cond(9), CFExpr::Seq(CFExpr::Action(11), CFExpr::Return()),
+        CFExpr::Seq(CFExpr::Action(22), CFExpr::Return()));
+    expectEquivalent("tree_custom_condition_actions", Built, Expected);
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode CaseBody = treeNode(StructuredNodeKind::Sequence);
+    CaseBody.Children.push_back(
+        Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch);
+    SwitchNode.Condition = PayloadRef{88};
+    SwitchNode.StructuredCases.push_back(
+        {PayloadRef{99}, InvalidBlockId, Tree.addNode(std::move(CaseBody))});
+    Tree.setRoot(Tree.addNode(std::move(SwitchNode)));
+    StructuredCFG EmptyCfg;
+    CFExpr Built = buildTreeChecked("tree_custom_switch_id", Tree, EmptyCfg,
+                                    {}, {}, {{88, 3}});
+    CFExpr Expected = CFExpr::Seq(
+        CFExpr::Switch(3, {{99, CFExpr::Return()}}, CFExpr::Empty()),
+        CFExpr::Label(0));
+    expectEquivalent("tree_custom_switch_id", Built, Expected,
+                     VerifyMode::LocalRegion);
+  }
+}
+
+struct CopiedTreeFixture {
+  StructuredCFG OriginalCfg;
+  StructuredCFG PostCfg;
+  StructuredTree Tree;
+  BlockId Entry = 0;
+};
+
+CopiedTreeFixture makeCopiedBranchSwitchFixture(bool UseOrigin) {
+  CopiedTreeFixture Fixture;
+  StructuredCFG &Cfg = Fixture.PostCfg;
+
+  CFGBlock Branch;
+  Branch.Id = 0;
+  Branch.Terminator = TerminatorKind::Branch;
+  Branch.Condition = PayloadRef{50};
+  Branch.Statements.push_back(PayloadRef{100});
+  Branch.Successors = {1, 2};
+  Cfg.addBlock(std::move(Branch));
+  Cfg.addBlock(makeCFGBlock(1, {3}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(2, {3}, TerminatorKind::Fallthrough, true));
+
+  CFGBlock Switch;
+  Switch.Id = 3;
+  Switch.Terminator = TerminatorKind::Switch;
+  Switch.Condition = PayloadRef{51};
+  Switch.Statements.push_back(PayloadRef{103});
+  Switch.Successors = {4, 5}; // default first
+  Switch.Cases.push_back(
+      {PayloadRef{52}, 5, std::int64_t{-7}});
+  Cfg.addBlock(std::move(Switch));
+  Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(5, {}, TerminatorKind::Return, true));
+  Fixture.OriginalCfg = Cfg;
+
+  BlockId CopyBranch = Cfg.duplicateBlock(0, {1, 2});
+  BlockId CopySwitch = Cfg.duplicateBlock(3, {4, 5});
+  check(CopyBranch != InvalidBlockId && CopySwitch != InvalidBlockId,
+        "copied_tree_fixture: duplicateBlock failed");
+  if (CopyBranch == InvalidBlockId || CopySwitch == InvalidBlockId) {
+    return Fixture;
+  }
+
+  const PayloadId NewStmtBranch = 2000;
+  const PayloadId NewCondBranch = 2001;
+  const PayloadId NewStmtSwitch = 2002;
+  const PayloadId NewCondSwitch = 2003;
+  const PayloadId NewCaseValue = 2004;
+  auto LinkPayload = [&](PayloadId NewId, PayloadId OldId) {
+    if (UseOrigin) {
+      Cfg.setPayloadOrigin(NewId, OldId);
+    } else {
+      const std::size_t Key = 4000 + static_cast<std::size_t>(OldId);
+      Cfg.setPayloadKey(NewId, Key);
+      Cfg.setPayloadKey(OldId, Key);
+    }
+  };
+  LinkPayload(NewStmtBranch, 100);
+  LinkPayload(NewCondBranch, 50);
+  LinkPayload(NewStmtSwitch, 103);
+  LinkPayload(NewCondSwitch, 51);
+  LinkPayload(NewCaseValue, 52);
+
+  StructuredTree &Tree = Fixture.Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(
+      Tree.addNode(treeBasicBlock(CopyBranch, {NewStmtBranch})));
+  StructuredNode IfNode =
+      treeIf(NewCondBranch, InvalidNodeId, InvalidNodeId, false, CopyBranch);
+  IfNode.Then = Tree.addNode(treeGoto(1));
+  IfNode.Else = Tree.addNode(treeGoto(2));
+  Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+  Root.Children.push_back(Tree.addNode(treeLabel(1)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+  Root.Children.push_back(Tree.addNode(treeGoto(3)));
+  Root.Children.push_back(Tree.addNode(treeLabel(2)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+  Root.Children.push_back(Tree.addNode(treeGoto(3)));
+  Root.Children.push_back(Tree.addNode(treeLabel(3)));
+  Root.Children.push_back(
+      Tree.addNode(treeBasicBlock(CopySwitch, {NewStmtSwitch})));
+  StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, CopySwitch);
+  SwitchNode.Condition = PayloadRef{NewCondSwitch};
+  SwitchNode.StructuredCases.push_back(
+      {PayloadRef{NewCaseValue}, 5, Tree.addNode(treeGoto(5))});
+  SwitchNode.Default = Tree.addNode(treeGoto(4));
+  Root.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+  Root.Children.push_back(Tree.addNode(treeLabel(4)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(4, {1004})));
+  Root.Children.push_back(Tree.addNode(treeLabel(5)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(5, {1005})));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+  return Fixture;
+}
+
+void testVerifyTreeCopiedPayloadOrigins() {
+  CopiedTreeFixture Fixture = makeCopiedBranchSwitchFixture(true);
+  expectStructuredTreeEquivalent("tree_copied_payload_origins",
+                                 Fixture.OriginalCfg, Fixture.Entry,
+                                 Fixture.PostCfg,
+                                 Fixture.Tree, VerifyMode::WholeFunction);
+}
+
+void testVerifyTreeCopiedPayloadKeys() {
+  CopiedTreeFixture Fixture = makeCopiedBranchSwitchFixture(false);
+  expectStructuredTreeNotEquivalent("tree_copied_payload_keys_do_not_merge",
+                                    Fixture.OriginalCfg, Fixture.Entry,
+                                    Fixture.PostCfg, Fixture.Tree,
+                                    VerifyMode::WholeFunction);
+}
+
+void testVerifyTreeSwitchFallbackCaseKeyCanonical() {
+  StructuredCFG OriginalCfg;
+  {
+    CFGBlock Switch;
+    Switch.Id = 0;
+    Switch.Terminator = TerminatorKind::Switch;
+    Switch.Condition = PayloadRef{60};
+    Switch.Successors = {3, 1, 2};
+    Switch.Cases.push_back({PayloadRef{61}, 1});
+    Switch.Cases.push_back({PayloadRef{62}, 2});
+    OriginalCfg.addBlock(std::move(Switch));
+  }
+  OriginalCfg.addBlock(
+      makeCFGBlock(1, {3}, TerminatorKind::Fallthrough, true));
+  OriginalCfg.addBlock(
+      makeCFGBlock(2, {3}, TerminatorKind::Fallthrough, true));
+  OriginalCfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+
+  StructuredCFG PostCfg = OriginalCfg;
+  PostCfg.setPayloadOrigin(2061, 61);
+  PostCfg.setPayloadOrigin(2062, 62);
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, 0);
+  SwitchNode.Condition = PayloadRef{60};
+  SwitchNode.StructuredCases.push_back(
+      {PayloadRef{2061}, 1, Tree.addNode(treeGoto(1))});
+  SwitchNode.StructuredCases.push_back(
+      {PayloadRef{2062}, 2, Tree.addNode(treeGoto(2))});
+  SwitchNode.Default = Tree.addNode(treeGoto(3));
+  Root.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+  Root.Children.push_back(Tree.addNode(treeLabel(1)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+  Root.Children.push_back(Tree.addNode(treeGoto(3)));
+  Root.Children.push_back(Tree.addNode(treeLabel(2)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+  Root.Children.push_back(Tree.addNode(treeGoto(3)));
+  Root.Children.push_back(Tree.addNode(treeLabel(3)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(3, {1003})));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectStructuredTreeEquivalent(
+      "tree_switch_fallback_case_key_canonical", OriginalCfg, 0, PostCfg, Tree,
+      VerifyMode::WholeFunction);
+}
+
+void testVerifyTreeCounterexampleBareGoto() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 1, false));
+  Cfg.addBlock(makeCFGBlock(1, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Return, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeGoto(1)));
+  Root.Children.push_back(Tree.addNode(treeLabel(1)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  VerifyResult Result = expectStructuredTreeNotEquivalent(
+      "tree_missing_if_bare_goto", Cfg, 0, Cfg, Tree);
+  if (Result.Witness) {
+    check(Result.Witness->LhsActionSequence !=
+              Result.Witness->RhsActionSequence ||
+              Result.Witness->Steps.back().Divergence.find("executes action") !=
+                  std::string::npos,
+          "tree_missing_if_bare_goto: expected action divergence");
+  }
+}
+
+void testVerifyTreeLoopWrongUnreachableExit() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 10, false));
+  Cfg.addBlock(makeCFGBlock(1, {0}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Return, true));
+  CFGBlock UnreachableTail =
+      makeCFGBlock(3, {}, TerminatorKind::Unreachable, false);
+  UnreachableTail.Statements.push_back(PayloadRef{1002});
+  Cfg.addBlock(std::move(UnreachableTail));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  StructuredNode Loop = treeWhile(10, InvalidNodeId, false, 0);
+  Loop.Body = Tree.addNode(treeBasicBlock(1, {1001}));
+  Root.Children.push_back(Tree.addNode(std::move(Loop)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(3, {1002})));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  VerifyResult Result = expectStructuredTreeNotEquivalent(
+      "tree_loop_wrong_unreachable_exit", Cfg, 0, Cfg, Tree,
+      VerifyMode::LocalRegion);
+  if (Result.Witness && !Result.Witness->Steps.empty()) {
+    const CounterexampleStep &Final = Result.Witness->Steps.back();
+    check(Final.Divergence.find("unreachable") != std::string::npos,
+          "tree_loop_wrong_unreachable_exit: divergence should mention "
+          "unreachable: '" +
+              Final.Divergence + "'");
+    check(Final.Divergence.find("return") != std::string::npos,
+          "tree_loop_wrong_unreachable_exit: divergence should mention "
+          "return: '" +
+              Final.Divergence + "'");
+    check(!Final.Conditions.cond(0),
+          "tree_loop_wrong_unreachable_exit: expected loop exit condition "
+          "false");
+  }
+}
+
+void testVerifyTreeConditionNegationWrong() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 1, false));
+  Cfg.addBlock(makeCFGBlock(1, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Return, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  StructuredNode IfNode =
+      treeIf(1, InvalidNodeId, InvalidNodeId, /*Negated=*/true, 0);
+  IfNode.Then = Tree.addNode(treeGoto(1));
+  IfNode.Else = Tree.addNode(treeGoto(2));
+  Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+  Root.Children.push_back(Tree.addNode(treeLabel(1)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+  Root.Children.push_back(Tree.addNode(treeLabel(2)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  VerifyResult Result = expectStructuredTreeNotEquivalent(
+      "tree_condition_negation_wrong", Cfg, 0, Cfg, Tree);
+  if (Result.Witness) {
+    check(Result.Witness->LhsActionSequence !=
+              Result.Witness->RhsActionSequence ||
+              Result.Witness->Steps.back().Divergence.find("executes action") !=
+                  std::string::npos,
+          "tree_condition_negation_wrong: expected action divergence");
+  }
+}
+
+void testVerifyTreeMissingLoopBreak() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 3}, 20, false));
+  Cfg.addBlock(makeBranchBlock(1, {3, 2}, 21, false));
+  Cfg.addBlock(makeCFGBlock(2, {0}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+
+  auto BuildTree = [](bool WithBreak) {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode Loop = treeWhile(20, InvalidNodeId, false, 0);
+    StructuredNode Body = treeNode(StructuredNodeKind::Sequence);
+    if (WithBreak) {
+      StructuredNode BreakIf = treeIf(21, InvalidNodeId, InvalidNodeId, false, 1);
+      BreakIf.Then = Tree.addNode(treeNode(StructuredNodeKind::Break));
+      BreakIf.Else = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+      Body.Children.push_back(Tree.addNode(std::move(BreakIf)));
+    }
+    Body.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+    Loop.Body = Tree.addNode(std::move(Body));
+    Root.Children.push_back(Tree.addNode(std::move(Loop)));
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(3, {1003})));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    return Tree;
+  };
+
+  StructuredTree CorrectTree = BuildTree(true);
+  expectStructuredTreeEquivalent("tree_loop_break_correct", Cfg, 0, Cfg,
+                                 CorrectTree, VerifyMode::LocalRegion);
+  StructuredTree MissingBreakTree = BuildTree(false);
+  VerifyResult Result = expectStructuredTreeNotEquivalent(
+      "tree_loop_break_missing", Cfg, 0, Cfg, MissingBreakTree,
+      VerifyMode::LocalRegion);
+  if (Result.Witness) {
+    check(Result.Witness->LhsActionSequence !=
+              Result.Witness->RhsActionSequence ||
+              Result.Witness->Steps.back().Divergence.find("executes action") !=
+                  std::string::npos,
+          "tree_loop_break_missing: expected action divergence");
+  }
+}
+
+void testVerifyTreeMissingSwitchEarlyBreak() {
+  StructuredCFG Cfg;
+  {
+    CFGBlock Switch;
+    Switch.Id = 0;
+    Switch.Terminator = TerminatorKind::Switch;
+    Switch.Condition = PayloadRef{30};
+    Switch.Successors = {3, 1};
+    Switch.Cases.push_back({PayloadRef{31}, 1, std::int64_t{-1}});
+    Cfg.addBlock(std::move(Switch));
+  }
+  Cfg.addBlock(makeBranchBlock(1, {3, 2}, 32, false));
+  Cfg.addBlock(makeCFGBlock(2, {3}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+
+  auto BuildTree = [](bool WithEarlyBreak) {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, 0);
+    SwitchNode.Condition = PayloadRef{30};
+    StructuredNode CaseBody = treeNode(StructuredNodeKind::Sequence);
+    if (WithEarlyBreak) {
+      StructuredNode BreakIf = treeIf(32, InvalidNodeId, InvalidNodeId, false, 1);
+      BreakIf.Then = Tree.addNode(treeNode(StructuredNodeKind::Break));
+      BreakIf.Else = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+      CaseBody.Children.push_back(Tree.addNode(std::move(BreakIf)));
+    }
+    CaseBody.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+    CaseBody.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Break)));
+    SwitchNode.StructuredCases.push_back(
+        {PayloadRef{31}, 1, Tree.addNode(std::move(CaseBody))});
+    SwitchNode.Default =
+        Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+    Root.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+    Root.Children.push_back(Tree.addNode(treeLabel(3)));
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(3, {1003})));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    return Tree;
+  };
+
+  StructuredTree CorrectTree = BuildTree(true);
+  expectStructuredTreeEquivalent("tree_switch_early_break_correct", Cfg, 0, Cfg,
+                                 CorrectTree, VerifyMode::LocalRegion);
+  StructuredTree MissingBreakTree = BuildTree(false);
+  VerifyResult Result = expectStructuredTreeNotEquivalent(
+      "tree_switch_early_break_missing", Cfg, 0, Cfg, MissingBreakTree,
+      VerifyMode::LocalRegion);
+  if (Result.Witness) {
+    check(Result.Witness->LhsActionSequence !=
+              Result.Witness->RhsActionSequence ||
+              Result.Witness->Steps.back().Divergence.find("executes action") !=
+                  std::string::npos,
+          "tree_switch_early_break_missing: expected action divergence");
+  }
+}
+
+void testVerifyTreeWrongSwitchCaseBranch() {
+  StructuredCFG Cfg;
+  {
+    CFGBlock Switch;
+    Switch.Id = 0;
+    Switch.Terminator = TerminatorKind::Switch;
+    Switch.Condition = PayloadRef{30};
+    Switch.Successors = {3, 1, 2};
+    Switch.Cases.push_back({PayloadRef{31}, 1, std::int64_t{1}});
+    Switch.Cases.push_back({PayloadRef{32}, 2, std::int64_t{2}});
+    Cfg.addBlock(std::move(Switch));
+  }
+  Cfg.addBlock(makeCFGBlock(1, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+
+  StructuredTree Tree;
+  StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, 0);
+  SwitchNode.Condition = PayloadRef{30};
+  SwitchNode.StructuredCases.push_back(
+      {PayloadRef{31}, 1, Tree.addNode(treeBasicBlock(2, {1002}))});
+  SwitchNode.StructuredCases.push_back(
+      {PayloadRef{32}, 2, Tree.addNode(treeBasicBlock(1, {1001}))});
+  SwitchNode.Default = Tree.addNode(treeBasicBlock(3, {1003}));
+  Tree.setRoot(Tree.addNode(std::move(SwitchNode)));
+
+  VerifyResult Result = expectStructuredTreeNotEquivalent(
+      "tree_wrong_switch_case_branch", Cfg, 0, Cfg, Tree);
+  if (Result.Witness) {
+    check(Result.Witness->LhsActionSequence !=
+              Result.Witness->RhsActionSequence ||
+              Result.Witness->Steps.back().Divergence.find("executes action") !=
+                  std::string::npos,
+          "tree_wrong_switch_case_branch: expected action divergence");
+  }
+}
+
+void testVerifyTreeTopLevelTargetedBreak() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough,
+                            /*HasStatements=*/false));
+  Cfg.addBlock(
+      makeCFGBlock(1, {}, TerminatorKind::Return, /*HasStatements=*/false));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeLabel(0)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {})));
+  StructuredNode BreakNode = treeNode(StructuredNodeKind::Break);
+  BreakNode.Target = 1;
+  Root.Children.push_back(Tree.addNode(std::move(BreakNode)));
+  Root.Children.push_back(Tree.addNode(treeLabel(1)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(1, {})));
+  Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectStructuredTreeEquivalent(
+      "tree_top_level_targeted_break_verify", Cfg, 0, Cfg, Tree,
+      VerifyMode::WholeFunction);
+}
+
+void testStructuredTreeBoundaryErrors() {
+  StructuredCFG SimpleCfg;
+  SimpleCfg.addBlock(
+      makeCFGBlock(0, {}, TerminatorKind::Return, /*HasStatements=*/false));
+
+  {
+    StructuredTree EmptyTree;
+    expectTreeBuildError("tree_missing_root", EmptyTree, SimpleCfg, "root");
+    expectStructuredTreeError("tree_missing_root_verify", SimpleCfg, 0,
+                              SimpleCfg, EmptyTree, "root");
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(treeNode(StructuredNodeKind::Return)));
+    Root.Children.push_back(99);
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    expectTreeBuildError("tree_missing_child", Tree, SimpleCfg, "missing");
+    expectStructuredTreeError("tree_missing_child_verify", SimpleCfg, 0,
+                              SimpleCfg, Tree, "missing");
+  }
+
+  {
+    StructuredTree GotoInvalid;
+    {
+      StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+      Root.Children.push_back(
+          GotoInvalid.addNode(treeGoto(InvalidBlockId)));
+      Root.Children.push_back(
+          GotoInvalid.addNode(treeNode(StructuredNodeKind::Return)));
+      GotoInvalid.setRoot(GotoInvalid.addNode(std::move(Root)));
+    }
+    expectTreeBuildError("tree_goto_invalid_target", GotoInvalid, SimpleCfg,
+                         "invalid target");
+    expectStructuredTreeError("tree_goto_invalid_target_verify", SimpleCfg, 0,
+                              SimpleCfg, GotoInvalid, "invalid target");
+
+    StructuredTree UndefinedGoto;
+    {
+      StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+      Root.Children.push_back(UndefinedGoto.addNode(treeGoto(42)));
+      Root.Children.push_back(
+          UndefinedGoto.addNode(treeNode(StructuredNodeKind::Return)));
+      UndefinedGoto.setRoot(UndefinedGoto.addNode(std::move(Root)));
+    }
+    expectTreeBuildError("tree_goto_undefined", UndefinedGoto, SimpleCfg,
+                         "undefined goto");
+    expectTreeBuildError("tree_goto_undefined_block_id", UndefinedGoto,
+                         SimpleCfg, "42");
+    expectStructuredTreeError("tree_goto_undefined_verify", SimpleCfg, 0,
+                              SimpleCfg, UndefinedGoto, "undefined goto");
+
+    StructuredTree InvalidLabel;
+    {
+      StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+      Root.Children.push_back(
+          InvalidLabel.addNode(treeLabel(InvalidBlockId)));
+      Root.Children.push_back(
+          InvalidLabel.addNode(treeNode(StructuredNodeKind::Return)));
+      InvalidLabel.setRoot(InvalidLabel.addNode(std::move(Root)));
+    }
+    expectTreeBuildError("tree_label_invalid_block", InvalidLabel, SimpleCfg,
+                         "invalid block");
+    expectStructuredTreeError("tree_label_invalid_block_verify", SimpleCfg, 0,
+                              SimpleCfg, InvalidLabel, "invalid block");
+  }
+
+  {
+    StructuredTree IfMissing;
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If);
+    IfNode.Then =
+        IfMissing.addNode(treeNode(StructuredNodeKind::Return));
+    IfMissing.setRoot(IfMissing.addNode(std::move(IfNode)));
+    expectTreeBuildError("tree_if_missing_condition", IfMissing, SimpleCfg,
+                         "condition");
+    expectStructuredTreeError("tree_if_missing_condition_verify", SimpleCfg, 0,
+                              SimpleCfg, IfMissing, "condition");
+
+    StructuredTree SwitchMissing;
+    StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch);
+    SwitchNode.StructuredCases.push_back(
+        {PayloadRef{60}, InvalidBlockId,
+         SwitchMissing.addNode(treeNode(StructuredNodeKind::Return))});
+    SwitchMissing.setRoot(SwitchMissing.addNode(std::move(SwitchNode)));
+    expectTreeBuildError("tree_switch_missing_condition", SwitchMissing,
+                         SimpleCfg, "condition");
+    expectStructuredTreeError("tree_switch_missing_condition_verify",
+                              SimpleCfg, 0, SimpleCfg, SwitchMissing,
+                              "condition");
+  }
+
+  {
+    StructuredTree DuplicateKeyTree;
+    NodeId Body = DuplicateKeyTree.addNode(
+        treeNode(StructuredNodeKind::Return));
+    StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch);
+    SwitchNode.Condition = PayloadRef{50};
+    SwitchNode.StructuredCases.push_back(
+        {PayloadRef{51}, InvalidBlockId, Body});
+    SwitchNode.StructuredCases.push_back(
+        {PayloadRef{52}, InvalidBlockId, Body});
+    SwitchNode.Cases.push_back({PayloadRef{51}, InvalidBlockId, 5});
+    SwitchNode.Cases.push_back({PayloadRef{52}, InvalidBlockId, 5});
+    DuplicateKeyTree.setRoot(
+        DuplicateKeyTree.addNode(std::move(SwitchNode)));
+    expectTreeBuildError("tree_duplicate_switch_key", DuplicateKeyTree,
+                         SimpleCfg, "duplicate switch case key");
+    expectStructuredTreeError("tree_duplicate_switch_key_verify", SimpleCfg, 0,
+                              SimpleCfg, DuplicateKeyTree,
+                              "duplicate switch case key");
+  }
+
+  {
+    StructuredTree CycleTree;
+    NodeId A = CycleTree.addNode(treeNode(StructuredNodeKind::Sequence));
+    NodeId B = CycleTree.addNode(treeNode(StructuredNodeKind::Sequence));
+    CycleTree.nodes()[A].Children.push_back(B);
+    CycleTree.nodes()[B].Children.push_back(A);
+    CycleTree.setRoot(A);
+    expectTreeBuildError("tree_cycle", CycleTree, SimpleCfg, "cycle");
+    expectStructuredTreeError("tree_cycle_verify", SimpleCfg, 0, SimpleCfg,
+                              CycleTree, "cycle");
+  }
+
+  {
+    StructuredTree DeepTree;
+    NodeId Leaf = DeepTree.addNode(treeNode(StructuredNodeKind::Return));
+    NodeId Current = Leaf;
+    for (int I = 0; I < 1100; ++I) {
+      StructuredNode Parent = treeNode(StructuredNodeKind::Sequence);
+      Parent.Children.push_back(Current);
+      Current = DeepTree.addNode(std::move(Parent));
+    }
+    DeepTree.setRoot(Current);
+    expectTreeBuildError("tree_deep_nesting", DeepTree, SimpleCfg,
+                         "complexity limit exceeded");
+    expectStructuredTreeError("tree_deep_nesting_verify", SimpleCfg, 0,
+                              SimpleCfg, DeepTree,
+                              "complexity limit exceeded");
+  }
+
+  {
+    StructuredTree DagTree;
+    NodeId Shared =
+        DagTree.addNode(treeNode(StructuredNodeKind::Sequence));
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.assign(200001, Shared);
+    DagTree.setRoot(DagTree.addNode(std::move(Root)));
+    expectTreeBuildError("tree_shared_dag_limit", DagTree, SimpleCfg,
+                         "complexity limit exceeded");
+    expectStructuredTreeError("tree_shared_dag_limit_verify", SimpleCfg, 0,
+                              SimpleCfg, DagTree,
+                              "complexity limit exceeded");
+  }
+
+  {
+    StructuredTree ValidTree;
+    ValidTree.setRoot(
+        ValidTree.addNode(treeNode(StructuredNodeKind::Return)));
+    expectStructuredTreeError("verify_original_missing_entry", SimpleCfg, 99,
+                              SimpleCfg, ValidTree, "entry");
+  }
+
+  {
+    StructuredTree Tree;
+    NodeId Root = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    NodeId Orphan = Tree.addNode(treeNode(StructuredNodeKind::Sequence));
+    Tree.nodes()[Orphan].Children.push_back(Orphan);
+    Tree.addNode(treeBasicBlock(InvalidBlockId));
+    Tree.setRoot(Root);
+    CFExpr Built =
+        buildTreeChecked("tree_ignore_orphan_nodes", Tree, SimpleCfg);
+    expectEquivalent("tree_ignore_orphan_nodes", Built,
+                     CFExpr::Return());
+    expectStructuredTreeEquivalent("tree_ignore_orphan_nodes_verify",
+                                   SimpleCfg, 0, SimpleCfg, Tree,
+                                   VerifyMode::WholeFunction);
+  }
+}
+
+void testRealStructurerEndToEnd() {
+  struct StructurerCase {
+    std::string Name;
+    StructuredCFG Cfg;
+    BlockId Entry = 0;
+  };
+
+  std::vector<StructurerCase> Cases;
+  {
+    StructurerCase Case;
+    Case.Name = "multi_exit_loop";
+    Case.Cfg.addBlock(makeBranchBlock(0, {1, 3}, 70, false));
+    Case.Cfg.addBlock(makeBranchBlock(1, {2, 4}, 71, false));
+    Case.Cfg.addBlock(
+        makeCFGBlock(2, {0}, TerminatorKind::Fallthrough, true));
+    Case.Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+    Case.Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Return, true));
+    Cases.push_back(std::move(Case));
+  }
+  {
+    StructurerCase Case;
+    Case.Name = "private_unreachable_loop";
+    Case.Cfg.addBlock(makeBranchBlock(0, {1, 3}, 80, false));
+    Case.Cfg.addBlock(makeBranchBlock(1, {2, 4}, 81, false));
+    Case.Cfg.addBlock(
+        makeCFGBlock(2, {0}, TerminatorKind::Fallthrough, true));
+    Case.Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+    Case.Cfg.addBlock(
+        makeCFGBlock(4, {}, TerminatorKind::Unreachable, true));
+    Cases.push_back(std::move(Case));
+  }
+  {
+    StructurerCase Case;
+    Case.Name = "diamond_if_else";
+    Case.Cfg.addBlock(makeBranchBlock(0, {1, 2}, 90, false));
+    Case.Cfg.addBlock(
+        makeCFGBlock(1, {3}, TerminatorKind::Fallthrough, true));
+    Case.Cfg.addBlock(
+        makeCFGBlock(2, {3}, TerminatorKind::Fallthrough, true));
+    Case.Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+    Cases.push_back(std::move(Case));
+  }
+  {
+    StructurerCase Case;
+    Case.Name = "switch_cfg";
+    CFGBlock Switch;
+    Switch.Id = 0;
+    Switch.Terminator = TerminatorKind::Switch;
+    Switch.Condition = PayloadRef{100};
+    Switch.Successors = {3, 1, 2}; // default first
+    Switch.Cases.push_back({PayloadRef{101}, 1, std::int64_t{1}});
+    Switch.Cases.push_back({PayloadRef{102}, 2, std::int64_t{2}});
+    Case.Cfg.addBlock(std::move(Switch));
+    Case.Cfg.addBlock(
+        makeCFGBlock(1, {3}, TerminatorKind::Fallthrough, true));
+    Case.Cfg.addBlock(
+        makeCFGBlock(2, {3}, TerminatorKind::Fallthrough, true));
+    Case.Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+    Cases.push_back(std::move(Case));
+  }
+
+  check(createStructurer("phoenix") != nullptr,
+        "real_structurer: phoenix registry factory unavailable");
+  check(createStructurer("sailr") != nullptr,
+        "real_structurer: sailr registry factory unavailable");
+
+  for (const StructurerCase &Case : Cases) {
+    for (std::string_view StructurerName : {"phoenix", "sailr"}) {
+      const std::string FullName =
+          Case.Name + "_" + std::string(StructurerName);
+      std::unique_ptr<Structurer> Structurer =
+          createStructurer(StructurerName);
+      check(Structurer != nullptr,
+            FullName + ": failed to create structurer");
+      if (!Structurer) {
+        continue;
+      }
+      StructuredCFG PreCfg = Case.Cfg;
+      StructuredCFG PostCfg = Case.Cfg;
+      StructuredTree Tree = Structurer->structure(PostCfg);
+      check(Tree.root() != InvalidNodeId &&
+                Tree.getNode(Tree.root()) != nullptr,
+            FullName + ": structurer returned no root");
+      if (Tree.root() == InvalidNodeId ||
+          Tree.getNode(Tree.root()) == nullptr) {
+        continue;
+      }
+      runRegionSimplifiers(PostCfg, Tree, Tree.root());
+      expectStructuredTreeEquivalent(FullName, PreCfg, Case.Entry, PostCfg,
+                                     Tree, VerifyMode::WholeFunction);
+    }
+  }
+}
+
+void testVerifyTreePayloadKeyDoesNotMergeStatements() {
+  StructuredCFG Cfg;
+  CFGBlock First;
+  First.Id = 0;
+  First.Terminator = TerminatorKind::Fallthrough;
+  First.Successors = {1};
+  First.Statements.push_back(PayloadRef{100});
+  CFGBlock Second;
+  Second.Id = 1;
+  Second.Terminator = TerminatorKind::Return;
+  Second.Statements.push_back(PayloadRef{101});
+  Cfg.addBlock(std::move(First));
+  Cfg.addBlock(std::move(Second));
+  Cfg.setPayloadKey(100, 777);
+  Cfg.setPayloadKey(101, 777);
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {101})));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(1, {100})));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  VerifyResult Result = expectStructuredTreeNotEquivalent(
+      "tree_payload_key_does_not_merge_statements", Cfg, 0, Cfg, Tree,
+      VerifyMode::WholeFunction);
+  check(Result.Witness.has_value(),
+        "tree_payload_key_does_not_merge_statements: missing witness");
+}
+
+void testVerifyTreeSAILRPostCfgMaterializeHook() {
+  StructuredCFG PreCfg;
+  {
+    CFGBlock Entry;
+    Entry.Id = 0;
+    Entry.Terminator = TerminatorKind::Branch;
+    Entry.Condition = PayloadRef{60};
+    Entry.Statements.push_back(PayloadRef{100});
+    Entry.Successors = {1, 3};
+    PreCfg.addBlock(std::move(Entry));
+  }
+  {
+    CFGBlock Switch;
+    Switch.Id = 1;
+    Switch.Terminator = TerminatorKind::Switch;
+    Switch.Condition = PayloadRef{50};
+    Switch.Statements.push_back(PayloadRef{101});
+    Switch.Successors = {2, 4};
+    Switch.Cases.push_back({PayloadRef{51}, 4, std::int64_t{1}});
+    PreCfg.addBlock(std::move(Switch));
+  }
+  {
+    CFGBlock Default;
+    Default.Id = 2;
+    Default.Terminator = TerminatorKind::Fallthrough;
+    Default.Successors = {5};
+    Default.Statements.push_back(PayloadRef{31});
+    PreCfg.addBlock(std::move(Default));
+  }
+  {
+    CFGBlock Rejoin;
+    Rejoin.Id = 3;
+    Rejoin.Terminator = TerminatorKind::Fallthrough;
+    Rejoin.Successors = {2};
+    Rejoin.Statements.push_back(PayloadRef{21});
+    PreCfg.addBlock(std::move(Rejoin));
+  }
+  {
+    CFGBlock Case;
+    Case.Id = 4;
+    Case.Terminator = TerminatorKind::Return;
+    Case.Statements.push_back(PayloadRef{20});
+    PreCfg.addBlock(std::move(Case));
+  }
+  {
+    CFGBlock Ret;
+    Ret.Id = 5;
+    Ret.Terminator = TerminatorKind::Return;
+    Ret.Statements.push_back(PayloadRef{32});
+    PreCfg.addBlock(std::move(Ret));
+  }
+
+  StructuredCFG InputCfg = PreCfg;
+  PayloadId NextRewritten = 20000;
+  std::set<PayloadId> RewrittenPayloads;
+  InputCfg.setPayloadMaterializeHook(
+      [&](const PayloadMaterializeContext &, PayloadMaterializeKind Kind,
+          PayloadRef Payload, std::size_t) -> std::optional<PayloadRef> {
+        if (!Payload.isValid()) {
+          return Payload;
+        }
+        if (Kind != PayloadMaterializeKind::Statement &&
+            Kind != PayloadMaterializeKind::Condition &&
+            Kind != PayloadMaterializeKind::SwitchCaseValue) {
+          return Payload;
+        }
+        PayloadId NewId = NextRewritten++;
+        RewrittenPayloads.insert(NewId);
+        return PayloadRef{NewId};
+      },
+      /*SupportsPredecessorRewrite=*/true,
+      /*SupportsGroupedPredecessorRewrite=*/true);
+
+  SAILRStructurer Structurer;
+  StructuredCFG PostCfg;
+  StructuredTree Tree = Structurer.structure(InputCfg, &PostCfg);
+  check(Tree.root() != InvalidNodeId &&
+            Tree.getNode(Tree.root()) != nullptr,
+        "sailr_postcfg_materialize: structurer returned no root");
+  check(!RewrittenPayloads.empty(),
+        "sailr_postcfg_materialize: payload materialize hook was not called");
+  bool SawRewrittenInPostCfg = false;
+  for (const CFGBlock &Block : PostCfg.blocks()) {
+    for (PayloadRef Ref : Block.Statements) {
+      if (RewrittenPayloads.count(Ref.Id) != 0) {
+        SawRewrittenInPostCfg = true;
+      }
+    }
+    if (const CFGBlock *Body = PostCfg.getBodyBlock(Block.Id)) {
+      for (PayloadRef Ref : Body->Statements) {
+        if (RewrittenPayloads.count(Ref.Id) != 0) {
+          SawRewrittenInPostCfg = true;
+        }
+      }
+    }
+  }
+  check(SawRewrittenInPostCfg, "sailr_postcfg_materialize: PostCfg does not "
+                               "contain rewritten payload ids");
+  runRegionSimplifiers(InputCfg, Tree, Tree.root());
+  check(Tree.root() != InvalidNodeId && Tree.getNode(Tree.root()) != nullptr,
+        "sailr_postcfg_materialize: tree root lost after simplifiers");
+  if (Tree.root() != InvalidNodeId && Tree.getNode(Tree.root()) != nullptr) {
+    expectStructuredTreeEquivalent(
+        "sailr_postcfg_materialize_equivalent", PreCfg,
+        PreCfg.blocks().empty() ? InvalidBlockId
+                                : PreCfg.blocks().front().Id,
+        PostCfg, Tree, VerifyMode::WholeFunction);
+  }
+}
+
+void testStructuredTreeIfFallbackTargets() {
+  StructuredCFG EmptyCfg;
+  {
+    StructuredTree Tree;
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If);
+    IfNode.Condition = PayloadRef{7};
+    IfNode.TrueTarget = 1;
+    IfNode.FalseTarget = 2;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(1, {100})));
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(2, {200})));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    CFExpr Built = buildTreeChecked("tree_if_fallback_targets", Tree,
+                                    EmptyCfg, {}, {{7, 3}});
+    CFExpr Expected = CFExpr::Seq(
+        CFExpr::If(cond(3), CFExpr::Goto(0), CFExpr::Goto(1)),
+        CFExpr::Seq(CFExpr::Label(0), CFExpr::Action(1)),
+        CFExpr::Seq(CFExpr::Label(1), CFExpr::Action(2)));
+    expectEquivalent("tree_if_fallback_targets", Built, Expected);
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If);
+    IfNode.Condition = PayloadRef{8};
+    IfNode.FalseTarget = 2;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+    Root.Children.push_back(Tree.addNode(treeBasicBlock(2, {200})));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    CFExpr Built = buildTreeChecked("tree_if_fallback_false_only", Tree,
+                                    EmptyCfg, {}, {{8, 4}});
+    CFExpr Expected = CFExpr::Seq(
+        CFExpr::If(cond(4), CFExpr::Empty(), CFExpr::Goto(0)),
+        CFExpr::Seq(CFExpr::Label(0), CFExpr::Action(2)));
+    expectEquivalent("tree_if_fallback_false_only", Built, Expected);
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If);
+    IfNode.Condition = PayloadRef{9};
+    Tree.setRoot(Tree.addNode(std::move(IfNode)));
+    expectTreeBuildError("tree_if_fallback_missing_targets", Tree, EmptyCfg,
+                         "true/false targets");
+
+    StructuredCFG SimpleCfg;
+    SimpleCfg.addBlock(
+        makeCFGBlock(0, {}, TerminatorKind::Return,
+                     /*HasStatements=*/false));
+    expectStructuredTreeError("tree_if_fallback_missing_targets_verify",
+                              SimpleCfg, 0, SimpleCfg, Tree,
+                              "true/false targets");
+  }
+}
+
+void testStructuredTreeRequiresExplicitCondition() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 77, false));
+  Cfg.addBlock(makeCFGBlock(1, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Return, true));
+
+  {
+    StructuredTree Tree;
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If, 0);
+    IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    IfNode.Else = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    Tree.setRoot(Tree.addNode(std::move(IfNode)));
+    expectTreeBuildError("tree_if_cfg_condition_fallback", Tree, Cfg,
+                         "condition");
+    expectStructuredTreeError("tree_if_cfg_condition_fallback_verify", Cfg, 0,
+                              Cfg, Tree, "condition");
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode WhileNode = treeNode(StructuredNodeKind::While, 0);
+    WhileNode.Body = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    Tree.setRoot(Tree.addNode(std::move(WhileNode)));
+    expectTreeBuildError("tree_while_cfg_condition_fallback", Tree, Cfg,
+                         "condition");
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode DoWhileNode = treeNode(StructuredNodeKind::DoWhile, 0);
+    DoWhileNode.Body = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    Tree.setRoot(Tree.addNode(std::move(DoWhileNode)));
+    expectTreeBuildError("tree_dowhile_cfg_condition_fallback", Tree, Cfg,
+                         "condition");
+  }
+
+  {
+    StructuredTree Tree;
+    StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, 0);
+    SwitchNode.StructuredCases.push_back(
+        {PayloadRef{88}, 1, Tree.addNode(treeNode(StructuredNodeKind::Return))});
+    SwitchNode.Default = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    Tree.setRoot(Tree.addNode(std::move(SwitchNode)));
+    expectTreeBuildError("tree_switch_cfg_condition_fallback", Tree, Cfg,
+                         "condition");
+  }
+}
+
+void testStructuredTreeLegacyChildrenOnlySwitchError() {
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, 0);
+  SwitchNode.Condition = PayloadRef{50};
+  SwitchNode.Children.push_back(
+      Tree.addNode(treeNode(StructuredNodeKind::Return)));
+  Root.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  StructuredCFG EmptyCfg;
+  expectTreeBuildError("tree_legacy_children_only_switch", Tree, EmptyCfg,
+                       "missing structured cases");
+
+  StructuredCFG SimpleCfg;
+  SimpleCfg.addBlock(
+      makeCFGBlock(0, {}, TerminatorKind::Return, /*HasStatements=*/false));
+  expectStructuredTreeError("tree_legacy_children_only_switch_verify",
+                            SimpleCfg, 0, SimpleCfg, Tree,
+                            "missing structured cases");
+}
+
+// ---------------------------------------------------------------------------
 // Test runner
 // ---------------------------------------------------------------------------
 
@@ -1107,6 +2778,48 @@ int main() {
       {"invalid_continue_outside_loop", testInvalidContinueOutsideLoop},
       {"invalid_indicator_state_space_limit",
        testComplexityLimitIndicatorSpace},
+      {"structured_tree_basic_blocks_and_terminals",
+       testStructuredTreeBasicBlocksAndTerminals},
+      {"structured_tree_if_while_dowhile_infinite",
+       testStructuredTreeIfWhileDoWhileInfinite},
+      {"structured_tree_goto_and_labels", testStructuredTreeGotoAndLabels},
+      {"structured_tree_top_level_targeted_break_continue",
+       testStructuredTreeTopLevelTargetedBreakContinue},
+      {"structured_tree_switch_break_semantics",
+       testStructuredTreeSwitchBreakSemantics},
+      {"structured_tree_custom_mappings_and_defaults",
+       testStructuredTreeCustomMappingsAndDefaults},
+      {"verify_tree_copied_payload_origins",
+       testVerifyTreeCopiedPayloadOrigins},
+      {"verify_tree_copied_payload_keys", testVerifyTreeCopiedPayloadKeys},
+      {"verify_tree_switch_fallback_case_key_canonical",
+       testVerifyTreeSwitchFallbackCaseKeyCanonical},
+      {"verify_tree_counterexample_bare_goto",
+       testVerifyTreeCounterexampleBareGoto},
+      {"verify_tree_loop_wrong_unreachable_exit",
+       testVerifyTreeLoopWrongUnreachableExit},
+      {"verify_tree_condition_negation_wrong",
+       testVerifyTreeConditionNegationWrong},
+      {"verify_tree_missing_loop_break", testVerifyTreeMissingLoopBreak},
+      {"verify_tree_missing_switch_early_break",
+       testVerifyTreeMissingSwitchEarlyBreak},
+      {"verify_tree_wrong_switch_case_branch",
+       testVerifyTreeWrongSwitchCaseBranch},
+      {"verify_tree_top_level_targeted_break",
+       testVerifyTreeTopLevelTargetedBreak},
+      {"structured_tree_boundary_errors",
+       testStructuredTreeBoundaryErrors},
+      {"real_structurer_end_to_end", testRealStructurerEndToEnd},
+      {"verify_tree_payload_key_does_not_merge_statements",
+       testVerifyTreePayloadKeyDoesNotMergeStatements},
+      {"verify_tree_sailr_postcfg_materialize_hook",
+       testVerifyTreeSAILRPostCfgMaterializeHook},
+      {"structured_tree_if_fallback_targets",
+       testStructuredTreeIfFallbackTargets},
+      {"structured_tree_requires_explicit_condition",
+       testStructuredTreeRequiresExplicitCondition},
+      {"structured_tree_legacy_children_only_switch_error",
+       testStructuredTreeLegacyChildrenOnlySwitchError},
   };
 
   auto TotalStart = std::chrono::steady_clock::now();

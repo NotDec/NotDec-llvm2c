@@ -20,6 +20,8 @@ public:
         DeoptOptions(DeoptOptions) {}
 
   StructuredTree structure(const StructuredCFG &Cfg) override;
+  StructuredTree structure(const StructuredCFG &Cfg,
+                           StructuredCFG *OutCfg) override;
 
 protected:
   bool useImprovedCyclicSchemas() const override { return ImprovePhoenix; }

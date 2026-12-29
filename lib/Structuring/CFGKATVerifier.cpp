@@ -2929,4 +2929,1560 @@ CFExpr buildFromStructuredCFG(
   return CFExpr::Seq(std::move(Parts));
 }
 
+namespace {
+
+constexpr std::size_t MaxStructuredTreeDepth = 1024;
+constexpr std::size_t MaxStructuredTreeTraversalVisits = 200000;
+
+CFExpr invalidStructuredTreeExpr() {
+  return CFExpr::Goto(std::numeric_limits<LabelId>::max());
+}
+
+// Returns the child node ids in renderer traversal order for the semantic tree
+// slots that buildFromStructuredTree actually translates.  Sequence keeps its
+// Children order; If prefers Then/Else over the legacy Children list; loops
+// prefer Body over Children; Switch prefers StructuredCases/Default over the
+// fallback Cases/DefaultTarget slots, and only falls back to Children when no
+// switch metadata exists at all.  Legacy Children-only Switch nodes are
+// rejected explicitly because their control-flow semantics are unverifiable.
+bool collectStructuredTreeChildren(const StructuredNode &Node,
+                                   std::vector<NodeId> &Out,
+                                   std::string &Error) {
+  Out.clear();
+  switch (Node.Kind) {
+  case StructuredNodeKind::Sequence:
+    Out = Node.Children;
+    return true;
+  case StructuredNodeKind::BasicBlock:
+  case StructuredNodeKind::Label:
+  case StructuredNodeKind::Goto:
+  case StructuredNodeKind::Break:
+  case StructuredNodeKind::Continue:
+  case StructuredNodeKind::Return:
+  case StructuredNodeKind::Unreachable:
+    return true;
+  case StructuredNodeKind::If:
+    if (Node.Then != InvalidNodeId || Node.Else != InvalidNodeId) {
+      if (Node.Then != InvalidNodeId) {
+        Out.push_back(Node.Then);
+      }
+      if (Node.Else != InvalidNodeId) {
+        Out.push_back(Node.Else);
+      }
+    } else {
+      Out = Node.Children;
+    }
+    return true;
+  case StructuredNodeKind::While:
+  case StructuredNodeKind::DoWhile:
+  case StructuredNodeKind::InfiniteLoop:
+    if (Node.Body != InvalidNodeId) {
+      Out.push_back(Node.Body);
+    } else {
+      Out = Node.Children;
+    }
+    return true;
+  case StructuredNodeKind::Switch:
+    if (!Node.StructuredCases.empty() || Node.Default != InvalidNodeId) {
+      for (const StructuredSwitchCase &Case : Node.StructuredCases) {
+        if (Case.Body == InvalidNodeId) {
+          Error = "switch node has structured case with missing body node";
+          return false;
+        }
+        Out.push_back(Case.Body);
+      }
+      if (Node.Default != InvalidNodeId) {
+        Out.push_back(Node.Default);
+      }
+      return true;
+    }
+    if (!Node.Cases.empty() || Node.DefaultTarget != InvalidBlockId) {
+      // Fallback switch nodes lower their Cases/DefaultTarget into explicit
+      // gotos; their legacy Children list is not rendered separately.
+      return true;
+    }
+    Error = "switch node is missing structured cases, cases, and default";
+    return false;
+  }
+  Error = "unknown structured node kind";
+  return false;
+}
+
+enum class StructuredBreakScope { None, Loop, Switch };
+
+struct StructuredControlContext {
+  bool InLoop = false;
+  StructuredBreakScope BreakScope = StructuredBreakScope::None;
+  LabelId SwitchExit = 0;
+  BlockId LoopBreakTarget = InvalidBlockId;
+};
+
+class StructuredTreeBuilder {
+public:
+  StructuredTreeBuilder(const StructuredTree &Tree, const StructuredCFG &Cfg,
+                        const std::map<BlockId, ActionId> &BlockActions,
+                        const std::map<PayloadId, CondId> &CondIds,
+                        const std::map<PayloadId, SwitchId> &SwitchIds,
+                        const std::map<PayloadId, CaseKey> &CaseKeys,
+                        const std::map<PayloadId, PayloadId> &PayloadClass)
+      : Tree(Tree), Cfg(Cfg), BlockActions(BlockActions), CondIds(CondIds),
+        SwitchIds(SwitchIds), CaseKeys(CaseKeys), PayloadClass(PayloadClass) {}
+
+  bool build(CFExpr &Out) {
+    if (!Ok) {
+      return false;
+    }
+    const NodeId Root = Tree.root();
+    if (Root == InvalidNodeId || Tree.getNode(Root) == nullptr) {
+      fail("missing structure tree root");
+      return false;
+    }
+
+    ExplicitLabelBlocks.clear();
+    GotoTargets.clear();
+    PassState.assign(Tree.nodes().size(), 0);
+    PassVisits = 0;
+    if (!scanForLabels(Root, 0, StructuredControlContext{})) {
+      return false;
+    }
+
+    std::set<BlockId> AllLabelBlocks = ExplicitLabelBlocks;
+    AllLabelBlocks.insert(GotoTargets.begin(), GotoTargets.end());
+    if (static_cast<std::uint64_t>(AllLabelBlocks.size()) >
+        static_cast<std::uint64_t>(std::numeric_limits<LabelId>::max())) {
+      fail("complexity limit exceeded: label id space exhausted");
+      return false;
+    }
+    std::uint64_t NextBlockLabel = 0;
+    for (BlockId Block : AllLabelBlocks) {
+      BlockLabels[Block] = static_cast<LabelId>(NextBlockLabel++);
+    }
+    NextFreshLabel = static_cast<LabelId>(AllLabelBlocks.size());
+
+    PlacedLabelBlocks.clear();
+    ImplicitLabelAtNode.clear();
+    PassState.assign(Tree.nodes().size(), 0);
+    PassVisits = 0;
+    if (!placeImplicitLabels(Root, 0)) {
+      return false;
+    }
+    for (BlockId Target : GotoTargets) {
+      if (ExplicitLabelBlocks.count(Target) != 0) {
+        continue;
+      }
+      if (PlacedLabelBlocks.count(Target) == 0) {
+        fail("undefined goto target block " + std::to_string(Target) +
+             ": no explicit label or matching control node");
+        return false;
+      }
+    }
+
+    Active.assign(Tree.nodes().size(), 0);
+    TranslationVisits = 0;
+    EmittedLabels.clear();
+    ExplicitEmittedBlocks.clear();
+    Context = StructuredControlContext{};
+    CFExpr RootExpr = translate(Root, 0);
+    if (!Ok) {
+      return false;
+    }
+    for (BlockId Target : GotoTargets) {
+      auto It = BlockLabels.find(Target);
+      if (It == BlockLabels.end() ||
+          EmittedLabels.count(It->second) == 0) {
+        fail("undefined goto target block " + std::to_string(Target));
+        return false;
+      }
+    }
+    Out = std::move(RootExpr);
+    return true;
+  }
+
+  std::string Error;
+
+private:
+  const StructuredTree &Tree;
+  const StructuredCFG &Cfg;
+  const std::map<BlockId, ActionId> &BlockActions;
+  const std::map<PayloadId, CondId> &CondIds;
+  const std::map<PayloadId, SwitchId> &SwitchIds;
+  const std::map<PayloadId, CaseKey> &CaseKeys;
+  const std::map<PayloadId, PayloadId> &PayloadClass;
+
+  bool Ok = true;
+  std::vector<char> PassState;
+  std::size_t PassVisits = 0;
+  std::vector<char> Active;
+  std::size_t TranslationVisits = 0;
+
+  std::set<BlockId> ExplicitLabelBlocks;
+  std::set<BlockId> GotoTargets;
+  std::map<BlockId, LabelId> BlockLabels;
+  std::map<NodeId, LabelId> ImplicitLabelAtNode;
+  std::set<BlockId> PlacedLabelBlocks;
+  LabelId NextFreshLabel = 0;
+  std::set<LabelId> EmittedLabels;
+  std::set<BlockId> ExplicitEmittedBlocks;
+  StructuredControlContext Context;
+
+  bool fail(const std::string &Message) {
+    if (Ok) {
+      Ok = false;
+      Error = Message;
+    }
+    return false;
+  }
+
+  bool switchUsesFallbackGotos(const StructuredNode &Node) const {
+    return Node.Kind == StructuredNodeKind::Switch &&
+           Node.StructuredCases.empty() && Node.Default == InvalidNodeId &&
+           (!Node.Cases.empty() || Node.DefaultTarget != InvalidBlockId);
+  }
+
+  BlockId fallbackSwitchDefaultTarget(const StructuredNode &Node) const {
+    if (Node.DefaultTarget != InvalidBlockId) {
+      return Node.DefaultTarget;
+    }
+    if (Node.Block == InvalidBlockId) {
+      return InvalidBlockId;
+    }
+    const CFGBlock *Block = Cfg.getBlock(Node.Block);
+    if (Block != nullptr && !Block->Successors.empty()) {
+      return Block->Successors.front();
+    }
+    return InvalidBlockId;
+  }
+
+  bool scanForLabels(NodeId Id, unsigned Depth,
+                     StructuredControlContext Ctx) {
+    if (!Ok) {
+      return false;
+    }
+    if (Depth > MaxStructuredTreeDepth) {
+      return fail("complexity limit exceeded: structure tree nesting too "
+                  "deep");
+    }
+    if (++PassVisits > MaxStructuredTreeTraversalVisits) {
+      return fail("complexity limit exceeded: structure tree traversal "
+                  "expanded too many nodes");
+    }
+    if (Id == InvalidNodeId) {
+      return fail("missing structure tree node (invalid node id)");
+    }
+    const StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr) {
+      return fail("missing structure tree node " + std::to_string(Id));
+    }
+    if (PassState[Id] == 1) {
+      return fail("cycle detected in structure tree at node " +
+                  std::to_string(Id));
+    }
+    PassState[Id] = 1;
+
+    switch (Node->Kind) {
+    case StructuredNodeKind::Label:
+      if (Node->Block == InvalidBlockId) {
+        return fail("label node has invalid block id");
+      }
+      ExplicitLabelBlocks.insert(Node->Block);
+      break;
+    case StructuredNodeKind::Goto:
+      if (Node->Target == InvalidBlockId) {
+        return fail("goto node has invalid target block");
+      }
+      GotoTargets.insert(Node->Target);
+      break;
+    case StructuredNodeKind::BasicBlock:
+      if (Node->Block == InvalidBlockId) {
+        return fail("basic block node has invalid block id");
+      }
+      break;
+    case StructuredNodeKind::If:
+      if (Node->Then == InvalidNodeId && Node->Else == InvalidNodeId &&
+          Node->Children.empty()) {
+        if (Node->TrueTarget == InvalidBlockId &&
+            Node->FalseTarget == InvalidBlockId) {
+          return fail("if node is missing then/else/children and true/false "
+                      "targets");
+        }
+        if (Node->TrueTarget != InvalidBlockId) {
+          GotoTargets.insert(Node->TrueTarget);
+        }
+        if (Node->FalseTarget != InvalidBlockId) {
+          GotoTargets.insert(Node->FalseTarget);
+        }
+      }
+      break;
+    case StructuredNodeKind::Switch:
+      if (switchUsesFallbackGotos(*Node)) {
+        BlockId DefaultTarget = fallbackSwitchDefaultTarget(*Node);
+        if (DefaultTarget != InvalidBlockId) {
+          GotoTargets.insert(DefaultTarget);
+        }
+        for (const SwitchCase &Case : Node->Cases) {
+          if (Case.Target == InvalidBlockId) {
+            return fail("switch node has case with invalid target block");
+          }
+          GotoTargets.insert(Case.Target);
+        }
+      }
+      break;
+    case StructuredNodeKind::Break:
+      // StructuringDriver emits a normal break only when Target is unset or
+      // equals the enclosing loop's BreakTarget; a distinct target renders as
+      // a targeted goto (Phoenix uses this for private loop exits).
+      if (Ctx.BreakScope == StructuredBreakScope::Loop &&
+          Node->Target != InvalidBlockId &&
+          Ctx.LoopBreakTarget != InvalidBlockId &&
+          Node->Target != Ctx.LoopBreakTarget) {
+        GotoTargets.insert(Node->Target);
+      }
+      if (Ctx.BreakScope == StructuredBreakScope::None &&
+          Node->Target != InvalidBlockId) {
+        // Match StructuringDriver: an out-of-loop/switch break with a target
+        // renders as a targeted goto.
+        GotoTargets.insert(Node->Target);
+      }
+      break;
+    case StructuredNodeKind::Continue:
+      if (!Ctx.InLoop && Node->Target != InvalidBlockId) {
+        GotoTargets.insert(Node->Target);
+      }
+      break;
+    default:
+      break;
+    }
+
+    std::vector<NodeId> Children;
+    std::string ChildError;
+    if (!collectStructuredTreeChildren(*Node, Children, ChildError)) {
+      return fail(ChildError);
+    }
+    StructuredControlContext ChildCtx = Ctx;
+    if (Node->Kind == StructuredNodeKind::While ||
+        Node->Kind == StructuredNodeKind::DoWhile ||
+        Node->Kind == StructuredNodeKind::InfiniteLoop) {
+      ChildCtx.InLoop = true;
+      ChildCtx.BreakScope = StructuredBreakScope::Loop;
+      ChildCtx.SwitchExit = 0;
+      ChildCtx.LoopBreakTarget = Node->BreakTarget;
+    } else if (Node->Kind == StructuredNodeKind::Switch) {
+      ChildCtx.BreakScope = StructuredBreakScope::Switch;
+    }
+    for (NodeId Child : Children) {
+      if (!scanForLabels(Child, Depth + 1, ChildCtx)) {
+        return false;
+      }
+    }
+    PassState[Id] = 0;
+    return true;
+  }
+
+  bool placeImplicitLabels(NodeId Id, unsigned Depth) {
+    if (!Ok) {
+      return false;
+    }
+    if (Depth > MaxStructuredTreeDepth) {
+      return fail("complexity limit exceeded: structure tree nesting too "
+                  "deep");
+    }
+    if (++PassVisits > MaxStructuredTreeTraversalVisits) {
+      return fail("complexity limit exceeded: structure tree traversal "
+                  "expanded too many nodes");
+    }
+    if (Id == InvalidNodeId) {
+      return fail("missing structure tree node (invalid node id)");
+    }
+    const StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr) {
+      return fail("missing structure tree node " + std::to_string(Id));
+    }
+    if (PassState[Id] == 1) {
+      return fail("cycle detected in structure tree at node " +
+                  std::to_string(Id));
+    }
+    PassState[Id] = 1;
+
+    auto TryPlace = [&]() {
+      if (Node->Block == InvalidBlockId ||
+          ExplicitLabelBlocks.count(Node->Block) != 0 ||
+          GotoTargets.count(Node->Block) == 0 ||
+          PlacedLabelBlocks.count(Node->Block) != 0) {
+        return;
+      }
+      auto It = BlockLabels.find(Node->Block);
+      if (It != BlockLabels.end()) {
+        ImplicitLabelAtNode[Id] = It->second;
+        PlacedLabelBlocks.insert(Node->Block);
+      }
+    };
+
+    switch (Node->Kind) {
+    case StructuredNodeKind::BasicBlock:
+    case StructuredNodeKind::If:
+    case StructuredNodeKind::Switch:
+    case StructuredNodeKind::While:
+    case StructuredNodeKind::InfiniteLoop:
+      TryPlace();
+      break;
+    default:
+      break;
+    }
+
+    std::vector<NodeId> Children;
+    std::string ChildError;
+    if (!collectStructuredTreeChildren(*Node, Children, ChildError)) {
+      return fail(ChildError);
+    }
+    for (NodeId Child : Children) {
+      if (!placeImplicitLabels(Child, Depth + 1)) {
+        return false;
+      }
+    }
+
+    if (Node->Kind == StructuredNodeKind::DoWhile) {
+      TryPlace();
+    }
+    PassState[Id] = 0;
+    return true;
+  }
+
+  bool allocateFreshLabel(LabelId &Out) {
+    if (!Ok) {
+      return false;
+    }
+    if (NextFreshLabel == std::numeric_limits<LabelId>::max()) {
+      fail("complexity limit exceeded: label id space exhausted");
+      return false;
+    }
+    Out = NextFreshLabel++;
+    return true;
+  }
+
+  void maybeApplyImplicitPrefix(NodeId Id, CFExpr &Expr) {
+    if (!Ok) {
+      return;
+    }
+    auto It = ImplicitLabelAtNode.find(Id);
+    if (It == ImplicitLabelAtNode.end()) {
+      return;
+    }
+    if (!EmittedLabels.insert(It->second).second) {
+      return;
+    }
+    Expr = CFExpr::Seq(CFExpr::Label(It->second), std::move(Expr));
+  }
+
+  bool resolveConditionPayload(const StructuredNode &Node, const char *NodeName,
+                               PayloadRef &Out) {
+    if (!Node.Condition.isValid()) {
+      fail(std::string(NodeName) + " node is missing condition payload");
+      return false;
+    }
+    Out = Node.Condition;
+    return true;
+  }
+
+  bool resolveBooleanCondition(const StructuredNode &Node,
+                               const char *NodeName, BoolExpr &Out) {
+    PayloadRef Ref;
+    if (!resolveConditionPayload(Node, NodeName, Ref)) {
+      return false;
+    }
+    CondId Id = static_cast<CondId>(Ref.Id);
+    auto It = CondIds.find(Ref.Id);
+    if (It != CondIds.end()) {
+      Id = It->second;
+    }
+    BoolExpr Base = BoolExpr::Cond(Id);
+    Out = Node.ConditionNegated ? BoolExpr::Not(Base) : Base;
+    return true;
+  }
+
+  bool resolveSwitchConditionId(const StructuredNode &Node, SwitchId &Out) {
+    if (!Node.Condition.isValid()) {
+      fail("switch node is missing condition payload");
+      return false;
+    }
+    Out = static_cast<SwitchId>(Node.Condition.Id);
+    auto It = SwitchIds.find(Node.Condition.Id);
+    if (It != SwitchIds.end()) {
+      Out = It->second;
+    }
+    return true;
+  }
+
+  CaseKey payloadCaseFallbackKey(PayloadRef Ref, std::size_t Ordinal,
+                                 bool &Matched) const {
+    Matched = false;
+    if (!Ref.isValid()) {
+      return 0;
+    }
+    Matched = true;
+    auto It = CaseKeys.find(Ref.Id);
+    if (It != CaseKeys.end()) {
+      return It->second;
+    }
+    const std::uint64_t Raw = static_cast<std::uint64_t>(Ref.Id);
+    if (Raw <= static_cast<std::uint64_t>(
+                   std::numeric_limits<CaseKey>::max())) {
+      return static_cast<CaseKey>(Raw);
+    }
+    return static_cast<CaseKey>(Ordinal);
+  }
+
+  bool samePayloadClass(PayloadRef Lhs, PayloadRef Rhs) const {
+    if (!Lhs.isValid() || !Rhs.isValid()) {
+      return false;
+    }
+    if (Lhs.Id == Rhs.Id) {
+      return true;
+    }
+    auto LhsIt = PayloadClass.find(Lhs.Id);
+    auto RhsIt = PayloadClass.find(Rhs.Id);
+    return LhsIt != PayloadClass.end() && RhsIt != PayloadClass.end() &&
+           LhsIt->second == RhsIt->second;
+  }
+
+  const SwitchCase *findSwitchCaseMeta(const std::vector<SwitchCase> &Cases,
+                                       PayloadRef Value, BlockId Target,
+                                       std::size_t Index,
+                                       std::string &LookupError) const {
+    LookupError.clear();
+    if (Cases.empty()) {
+      return nullptr;
+    }
+    const SwitchCase *ValueMatch = nullptr;
+    if (Value.isValid()) {
+      for (const SwitchCase &Case : Cases) {
+        if (!Case.Value.isValid()) {
+          continue;
+        }
+        if (samePayloadClass(Case.Value, Value)) {
+          if (ValueMatch != nullptr) {
+            LookupError =
+                "ambiguous switch case value match for case index " +
+                std::to_string(Index);
+            return nullptr;
+          }
+          ValueMatch = &Case;
+        }
+      }
+      if (ValueMatch != nullptr) {
+        return ValueMatch;
+      }
+    }
+    if (Target != InvalidBlockId) {
+      const SwitchCase *Matched = nullptr;
+      for (const SwitchCase &Case : Cases) {
+        if (Case.Target != Target) {
+          continue;
+        }
+        if (Matched == nullptr) {
+          Matched = &Case;
+        } else {
+          Matched = nullptr;
+          break;
+        }
+      }
+      if (Matched != nullptr) {
+        return Matched;
+      }
+    }
+    LookupError = "cannot match switch case metadata at index " +
+                  std::to_string(Index) + " (target " +
+                  std::to_string(Target) +
+                  ") by payload value or unique target";
+    return nullptr;
+  }
+
+  CaseKey resolveCaseKey(const SwitchCase *NodeMeta,
+                         const SwitchCase *BlockMeta,
+                         const SwitchCase *BodyMeta, PayloadRef StructuredValue,
+                         std::size_t Ordinal) const {
+    if (NodeMeta != nullptr && NodeMeta->CaseValue.has_value()) {
+      return *NodeMeta->CaseValue;
+    }
+    if (BlockMeta != nullptr && BlockMeta->CaseValue.has_value()) {
+      return *BlockMeta->CaseValue;
+    }
+    if (BodyMeta != nullptr && BodyMeta->CaseValue.has_value()) {
+      return *BodyMeta->CaseValue;
+    }
+    for (const SwitchCase *Meta : {BodyMeta, BlockMeta, NodeMeta}) {
+      if (Meta == nullptr) {
+        continue;
+      }
+      bool Matched = false;
+      CaseKey Key = payloadCaseFallbackKey(Meta->Value, Ordinal, Matched);
+      if (Matched) {
+        return Key;
+      }
+    }
+    bool Matched = false;
+    CaseKey Key =
+        payloadCaseFallbackKey(StructuredValue, Ordinal, Matched);
+    if (Matched) {
+      return Key;
+    }
+    return static_cast<CaseKey>(Ordinal);
+  }
+
+  CFExpr translateSequence(const std::vector<NodeId> &Children,
+                           unsigned Depth) {
+    std::vector<CFExpr> Parts;
+    Parts.reserve(Children.size());
+    for (NodeId Child : Children) {
+      CFExpr Part = translate(Child, Depth + 1);
+      if (!Ok) {
+        return CFExpr::Empty();
+      }
+      if (Part.Kind != CFExpr::Kind::Empty) {
+        Parts.push_back(std::move(Part));
+      }
+    }
+    if (Parts.empty()) {
+      return CFExpr::Empty();
+    }
+    if (Parts.size() == 1) {
+      return std::move(Parts.front());
+    }
+    return CFExpr::Seq(std::move(Parts));
+  }
+
+  CFExpr translate(NodeId Id, unsigned Depth);
+
+  CFExpr translateBasicBlock(const StructuredNode &Node, NodeId Id) {
+    if (Node.Block == InvalidBlockId) {
+      fail("basic block node has invalid block id");
+      return CFExpr::Empty();
+    }
+    bool IsReturn = false;
+    bool IsUnreachable = false;
+    if (const CFGBlock *Block = Cfg.getBlock(Node.Block)) {
+      if (Block->Terminator == TerminatorKind::Return) {
+        IsReturn = true;
+      } else if (Block->Terminator == TerminatorKind::Unreachable) {
+        IsUnreachable = true;
+      }
+      if (!IsReturn && !IsUnreachable) {
+        if (const CFGBlock *Body = Cfg.getBodyBlock(Node.Block)) {
+          if (Body->Terminator == TerminatorKind::Return) {
+            IsReturn = true;
+          } else if (Body->Terminator == TerminatorKind::Unreachable) {
+            IsUnreachable = true;
+          }
+        }
+      }
+    }
+    CFExpr Result = CFExpr::Empty();
+    if (!Node.Statements.empty()) {
+      ActionId Action = static_cast<ActionId>(Node.Block);
+      auto It = BlockActions.find(Node.Block);
+      if (It != BlockActions.end()) {
+        Action = It->second;
+      }
+      Result = CFExpr::Action(Action);
+    }
+    auto AppendTerminal = [&](const CFExpr &Terminal) {
+      if (Result.Kind == CFExpr::Kind::Empty) {
+        Result = Terminal;
+      } else {
+        Result = CFExpr::Seq(std::move(Result), Terminal);
+      }
+    };
+    if (IsReturn) {
+      AppendTerminal(CFExpr::Return());
+    } else if (IsUnreachable) {
+      AppendTerminal(CFExpr::Unreachable());
+    }
+    maybeApplyImplicitPrefix(Id, Result);
+    return Result;
+  }
+
+  CFExpr translateSwitch(const StructuredNode &Node, NodeId Id,
+                         unsigned Depth) {
+    SwitchId Switch = 0;
+    if (!resolveSwitchConditionId(Node, Switch)) {
+      return CFExpr::Empty();
+    }
+    const bool Semantic =
+        !Node.StructuredCases.empty() || Node.Default != InvalidNodeId;
+    const bool Fallback =
+        !Semantic && (!Node.Cases.empty() || Node.DefaultTarget != InvalidBlockId);
+    auto LookupCaseMeta = [&](const std::vector<SwitchCase> &Cases,
+                              PayloadRef Value, BlockId Target,
+                              std::size_t Index,
+                              const SwitchCase *&Out) -> bool {
+      std::string LookupError;
+      Out = findSwitchCaseMeta(Cases, Value, Target, Index, LookupError);
+      if (!LookupError.empty()) {
+        fail("switch case metadata lookup failed in block " +
+             std::to_string(Node.Block) + ": " + LookupError);
+        return false;
+      }
+      return true;
+    };
+
+    if (Semantic) {
+      LabelId ExitLabel = 0;
+      if (!allocateFreshLabel(ExitLabel)) {
+        return CFExpr::Empty();
+      }
+      StructuredControlContext Saved = Context;
+      Context.BreakScope = StructuredBreakScope::Switch;
+      Context.SwitchExit = ExitLabel;
+
+      const CFGBlock *Block = nullptr;
+      const CFGBlock *BodyBlock = nullptr;
+      if (Node.Block != InvalidBlockId) {
+        Block = Cfg.getBlock(Node.Block);
+        BodyBlock = Cfg.getBodyBlock(Node.Block);
+      }
+      const std::size_t Total = Node.StructuredCases.size();
+      std::vector<std::pair<CaseKey, CFExpr>> Cases;
+      Cases.reserve(Total);
+      std::set<CaseKey> SeenKeys;
+      for (std::size_t I = 0; I < Total; ++I) {
+        const StructuredSwitchCase &StructuredCase = Node.StructuredCases[I];
+        if (StructuredCase.Body == InvalidNodeId) {
+          fail("switch node has structured case with missing body node");
+          Context = Saved;
+          return CFExpr::Empty();
+        }
+        const SwitchCase *NodeMeta = nullptr;
+        if (!LookupCaseMeta(Node.Cases, StructuredCase.Value,
+                            StructuredCase.Target, I, NodeMeta)) {
+          Context = Saved;
+          return CFExpr::Empty();
+        }
+        const SwitchCase *BlockMeta = nullptr;
+        if (Block != nullptr &&
+            !LookupCaseMeta(Block->Cases, StructuredCase.Value,
+                            StructuredCase.Target, I, BlockMeta)) {
+          Context = Saved;
+          return CFExpr::Empty();
+        }
+        const SwitchCase *BodyMeta = nullptr;
+        if (BodyBlock != nullptr &&
+            !LookupCaseMeta(BodyBlock->Cases, StructuredCase.Value,
+                            StructuredCase.Target, I, BodyMeta)) {
+          Context = Saved;
+          return CFExpr::Empty();
+        }
+        const CaseKey Key = resolveCaseKey(NodeMeta, BlockMeta, BodyMeta,
+                                           StructuredCase.Value, I);
+        if (!SeenKeys.insert(Key).second) {
+          fail("duplicate switch case key " + std::to_string(Key) +
+               " in block " + std::to_string(Node.Block));
+          Context = Saved;
+          return CFExpr::Empty();
+        }
+        CFExpr Arm = translate(StructuredCase.Body, Depth + 1);
+        if (!Ok) {
+          Context = Saved;
+          return CFExpr::Empty();
+        }
+        Cases.emplace_back(Key, std::move(Arm));
+      }
+      CFExpr DefaultExpr = CFExpr::Empty();
+      if (Node.Default != InvalidNodeId) {
+        DefaultExpr = translate(Node.Default, Depth + 1);
+        if (!Ok) {
+          Context = Saved;
+          return CFExpr::Empty();
+        }
+      }
+      Context = Saved;
+      CFExpr SwitchExpr = CFExpr::Switch(Switch, Cases, DefaultExpr);
+      CFExpr Result = CFExpr::Seq(std::move(SwitchExpr),
+                                  CFExpr::Label(ExitLabel));
+      maybeApplyImplicitPrefix(Id, Result);
+      return Result;
+    }
+
+    if (Fallback) {
+      LabelId ExitLabel = 0;
+      if (!allocateFreshLabel(ExitLabel)) {
+        return CFExpr::Empty();
+      }
+      const CFGBlock *Block = nullptr;
+      const CFGBlock *BodyBlock = nullptr;
+      if (Node.Block != InvalidBlockId) {
+        Block = Cfg.getBlock(Node.Block);
+        BodyBlock = Cfg.getBodyBlock(Node.Block);
+      }
+      const std::size_t Total = Node.Cases.size();
+      std::vector<std::pair<CaseKey, CFExpr>> Cases;
+      Cases.reserve(Total);
+      std::set<CaseKey> SeenKeys;
+      for (std::size_t I = 0; I < Total; ++I) {
+        const SwitchCase &Case = Node.Cases[I];
+        if (Case.Target == InvalidBlockId) {
+          fail("switch node has case with invalid target block");
+          return CFExpr::Empty();
+        }
+        const SwitchCase *BlockMeta = nullptr;
+        if (Block != nullptr &&
+            !LookupCaseMeta(Block->Cases, Case.Value, Case.Target, I,
+                            BlockMeta)) {
+          return CFExpr::Empty();
+        }
+        const SwitchCase *BodyMeta = nullptr;
+        if (BodyBlock != nullptr &&
+            !LookupCaseMeta(BodyBlock->Cases, Case.Value, Case.Target, I,
+                            BodyMeta)) {
+          return CFExpr::Empty();
+        }
+        const CaseKey Key =
+            resolveCaseKey(&Case, BlockMeta, BodyMeta, Case.Value, I);
+        if (!SeenKeys.insert(Key).second) {
+          fail("duplicate switch case key " + std::to_string(Key) +
+               " in block " + std::to_string(Node.Block));
+          return CFExpr::Empty();
+        }
+        auto LabelIt = BlockLabels.find(Case.Target);
+        if (LabelIt == BlockLabels.end()) {
+          fail("undefined goto target block " + std::to_string(Case.Target));
+          return CFExpr::Empty();
+        }
+        Cases.emplace_back(Key, CFExpr::Goto(LabelIt->second));
+      }
+      BlockId DefaultTarget = fallbackSwitchDefaultTarget(Node);
+      CFExpr DefaultExpr = CFExpr::Empty();
+      if (DefaultTarget != InvalidBlockId) {
+        auto LabelIt = BlockLabels.find(DefaultTarget);
+        if (LabelIt == BlockLabels.end()) {
+          fail("undefined goto target block " + std::to_string(DefaultTarget));
+          return CFExpr::Empty();
+        }
+        DefaultExpr = CFExpr::Goto(LabelIt->second);
+      }
+      CFExpr SwitchExpr = CFExpr::Switch(Switch, Cases, DefaultExpr);
+      CFExpr Result = CFExpr::Seq(std::move(SwitchExpr),
+                                  CFExpr::Label(ExitLabel));
+      maybeApplyImplicitPrefix(Id, Result);
+      return Result;
+    }
+
+    fail("switch node is missing structured cases, cases, and default");
+    return CFExpr::Empty();
+  }
+
+  CFExpr translateLoopBody(const StructuredNode &Node, unsigned Depth) {
+    if (Node.Body != InvalidNodeId) {
+      return translate(Node.Body, Depth + 1);
+    }
+    if (!Node.Children.empty()) {
+      return translateSequence(Node.Children, Depth);
+    }
+    return CFExpr::Empty();
+  }
+
+  CFExpr translateNode(const StructuredNode &Node, NodeId Id,
+                       unsigned Depth) {
+    switch (Node.Kind) {
+    case StructuredNodeKind::Sequence:
+      return translateSequence(Node.Children, Depth);
+    case StructuredNodeKind::BasicBlock:
+      return translateBasicBlock(Node, Id);
+    case StructuredNodeKind::Label: {
+      if (Node.Block == InvalidBlockId) {
+        fail("label node has invalid block id");
+        return CFExpr::Empty();
+      }
+      auto It = BlockLabels.find(Node.Block);
+      if (It == BlockLabels.end()) {
+        fail("internal error: label block " + std::to_string(Node.Block) +
+             " has no assigned label id");
+        return CFExpr::Empty();
+      }
+      if (ExplicitEmittedBlocks.insert(Node.Block).second) {
+        EmittedLabels.insert(It->second);
+        return CFExpr::Label(It->second);
+      }
+      return CFExpr::Empty();
+    }
+    case StructuredNodeKind::Goto: {
+      if (Node.Target == InvalidBlockId) {
+        fail("goto node has invalid target block");
+        return CFExpr::Empty();
+      }
+      auto It = BlockLabels.find(Node.Target);
+      if (It == BlockLabels.end()) {
+        fail("undefined goto target block " + std::to_string(Node.Target));
+        return CFExpr::Empty();
+      }
+      return CFExpr::Goto(It->second);
+    }
+    case StructuredNodeKind::Break:
+      if (Context.BreakScope == StructuredBreakScope::Switch) {
+        return CFExpr::Goto(Context.SwitchExit);
+      }
+      if (Context.BreakScope == StructuredBreakScope::Loop) {
+        // Match StructuringDriver: a loop break whose target differs from the
+        // loop's BreakTarget is a targeted goto rather than a plain break.
+        if (Node.Target != InvalidBlockId &&
+            Context.LoopBreakTarget != InvalidBlockId &&
+            Node.Target != Context.LoopBreakTarget) {
+          auto It = BlockLabels.find(Node.Target);
+          if (It == BlockLabels.end()) {
+            fail("undefined goto target block " +
+                 std::to_string(Node.Target));
+            return CFExpr::Empty();
+          }
+          return CFExpr::Goto(It->second);
+        }
+        return CFExpr::Break();
+      }
+      if (Node.Target != InvalidBlockId) {
+        auto It = BlockLabels.find(Node.Target);
+        if (It == BlockLabels.end()) {
+          fail("undefined goto target block " +
+               std::to_string(Node.Target));
+          return CFExpr::Empty();
+        }
+        return CFExpr::Goto(It->second);
+      }
+      fail("break outside loop or switch");
+      return CFExpr::Empty();
+    case StructuredNodeKind::Continue:
+      if (Context.InLoop) {
+        return CFExpr::Continue();
+      }
+      if (Node.Target != InvalidBlockId) {
+        auto It = BlockLabels.find(Node.Target);
+        if (It == BlockLabels.end()) {
+          fail("undefined goto target block " +
+               std::to_string(Node.Target));
+          return CFExpr::Empty();
+        }
+        return CFExpr::Goto(It->second);
+      }
+      fail("continue outside loop");
+      return CFExpr::Empty();
+    case StructuredNodeKind::Return:
+      return CFExpr::Return();
+    case StructuredNodeKind::Unreachable:
+      return CFExpr::Unreachable();
+    case StructuredNodeKind::If: {
+      BoolExpr Condition;
+      if (!resolveBooleanCondition(Node, "if", Condition)) {
+        return CFExpr::Empty();
+      }
+      CFExpr Then = CFExpr::Empty();
+      CFExpr Else = CFExpr::Empty();
+      if (Node.Then != InvalidNodeId || Node.Else != InvalidNodeId) {
+        if (Node.Then != InvalidNodeId) {
+          Then = translate(Node.Then, Depth + 1);
+          if (!Ok) {
+            return CFExpr::Empty();
+          }
+        }
+        if (Node.Else != InvalidNodeId) {
+          Else = translate(Node.Else, Depth + 1);
+          if (!Ok) {
+            return CFExpr::Empty();
+          }
+        }
+      } else if (!Node.Children.empty()) {
+        Then = translateSequence(Node.Children, Depth);
+        if (!Ok) {
+          return CFExpr::Empty();
+        }
+      } else if (Node.TrueTarget != InvalidBlockId ||
+                 Node.FalseTarget != InvalidBlockId) {
+        auto TranslateTarget = [&](BlockId Target, CFExpr &Out) -> bool {
+          if (Target == InvalidBlockId) {
+            Out = CFExpr::Empty();
+            return true;
+          }
+          auto It = BlockLabels.find(Target);
+          if (It == BlockLabels.end()) {
+            fail("undefined goto target block " + std::to_string(Target));
+            return false;
+          }
+          Out = CFExpr::Goto(It->second);
+          return true;
+        };
+        if (!TranslateTarget(Node.TrueTarget, Then) ||
+            !TranslateTarget(Node.FalseTarget, Else)) {
+          return CFExpr::Empty();
+        }
+      } else {
+        fail("if node is missing then/else/children and true/false targets");
+        return CFExpr::Empty();
+      }
+      CFExpr Result = CFExpr::If(Condition, Then, Else);
+      maybeApplyImplicitPrefix(Id, Result);
+      return Result;
+    }
+    case StructuredNodeKind::Switch:
+      return translateSwitch(Node, Id, Depth);
+    case StructuredNodeKind::While: {
+      BoolExpr Condition;
+      if (!resolveBooleanCondition(Node, "while", Condition)) {
+        return CFExpr::Empty();
+      }
+      StructuredControlContext Saved = Context;
+      Context.InLoop = true;
+      Context.BreakScope = StructuredBreakScope::Loop;
+      Context.SwitchExit = 0;
+      Context.LoopBreakTarget = Node.BreakTarget;
+      CFExpr Body = translateLoopBody(Node, Depth);
+      Context = Saved;
+      if (!Ok) {
+        return CFExpr::Empty();
+      }
+      CFExpr Result = CFExpr::While(Condition, Body);
+      maybeApplyImplicitPrefix(Id, Result);
+      return Result;
+    }
+    case StructuredNodeKind::DoWhile: {
+      BoolExpr Condition;
+      if (!resolveBooleanCondition(Node, "do-while", Condition)) {
+        return CFExpr::Empty();
+      }
+      StructuredControlContext Saved = Context;
+      Context.InLoop = true;
+      Context.BreakScope = StructuredBreakScope::Loop;
+      Context.SwitchExit = 0;
+      Context.LoopBreakTarget = Node.BreakTarget;
+      CFExpr Body = translateLoopBody(Node, Depth);
+      Context = Saved;
+      if (!Ok) {
+        return CFExpr::Empty();
+      }
+      auto It = ImplicitLabelAtNode.find(Id);
+      if (It != ImplicitLabelAtNode.end() &&
+          EmittedLabels.insert(It->second).second) {
+        if (Body.Kind == CFExpr::Kind::Empty) {
+          Body = CFExpr::Label(It->second);
+        } else {
+          Body = CFExpr::Seq(std::move(Body), CFExpr::Label(It->second));
+        }
+      }
+      return CFExpr::DoWhile(Body, Condition);
+    }
+    case StructuredNodeKind::InfiniteLoop: {
+      StructuredControlContext Saved = Context;
+      Context.InLoop = true;
+      Context.BreakScope = StructuredBreakScope::Loop;
+      Context.SwitchExit = 0;
+      Context.LoopBreakTarget = Node.BreakTarget;
+      CFExpr Body = translateLoopBody(Node, Depth);
+      Context = Saved;
+      if (!Ok) {
+        return CFExpr::Empty();
+      }
+      CFExpr Result = CFExpr::While(BoolExpr::True(), Body);
+      maybeApplyImplicitPrefix(Id, Result);
+      return Result;
+    }
+    }
+    fail("unknown structured node kind");
+    return CFExpr::Empty();
+  }
+};
+
+CFExpr StructuredTreeBuilder::translate(NodeId Id, unsigned Depth) {
+  if (!Ok) {
+    return CFExpr::Empty();
+  }
+  if (Depth > MaxStructuredTreeDepth) {
+    fail("complexity limit exceeded: structure tree nesting too deep");
+    return CFExpr::Empty();
+  }
+  if (++TranslationVisits > MaxStructuredTreeTraversalVisits) {
+    fail("complexity limit exceeded: structure tree traversal expanded too "
+         "many nodes");
+    return CFExpr::Empty();
+  }
+  if (Id == InvalidNodeId) {
+    fail("missing structure tree node (invalid node id)");
+    return CFExpr::Empty();
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    fail("missing structure tree node " + std::to_string(Id));
+    return CFExpr::Empty();
+  }
+  if (Active[Id]) {
+    fail("cycle detected in structure tree at node " + std::to_string(Id));
+    return CFExpr::Empty();
+  }
+  Active[Id] = 1;
+  CFExpr Result = translateNode(*Node, Id, Depth);
+  Active[Id] = 0;
+  return Result;
+}
+
+CFExpr buildFromStructuredTreeInternal(
+    const StructuredTree &Tree, const StructuredCFG &Cfg,
+    const std::map<BlockId, ActionId> &BlockActions,
+    const std::map<PayloadId, CondId> &CondIds,
+    const std::map<PayloadId, SwitchId> &SwitchIds,
+    const std::map<PayloadId, CaseKey> &CaseKeys,
+    const std::map<PayloadId, PayloadId> &PayloadClass, std::string *Error) {
+  if (Error != nullptr) {
+    Error->clear();
+  }
+  StructuredTreeBuilder Builder(Tree, Cfg, BlockActions, CondIds, SwitchIds,
+                                CaseKeys, PayloadClass);
+  CFExpr Result;
+  if (!Builder.build(Result)) {
+    if (Error != nullptr) {
+      *Error = Builder.Error.empty() ? "failed to build structured tree"
+                                     : Builder.Error;
+    }
+    return invalidStructuredTreeExpr();
+  }
+  if (Error != nullptr) {
+    Error->clear();
+  }
+  return Result;
+}
+
+} // namespace
+
+CFExpr buildFromStructuredTree(
+    const StructuredTree &Tree, const StructuredCFG &Cfg,
+    const std::map<BlockId, ActionId> &BlockActions,
+    const std::map<PayloadId, CondId> &CondIds,
+    const std::map<PayloadId, SwitchId> &SwitchIds, std::string *Error) {
+  static const std::map<PayloadId, CaseKey> NoCaseKeys;
+  static const std::map<PayloadId, PayloadId> NoPayloadClass;
+  return buildFromStructuredTreeInternal(Tree, Cfg, BlockActions, CondIds,
+                                         SwitchIds, NoCaseKeys, NoPayloadClass,
+                                         Error);
+}
+
+namespace {
+
+class PayloadUnionFind {
+public:
+  void add(PayloadId Id) {
+    if (Parent.find(Id) == Parent.end()) {
+      Parent[Id] = Id;
+    }
+  }
+
+  PayloadId find(PayloadId Id) {
+    add(Id);
+    PayloadId Root = Id;
+    while (Parent[Root] != Root) {
+      Root = Parent[Root];
+    }
+    while (Parent[Id] != Id) {
+      PayloadId Next = Parent[Id];
+      Parent[Id] = Root;
+      Id = Next;
+    }
+    return Root;
+  }
+
+  void unite(PayloadId Lhs, PayloadId Rhs) {
+    PayloadId LRoot = find(Lhs);
+    PayloadId RRoot = find(Rhs);
+    if (LRoot == RRoot) {
+      return;
+    }
+    if (LRoot < RRoot) {
+      Parent[RRoot] = LRoot;
+    } else {
+      Parent[LRoot] = RRoot;
+    }
+  }
+
+  const std::map<PayloadId, PayloadId> &parents() const { return Parent; }
+
+private:
+  std::map<PayloadId, PayloadId> Parent;
+};
+
+struct TreeScanResult {
+  struct BasicBlockRecord {
+    BlockId Block = InvalidBlockId;
+    NodeId Node = InvalidNodeId;
+    std::vector<PayloadRef> Statements;
+  };
+
+  std::vector<char> Color;
+  std::size_t Visits = 0;
+  std::set<PayloadId> PayloadIds;
+  std::vector<BasicBlockRecord> BasicBlocks;
+  std::string Error;
+};
+
+bool scanReachableTree(const StructuredTree &Tree, NodeId Id, unsigned Depth,
+                       TreeScanResult &Result) {
+  if (!Result.Error.empty()) {
+    return false;
+  }
+  if (Depth > MaxStructuredTreeDepth) {
+    Result.Error =
+        "complexity limit exceeded: structure tree nesting too deep";
+    return false;
+  }
+  if (++Result.Visits > MaxStructuredTreeTraversalVisits) {
+    Result.Error = "complexity limit exceeded: structure tree traversal "
+                   "expanded too many nodes";
+    return false;
+  }
+  if (Id == InvalidNodeId) {
+    Result.Error = "missing structure tree node (invalid node id)";
+    return false;
+  }
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    Result.Error = "missing structure tree node " + std::to_string(Id);
+    return false;
+  }
+  if (Result.Color[Id] == 1) {
+    Result.Error = "cycle detected in structure tree at node " +
+                   std::to_string(Id);
+    return false;
+  }
+  Result.Color[Id] = 1;
+
+  auto AddPayload = [&](PayloadRef Ref) {
+    if (Ref.isValid()) {
+      Result.PayloadIds.insert(Ref.Id);
+    }
+  };
+  for (PayloadRef Ref : Node->Statements) {
+    AddPayload(Ref);
+  }
+  AddPayload(Node->Condition);
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    AddPayload(Case.Value);
+  }
+  for (const SwitchCase &Case : Node->Cases) {
+    AddPayload(Case.Value);
+  }
+
+  switch (Node->Kind) {
+  case StructuredNodeKind::BasicBlock:
+    if (Node->Block == InvalidBlockId) {
+      Result.Error = "basic block node has invalid block id";
+      return false;
+    }
+    Result.BasicBlocks.push_back({Node->Block, Id, Node->Statements});
+    break;
+  case StructuredNodeKind::Label:
+    if (Node->Block == InvalidBlockId) {
+      Result.Error = "label node has invalid block id";
+      return false;
+    }
+    break;
+  case StructuredNodeKind::Goto:
+    if (Node->Target == InvalidBlockId) {
+      Result.Error = "goto node has invalid target block";
+      return false;
+    }
+    break;
+  default:
+    break;
+  }
+
+  std::vector<NodeId> Children;
+  if (!collectStructuredTreeChildren(*Node, Children, Result.Error)) {
+    return false;
+  }
+  for (NodeId Child : Children) {
+    if (!scanReachableTree(Tree, Child, Depth + 1, Result)) {
+      return false;
+    }
+  }
+  Result.Color[Id] = 0;
+  return true;
+}
+
+} // namespace
+
+VerifyResult verifyStructuredTreeEquivalence(
+    const StructuredCFG &OriginalCfg, BlockId Entry,
+    const StructuredCFG &PostCfg, const StructuredTree &Tree,
+    VerifyMode Mode) {
+  VerifyResult Result;
+  auto Fail = [&Result](const std::string &Message) -> VerifyResult {
+    Result.Equivalent = false;
+    Result.Error = Message;
+    Result.Witness.reset();
+    return Result;
+  };
+
+  if (OriginalCfg.getBlock(Entry) == nullptr) {
+    return Fail("missing entry block " + std::to_string(Entry));
+  }
+
+  std::set<BlockId> ReachableBlocks;
+  std::deque<BlockId> WorkQueue;
+  ReachableBlocks.insert(Entry);
+  WorkQueue.push_back(Entry);
+  while (!WorkQueue.empty()) {
+    BlockId Current = WorkQueue.front();
+    WorkQueue.pop_front();
+    for (BlockId Succ : OriginalCfg.successorsOf(Current)) {
+      if (ReachableBlocks.insert(Succ).second) {
+        WorkQueue.push_back(Succ);
+      }
+    }
+  }
+
+  const NodeId Root = Tree.root();
+  if (Root == InvalidNodeId || Tree.getNode(Root) == nullptr) {
+    return Fail("missing structure tree root");
+  }
+  TreeScanResult Scan;
+  Scan.Color.assign(Tree.nodes().size(), 0);
+  if (!scanReachableTree(Tree, Root, 0, Scan)) {
+    return Fail(Scan.Error);
+  }
+
+  std::set<PayloadId> KnownPayloads = Scan.PayloadIds;
+  auto GatherRef = [&KnownPayloads](PayloadRef Ref) {
+    if (Ref.isValid()) {
+      KnownPayloads.insert(Ref.Id);
+    }
+  };
+  auto GatherBlockPayloads = [&GatherRef](const StructuredCFG &,
+                                          const CFGBlock &Block) {
+    for (PayloadRef Ref : Block.Statements) {
+      GatherRef(Ref);
+    }
+    GatherRef(Block.Condition);
+    for (const SwitchCase &Case : Block.Cases) {
+      GatherRef(Case.Value);
+    }
+  };
+  for (BlockId Id : ReachableBlocks) {
+    const CFGBlock *Block = OriginalCfg.getBlock(Id);
+    if (Block == nullptr) {
+      continue;
+    }
+    GatherBlockPayloads(OriginalCfg, *Block);
+    if (const CFGBlock *Body = OriginalCfg.getBodyBlock(Id)) {
+      GatherBlockPayloads(OriginalCfg, *Body);
+    }
+  }
+  for (const CFGBlock &Block : PostCfg.blocks()) {
+    GatherBlockPayloads(PostCfg, Block);
+    if (const CFGBlock *Body = PostCfg.getBodyBlock(Block.Id)) {
+      GatherBlockPayloads(PostCfg, *Body);
+    }
+  }
+
+  PayloadUnionFind UnionFind;
+  for (PayloadId Id : KnownPayloads) {
+    UnionFind.add(Id);
+  }
+  std::set<PayloadId> Pending(KnownPayloads.begin(), KnownPayloads.end());
+  std::set<PayloadId> Processed;
+  const StructuredCFG *Cfgs[] = {&OriginalCfg, &PostCfg};
+  while (!Pending.empty()) {
+    PayloadId Id = *Pending.begin();
+    Pending.erase(Pending.begin());
+    if (!Processed.insert(Id).second) {
+      continue;
+    }
+    UnionFind.add(Id);
+    for (const StructuredCFG *Cfg : Cfgs) {
+      PayloadId Origin = Cfg->payloadOrigin(Id);
+      std::set<PayloadId> ChainSeen;
+      while (Origin != InvalidPayloadId && Origin != Id &&
+             ChainSeen.insert(Origin).second) {
+        UnionFind.add(Origin);
+        UnionFind.unite(Id, Origin);
+        if (Processed.count(Origin) == 0) {
+          Pending.insert(Origin);
+        }
+        PayloadId Next = Cfg->payloadOrigin(Origin);
+        if (Next == Origin) {
+          break;
+        }
+        Origin = Next;
+      }
+    }
+  }
+
+  std::map<PayloadId, PayloadId> RootToClass;
+  std::map<PayloadId, PayloadId> PayloadClass;
+  std::uint64_t NextClass = 0;
+  for (const auto &EntryPair : UnionFind.parents()) {
+    PayloadId Id = EntryPair.first;
+    PayloadId RootId = UnionFind.find(Id);
+    auto It = RootToClass.find(RootId);
+    if (It == RootToClass.end()) {
+      if (NextClass >
+          static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+        return Fail("complexity limit exceeded: too many payload equivalence "
+                    "classes");
+      }
+      It = RootToClass
+               .emplace(RootId, static_cast<PayloadId>(NextClass++))
+               .first;
+    }
+    PayloadClass[Id] = It->second;
+  }
+
+  auto SignatureOf = [&PayloadClass](
+                         const std::vector<PayloadRef> &Statements,
+                         std::vector<std::uint64_t> &Signature) -> bool {
+    Signature.clear();
+    if (Statements.empty()) {
+      return true;
+    }
+    Signature.reserve(Statements.size());
+    for (PayloadRef Ref : Statements) {
+      if (!Ref.isValid()) {
+        Signature.push_back(std::numeric_limits<std::uint64_t>::max());
+        continue;
+      }
+      auto It = PayloadClass.find(Ref.Id);
+      if (It == PayloadClass.end()) {
+        return false;
+      }
+      Signature.push_back(static_cast<std::uint64_t>(It->second));
+    }
+    return true;
+  };
+
+  std::set<std::vector<std::uint64_t>> Signatures;
+  std::map<BlockId, std::vector<std::uint64_t>> OriginalBlockSignatures;
+  for (BlockId Id : ReachableBlocks) {
+    const CFGBlock *Block = OriginalCfg.getBlock(Id);
+    if (Block == nullptr) {
+      continue;
+    }
+    const CFGBlock *Body = OriginalCfg.getBodyBlock(Id);
+    if (Body == nullptr) {
+      Body = Block;
+    }
+    if (Body->Statements.empty()) {
+      continue;
+    }
+    std::vector<std::uint64_t> Signature;
+    if (!SignatureOf(Body->Statements, Signature)) {
+      return Fail("internal error: unclassified statement payload in "
+                  "original cfg block " +
+                  std::to_string(Id));
+    }
+    OriginalBlockSignatures[Id] = Signature;
+    Signatures.insert(std::move(Signature));
+  }
+
+  std::map<BlockId, std::vector<std::uint64_t>> PostBlockSignatures;
+  for (const CFGBlock &Block : PostCfg.blocks()) {
+    const CFGBlock *Body = PostCfg.getBodyBlock(Block.Id);
+    if (Body == nullptr) {
+      Body = &Block;
+    }
+    if (Body->Statements.empty()) {
+      continue;
+    }
+    std::vector<std::uint64_t> Signature;
+    if (!SignatureOf(Body->Statements, Signature)) {
+      return Fail("internal error: unclassified statement payload in post cfg "
+                  "block " +
+                  std::to_string(Block.Id));
+    }
+    PostBlockSignatures[Block.Id] = Signature;
+    Signatures.insert(std::move(Signature));
+  }
+
+  std::map<BlockId, std::vector<std::uint64_t>> TreeBlockSignatures;
+  for (const TreeScanResult::BasicBlockRecord &Record : Scan.BasicBlocks) {
+    std::vector<std::uint64_t> Signature;
+    if (!SignatureOf(Record.Statements, Signature)) {
+      return Fail("internal error: unclassified statement payload in tree "
+                  "basic block " +
+                  std::to_string(Record.Block));
+    }
+    if (Signature.empty()) {
+      continue;
+    }
+    auto It = TreeBlockSignatures.find(Record.Block);
+    if (It != TreeBlockSignatures.end() && It->second != Signature) {
+      return Fail("conflicting statement signatures for basic block " +
+                  std::to_string(Record.Block) + " in structured tree");
+    }
+    TreeBlockSignatures[Record.Block] = Signature;
+    Signatures.insert(std::move(Signature));
+  }
+
+  std::map<std::vector<std::uint64_t>, ActionId> ActionBySignature;
+  ActionId NextAction = 1;
+  for (const std::vector<std::uint64_t> &Signature : Signatures) {
+    if (NextAction == 0) {
+      return Fail("complexity limit exceeded: action id space exhausted");
+    }
+    ActionBySignature[Signature] = NextAction++;
+  }
+
+  std::map<BlockId, ActionId> OriginalBlockActions;
+  for (const auto &EntryPair : OriginalBlockSignatures) {
+    OriginalBlockActions[EntryPair.first] =
+        ActionBySignature[EntryPair.second];
+  }
+  std::map<BlockId, ActionId> TreeBlockActions;
+  for (const auto &EntryPair : PostBlockSignatures) {
+    TreeBlockActions[EntryPair.first] = ActionBySignature[EntryPair.second];
+  }
+  for (const auto &EntryPair : TreeBlockSignatures) {
+    TreeBlockActions[EntryPair.first] = ActionBySignature[EntryPair.second];
+  }
+
+  StructuredCFG CanonicalCfg = OriginalCfg;
+  auto CanonicalizeRef = [&PayloadClass](PayloadRef &Ref) {
+    if (!Ref.isValid()) {
+      return;
+    }
+    auto It = PayloadClass.find(Ref.Id);
+    if (It != PayloadClass.end()) {
+      Ref.Id = It->second;
+    }
+  };
+  for (CFGBlock &Block : CanonicalCfg.blocks()) {
+    CanonicalizeRef(Block.Condition);
+    for (SwitchCase &Case : Block.Cases) {
+      CanonicalizeRef(Case.Value);
+    }
+  }
+
+  std::string BuildError;
+  CFExpr Lhs = buildFromStructuredCFG(
+      CanonicalCfg, Entry, std::nullopt, ReachableBlocks,
+      OriginalBlockActions, &BuildError);
+  if (!BuildError.empty()) {
+    return Fail("failed to build original expression: " + BuildError);
+  }
+
+  std::map<PayloadId, CondId> TreeCondIds;
+  std::map<PayloadId, SwitchId> TreeSwitchIds;
+  std::map<PayloadId, CaseKey> TreeCaseKeys;
+  for (const auto &EntryPair : PayloadClass) {
+    PayloadId Id = EntryPair.first;
+    PayloadId Class = EntryPair.second;
+    TreeCondIds[Id] = static_cast<CondId>(Class);
+    TreeSwitchIds[Id] = static_cast<SwitchId>(Class);
+    TreeCaseKeys[Id] = static_cast<CaseKey>(Class);
+  }
+
+  std::string TreeBuildError;
+  CFExpr Rhs = buildFromStructuredTreeInternal(
+      Tree, PostCfg, TreeBlockActions, TreeCondIds, TreeSwitchIds,
+      TreeCaseKeys, PayloadClass, &TreeBuildError);
+  if (!TreeBuildError.empty()) {
+    return Fail("failed to build structured tree expression: " +
+                TreeBuildError);
+  }
+
+  Result = verifyExprs(Lhs, Rhs, Mode);
+  if (!Result.Error.empty()) {
+    Result.Witness.reset();
+  }
+  return Result;
+}
+
 } // namespace notdec::backend::structuring::cfgkat

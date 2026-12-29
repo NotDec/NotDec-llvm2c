@@ -1,9 +1,13 @@
 #include "BodyBuilderInternal.h"
+#include "notdec-backends/Structuring/CFGKATVerifier.h"
 
 #include <llvm/ADT/DenseMap.h>
 #include <functional>
+#include <optional>
 
 namespace notdec::backend::solidity::detail {
+
+namespace cfgkat = structuring::cfgkat;
 
 namespace {
 
@@ -3894,10 +3898,55 @@ Block readBody(const llvm::Function &F,
       std::string(StructDebug) != "0") {
     llvm::errs() << "[struct-fn] " << F.getName() << "\n";
   }
+  bool VerifyStructuring = false;
+  if (const char *Env = std::getenv("NOTDEC_VERIFY_STRUCTURING_CFGKAT");
+      Env != nullptr && Env[0] != '\0' && std::string(Env) != "0") {
+    VerifyStructuring = true;
+  }
+  std::optional<structuring::StructuredCFG> PreCfg;
+  if (VerifyStructuring) {
+    PreCfg.emplace(Cfg);
+  }
   std::unique_ptr<structuring::Structurer> Structurer =
       structuring::createStructurer(StructurerName);
-  StructuredTree Tree = Structurer->structure(Cfg);
+  std::optional<structuring::StructuredCFG> PostCfg;
+  StructuredTree Tree = [&]() {
+    if (VerifyStructuring) {
+      PostCfg.emplace();
+      return Structurer->structure(Cfg, &*PostCfg);
+    }
+    return Structurer->structure(Cfg);
+  }();
   structuring::runRegionSimplifiers(Cfg, Tree, Tree.root());
+  if (VerifyStructuring) {
+    structuring::BlockId EntryBlockId =
+        PreCfg->blocks().empty() ? structuring::InvalidBlockId
+                                 : PreCfg->blocks().front().Id;
+    cfgkat::VerifyResult Result = cfgkat::verifyStructuredTreeEquivalence(
+        *PreCfg, EntryBlockId, *PostCfg, Tree,
+        cfgkat::VerifyMode::WholeFunction);
+    auto Sanitize = [](std::string Text) {
+      for (char &C : Text) {
+        if (C == '\n' || C == '\r') {
+          C = ' ';
+        }
+      }
+      return Text;
+    };
+    if (!Result.Error.empty()) {
+      llvm::errs() << "[cfgkat-verify] ERROR fn=" << F.getName()
+                   << " error=" << Sanitize(Result.Error) << '\n';
+    } else if (Result.Equivalent) {
+      llvm::errs() << "[cfgkat-verify] PASS fn=" << F.getName() << '\n';
+    } else {
+      std::string Explanation = "non-equivalent";
+      if (Result.Witness.has_value()) {
+        Explanation = Sanitize(Result.Witness->Explanation);
+      }
+      llvm::errs() << "[cfgkat-verify] FAIL fn=" << F.getName()
+                   << " explanation=" << Explanation << '\n';
+    }
+  }
   if (const char *StructDebug = std::getenv("NOTDEC_STRUCT_DEBUG");
       StructDebug != nullptr && StructDebug[0] != '\0' &&
       std::string(StructDebug) != "0") {
