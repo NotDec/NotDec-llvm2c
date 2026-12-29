@@ -1393,7 +1393,8 @@ bool isPureRevertOrUnreachableTail(const llvm::BasicBlock &FinalBB) {
 // duplicated per predecessor so each guard/branch owns its terminal block.
 bool isEvmSmallTailDupCandidate(
     llvm::BasicBlock *B,
-    llvm::SmallVectorImpl<llvm::BasicBlock *> &UniquePreds) {
+    llvm::SmallVectorImpl<llvm::BasicBlock *> &UniquePreds,
+    unsigned MaxPredsCap) {
   using namespace llvm;
   UniquePreds.clear();
   if (B == nullptr || B->isEntryBlock() || B->hasAddressTaken() ||
@@ -1411,8 +1412,8 @@ bool isEvmSmallTailDupCandidate(
       return false;
     }
   }
-  // Allow up to the revert/unreachable-tail limit of 16 predecessors here;
-  // the tighter non-revert limit (8) is applied once FinalBB is known.
+  // Allow up to MaxPredsCap predecessors here; the tighter non-revert limit
+  // (8) is applied once FinalBB is known.
   SmallPtrSet<BasicBlock *, 16> Seen;
   for (BasicBlock *Pred : predecessors(B)) {
     if (Pred == B) {
@@ -1420,7 +1421,7 @@ bool isEvmSmallTailDupCandidate(
     }
     if (Seen.insert(Pred).second) {
       UniquePreds.push_back(Pred);
-      if (UniquePreds.size() > 16) {
+      if (UniquePreds.size() > MaxPredsCap) {
         return false;
       }
     }
@@ -1472,7 +1473,8 @@ bool isEvmSmallTailDupCandidate(
     EffectiveInstrCount =
         countEffectiveEvmTailInstrs(*B) + countEffectiveEvmTailInstrs(*Target);
   }
-  const unsigned MaxPreds = isPureRevertOrUnreachableTail(*FinalBB) ? 16 : 8;
+  const unsigned MaxPreds =
+      isPureRevertOrUnreachableTail(*FinalBB) ? MaxPredsCap : 8;
   if (UniquePreds.size() > MaxPreds) {
     return false;
   }
@@ -1485,7 +1487,13 @@ bool duplicateEvmSmallTerminalTails(llvm::Function &F) {
   for (const BasicBlock &BB : F) {
     OriginalInstrCount += countEffectiveEvmInstrs(BB);
   }
-  const unsigned Budget = std::min<unsigned>(256, OriginalInstrCount / 3);
+  // Large functions manufacture many clone sites from a single budget; keep
+  // their original tighter budget and 8-predecessor cap.
+  const bool LargeFunction = F.size() > 128;
+  const unsigned Budget =
+      LargeFunction ? std::min<unsigned>(120, OriginalInstrCount / 4)
+                    : std::min<unsigned>(256, OriginalInstrCount / 3);
+  const unsigned MaxPredsCap = LargeFunction ? 8 : 16;
   if (Budget == 0) {
     return false;
   }
@@ -1503,7 +1511,7 @@ bool duplicateEvmSmallTerminalTails(llvm::Function &F) {
         break;
       }
       SmallVector<BasicBlock *, 16> UniquePreds;
-      if (!isEvmSmallTailDupCandidate(B, UniquePreds)) {
+      if (!isEvmSmallTailDupCandidate(B, UniquePreds, MaxPredsCap)) {
         continue;
       }
       const unsigned CloneCount =

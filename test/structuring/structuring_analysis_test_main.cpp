@@ -330,7 +330,6 @@ void testPhoenixFoldForwardGotoEmptyIfBecomesEmptySequence();
 void testPhoenixFoldNonEmptyGuardArmIntoIfElse();
 void testPhoenixFoldNonEmptyGuardArmRejectsExternalPredecessor();
 void testPhoenixFoldNonEmptyGuardArmRejectsThenGotoIntoWrapped();
-void testPhoenixReduceIfMultiSuccessorFollowDiamond();
 void testOverlayBlockMemberMutationsUpdateOwnersAndViews();
 void testChildOverlayGraphKeepsExternalFollowPlaceholder();
 void testFinalizedChildSnapshotAddsParentVisibleSuccessor();
@@ -745,7 +744,6 @@ int main() {
   testPhoenixFoldNonEmptyGuardArmIntoIfElse();
   testPhoenixFoldNonEmptyGuardArmRejectsExternalPredecessor();
   testPhoenixFoldNonEmptyGuardArmRejectsThenGotoIntoWrapped();
-  testPhoenixReduceIfMultiSuccessorFollowDiamond();
   testDoWhileLatchGotoLabelPlacedInsideBodyEnd();
   testOverlayBlockMemberMutationsUpdateOwnersAndViews();
   testChildOverlayGraphKeepsExternalFollowPlaceholder();

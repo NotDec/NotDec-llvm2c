@@ -616,53 +616,6 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
               (Block->Terminator == TerminatorKind::Fallthrough &&
                Block->Successors.empty()));
     };
-    // A terminal guard's other arm (the follow node) may have any number of
-    // successors as long as neither the follow node itself nor one of its
-    // immediate successors loops back into the guard header.
-    auto FollowAllowsReduction = [&](GraphNodeId CandidateFollowId) {
-      if (CandidateFollowId == InvalidGraphNodeId ||
-          CandidateFollowId == HeaderId ||
-          Graph.hasEdge(CandidateFollowId, HeaderId)) {
-        return false;
-      }
-      const MutableRegionNode *Candidate = Graph.getNode(CandidateFollowId);
-      if (Candidate == nullptr) {
-        return false;
-      }
-      for (GraphNodeId Succ : Candidate->Succs) {
-        if (Succ == HeaderId || Graph.hasEdge(Succ, HeaderId)) {
-          return false;
-        }
-      }
-      // A multi-successor follow may still be inside a cycle that only
-      // reaches the guard header through several steps.  Collapsing the
-      // guard there would hide a loop edge from the cyclic schemas (and
-      // break their terminal-exit inlining), so require the whole follow
-      // continuation to be unable to reach the header.
-      if (Candidate->Succs.size() > 1) {
-        std::vector<GraphNodeId> Worklist = Candidate->Succs;
-        std::set<GraphNodeId> Seen;
-        while (!Worklist.empty()) {
-          GraphNodeId Current = Worklist.back();
-          Worklist.pop_back();
-          if (Current == HeaderId) {
-            return false;
-          }
-          if (!Seen.insert(Current).second) {
-            continue;
-          }
-          const MutableRegionNode *CurrentNode = Graph.getNode(Current);
-          if (CurrentNode == nullptr) {
-            continue;
-          }
-          for (GraphNodeId Next : CurrentNode->Succs) {
-            Worklist.push_back(Next);
-          }
-        }
-      }
-      return true;
-    };
-
     if (TrueNode->Preds.size() == 1 && TrueNode->Succs.size() == 1 &&
         TrueNode->Succs[0] == FalseId) {
       ThenId = TrueId;
@@ -689,13 +642,19 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
       Pattern = 6;
     } else if (TrueNode->Preds.size() == 1 &&
                IsTerminalNode(TrueNode) &&
-               FollowAllowsReduction(FalseId)) {
+               (FalseNode->Succs.empty() ||
+                (FalseNode->Succs.size() == 1 &&
+                 FalseNode->Succs[0] != HeaderId &&
+                 !Graph.hasEdge(FalseNode->Succs[0], HeaderId)))) {
       ThenId = TrueId;
       FollowId = FalseId;
       Pattern = 4;
     } else if (FalseNode->Preds.size() == 1 &&
                IsTerminalNode(FalseNode) &&
-               FollowAllowsReduction(TrueId)) {
+               (TrueNode->Succs.empty() ||
+                (TrueNode->Succs.size() == 1 &&
+                 TrueNode->Succs[0] != HeaderId &&
+                 !Graph.hasEdge(TrueNode->Succs[0], HeaderId)))) {
       ThenId = FalseId;
       FollowId = TrueId;
       NegateCondition = true;
