@@ -21,6 +21,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/Support/Casting.h>
 
@@ -130,6 +131,1305 @@ std::string conservativeUnnamedScalarType(const notdec::ast::HType *Ty) {
   return "uint256";
 }
 
+// ---------------------------------------------------------------------------
+// F3-4: conservative ABI guard classification and dynamic parameter helpers.
+//
+// Unnamed public_0x entries have no ABI spelling in their function name, so
+// the parameter types are recovered from the calldata access annotations.
+// Value types whose decoder performs a reverting range/mask validation (bool,
+// bytesN) are only declared when that validation exists and the loaded word
+// is not used by wider arithmetic.  Dynamic tails become arrays only when the
+// length word demonstrably participates in a 32-byte stride calldata bound
+// check; otherwise they stay `bytes calldata`.
+// ---------------------------------------------------------------------------
+
+std::optional<llvm::APInt> constantWordValue(const llvm::Value *V,
+                                              unsigned Depth = 0) {
+  if (V == nullptr || Depth > 8) {
+    return std::nullopt;
+  }
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    return CI->getValue();
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    std::optional<llvm::APInt> L =
+        constantWordValue(BO->getOperand(0), Depth + 1);
+    std::optional<llvm::APInt> R =
+        constantWordValue(BO->getOperand(1), Depth + 1);
+    if (!L || !R || L->getBitWidth() != R->getBitWidth()) {
+      return std::nullopt;
+    }
+    switch (BO->getOpcode()) {
+    case llvm::Instruction::Add:
+      return *L + *R;
+    case llvm::Instruction::Sub:
+      return *L - *R;
+    case llvm::Instruction::Mul:
+      return *L * *R;
+    case llvm::Instruction::And:
+      return *L & *R;
+    case llvm::Instruction::Or:
+      return *L | *R;
+    case llvm::Instruction::Xor:
+      return *L ^ *R;
+    case llvm::Instruction::Shl: {
+      if (R->uge(L->getBitWidth())) {
+        return llvm::APInt(L->getBitWidth(), 0);
+      }
+      return *L << R->getZExtValue();
+    }
+    default:
+      return std::nullopt;
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee == nullptr || Call->arg_size() != 2) {
+      return std::nullopt;
+    }
+    std::optional<llvm::APInt> A =
+        constantWordValue(Call->getArgOperand(0), Depth + 1);
+    std::optional<llvm::APInt> B =
+        constantWordValue(Call->getArgOperand(1), Depth + 1);
+    if (!A || !B || A->getBitWidth() != B->getBitWidth()) {
+      return std::nullopt;
+    }
+    llvm::StringRef Name = Callee->getName();
+    if (Name == "evm_add") {
+      return *A + *B;
+    }
+    if (Name == "evm_sub") {
+      return *A - *B;
+    }
+    if (Name == "evm_mul") {
+      return *A * *B;
+    }
+    if (Name == "evm_and") {
+      return *A & *B;
+    }
+    if (Name == "evm_or") {
+      return *A | *B;
+    }
+    if (Name == "evm_xor") {
+      return *A ^ *B;
+    }
+    if (Name == "evm_shl") {
+      if (A->uge(B->getBitWidth())) {
+        return llvm::APInt(B->getBitWidth(), 0);
+      }
+      return *B << A->getZExtValue();
+    }
+    if (Name == "evm_shr") {
+      if (A->uge(B->getBitWidth())) {
+        return llvm::APInt(B->getBitWidth(), 0);
+      }
+      return B->lshr(A->getZExtValue());
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+bool isZeroWordConstant(const llvm::Value *V) {
+  std::optional<llvm::APInt> Value = constantIntValue(V);
+  return Value.has_value() && Value->isZero();
+}
+
+struct AbiGuardKind {
+  enum class Kind { None, Bool, BytesN, Address };
+  Kind K = Kind::None;
+  unsigned Bytes = 0;
+};
+
+AbiGuardKind boolGuardKind() { return AbiGuardKind{AbiGuardKind::Kind::Bool, 0}; }
+AbiGuardKind addressGuardKind() {
+  return AbiGuardKind{AbiGuardKind::Kind::Address, 0};
+}
+AbiGuardKind bytesNGuardKind(unsigned N) {
+  return AbiGuardKind{AbiGuardKind::Kind::BytesN, N};
+}
+
+// For `(word & Mask) == 0`, classify which Solidity ABI value type the mask
+// constrains.  BytesN values are left-aligned, so their unused low bits form
+// the required-zero mask; addresses are right-aligned, so the high 96 bits
+// are required zero.
+std::optional<AbiGuardKind> classifyZeroMask(const llvm::APInt &Mask) {
+  if (Mask.getBitWidth() != 256) {
+    return std::nullopt;
+  }
+  if (Mask == ~llvm::APInt(256, 1)) {
+    return boolGuardKind();
+  }
+  llvm::APInt Low160 = (llvm::APInt(256, 1) << 160) - 1;
+  llvm::APInt High96 = ~Low160;
+  if (Mask == High96) {
+    return addressGuardKind();
+  }
+  for (unsigned N = 1; N <= 31; ++N) {
+    unsigned Bits = 8 * N;
+    llvm::APInt HighMask =
+        ((llvm::APInt(256, 1) << Bits) - 1) << (256 - Bits);
+    if (Mask == ~HighMask) {
+      return bytesNGuardKind(N);
+    }
+  }
+  return std::nullopt;
+}
+
+// For `word == (word & Mask)`, classify which value type the allowed-bit mask
+// describes.
+std::optional<AbiGuardKind> classifyKeepMask(const llvm::APInt &Mask) {
+  if (Mask.getBitWidth() != 256) {
+    return std::nullopt;
+  }
+  if (Mask == llvm::APInt(256, 1)) {
+    return boolGuardKind();
+  }
+  llvm::APInt Low160 = (llvm::APInt(256, 1) << 160) - 1;
+  if (Mask == Low160) {
+    return addressGuardKind();
+  }
+  for (unsigned N = 1; N <= 31; ++N) {
+    unsigned Bits = 8 * N;
+    llvm::APInt HighMask =
+        ((llvm::APInt(256, 1) << Bits) - 1) << (256 - Bits);
+    if (Mask == HighMask) {
+      return bytesNGuardKind(N);
+    }
+  }
+  return std::nullopt;
+}
+
+bool matchAndWithLoad(const llvm::Value *V, const llvm::Value *Load,
+                      const llvm::Value *&Other) {
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V);
+      BO != nullptr && BO->getOpcode() == llvm::Instruction::And) {
+    if (BO->getOperand(0) == Load) {
+      Other = BO->getOperand(1);
+      return true;
+    }
+    if (BO->getOperand(1) == Load) {
+      Other = BO->getOperand(0);
+      return true;
+    }
+    return false;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V);
+      Call != nullptr && Call->getCalledFunction() != nullptr &&
+      Call->getCalledFunction()->getName() == "evm_and" &&
+      Call->arg_size() == 2) {
+    if (Call->getArgOperand(0) == Load) {
+      Other = Call->getArgOperand(1);
+      return true;
+    }
+    if (Call->getArgOperand(1) == Load) {
+      Other = Call->getArgOperand(0);
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<unsigned> matchShiftLeftAmount(const llvm::Value *V,
+                                             const llvm::Value *Load) {
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V);
+      BO != nullptr && BO->getOpcode() == llvm::Instruction::Shl &&
+      BO->getOperand(0) == Load) {
+    std::optional<llvm::APInt> Shift = constantIntValue(BO->getOperand(1));
+    if (Shift.has_value() && Shift->ule(256)) {
+      return static_cast<unsigned>(Shift->getZExtValue());
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V);
+      Call != nullptr && Call->getCalledFunction() != nullptr &&
+      Call->getCalledFunction()->getName() == "evm_shl" &&
+      Call->arg_size() == 2 && Call->getArgOperand(1) == Load) {
+    std::optional<llvm::APInt> Shift = constantIntValue(Call->getArgOperand(0));
+    if (Shift.has_value() && Shift->ule(256)) {
+      return static_cast<unsigned>(Shift->getZExtValue());
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<unsigned> matchShiftRightAmount(const llvm::Value *V,
+                                              const llvm::Value *Load) {
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V);
+      BO != nullptr && BO->getOpcode() == llvm::Instruction::LShr &&
+      BO->getOperand(0) == Load) {
+    std::optional<llvm::APInt> Shift = constantIntValue(BO->getOperand(1));
+    if (Shift.has_value() && Shift->ule(256)) {
+      return static_cast<unsigned>(Shift->getZExtValue());
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V);
+      Call != nullptr && Call->getCalledFunction() != nullptr &&
+      Call->getCalledFunction()->getName() == "evm_shr" &&
+      Call->arg_size() == 2 && Call->getArgOperand(1) == Load) {
+    std::optional<llvm::APInt> Shift = constantIntValue(Call->getArgOperand(0));
+    if (Shift.has_value() && Shift->ule(256)) {
+      return static_cast<unsigned>(Shift->getZExtValue());
+    }
+  }
+  return std::nullopt;
+}
+
+// Determine whether the i1 condition C is truth-equivalent to (Load != 0)
+// (TrueWhenNonZero == true) or (Load == 0) (TrueWhenNonZero == false).
+bool i1ConditionOnLoad(const llvm::Value *C, const llvm::Value *Load,
+                       bool &TrueWhenNonZero, unsigned Depth = 0) {
+  if (C == nullptr || Depth > 8) {
+    return false;
+  }
+  if (const auto *Z = llvm::dyn_cast<llvm::ZExtInst>(C)) {
+    if (Z->getSrcTy()->isIntegerTy(1)) {
+      return i1ConditionOnLoad(Z->getOperand(0), Load, TrueWhenNonZero,
+                               Depth + 1);
+    }
+    return false;
+  }
+  if (const auto *X = llvm::dyn_cast<llvm::BinaryOperator>(C);
+      X != nullptr && X->getType()->isIntegerTy(1) &&
+      X->getOpcode() == llvm::Instruction::Xor) {
+    for (unsigned I = 0; I < 2; ++I) {
+      if (const auto *CI =
+              llvm::dyn_cast<llvm::ConstantInt>(X->getOperand(I));
+          CI != nullptr && CI->getBitWidth() == 1 && CI->isOne()) {
+        if (i1ConditionOnLoad(X->getOperand(1 - I), Load, TrueWhenNonZero,
+                              Depth + 1)) {
+          TrueWhenNonZero = !TrueWhenNonZero;
+          return true;
+        }
+      }
+    }
+  }
+  const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(C);
+  if (Cmp == nullptr) {
+    return false;
+  }
+  llvm::CmpInst::Predicate P = Cmp->getPredicate();
+  if (P != llvm::CmpInst::ICMP_EQ && P != llvm::CmpInst::ICMP_NE) {
+    return false;
+  }
+  const llvm::Value *L = Cmp->getOperand(0);
+  const llvm::Value *R = Cmp->getOperand(1);
+  if ((L == Load && isZeroWordConstant(R)) ||
+      (R == Load && isZeroWordConstant(L))) {
+    TrueWhenNonZero = (P == llvm::CmpInst::ICMP_NE);
+    return true;
+  }
+  const llvm::Value *W = nullptr;
+  auto IsBooleanValue = [](const llvm::Value *V) {
+    if (V->getType()->isIntegerTy(1)) {
+      return true;
+    }
+    const auto *Z = llvm::dyn_cast<llvm::ZExtInst>(V);
+    return Z != nullptr && Z->getSrcTy()->isIntegerTy(1);
+  };
+  if (IsBooleanValue(L) && isZeroWordConstant(R)) {
+    W = L;
+  } else if (IsBooleanValue(R) && isZeroWordConstant(L)) {
+    W = R;
+  }
+  if (W == nullptr) {
+    return false;
+  }
+  bool Inner = false;
+  if (!i1ConditionOnLoad(W, Load, Inner, Depth + 1)) {
+    return false;
+  }
+  bool PredTrueMeansNonZero = (P == llvm::CmpInst::ICMP_NE);
+  TrueWhenNonZero = (PredTrueMeansNonZero == Inner);
+  return true;
+}
+
+// `V` is `zext(C)` where C is the zero/nonzero normalization of Load; such a
+// word equals iszero(iszero(Load)).
+bool isNormalizedBoolOf(const llvm::Value *V, const llvm::Value *Load) {
+  if (V == nullptr) {
+    return false;
+  }
+  const auto *Z = llvm::dyn_cast<llvm::ZExtInst>(V);
+  if (Z == nullptr || !Z->getSrcTy()->isIntegerTy(1)) {
+    return false;
+  }
+  bool TrueWhenNonZero = false;
+  if (!i1ConditionOnLoad(Z->getOperand(0), Load, TrueWhenNonZero)) {
+    return false;
+  }
+  return TrueWhenNonZero;
+}
+
+std::optional<AbiGuardKind>
+classifyGuardICmp(const llvm::ICmpInst &Cmp, bool WantTrue,
+                  const llvm::Value *Load) {
+  llvm::CmpInst::Predicate P = Cmp.getPredicate();
+  const llvm::Value *A = Cmp.getOperand(0);
+  const llvm::Value *B = Cmp.getOperand(1);
+  auto Accept = [&](const AbiGuardKind &K,
+                    bool ValidWhenTrue) -> std::optional<AbiGuardKind> {
+    if (K.K == AbiGuardKind::Kind::None || WantTrue != ValidWhenTrue) {
+      return std::nullopt;
+    }
+    return K;
+  };
+  if (P == llvm::CmpInst::ICMP_EQ || P == llvm::CmpInst::ICMP_NE) {
+    bool ValidWhenTrue = (P == llvm::CmpInst::ICMP_EQ);
+    const llvm::Value *Other = nullptr;
+    if (A == Load) {
+      Other = B;
+    } else if (B == Load) {
+      Other = A;
+    }
+    if (Other != nullptr) {
+      if (isNormalizedBoolOf(Other, Load)) {
+        return Accept(boolGuardKind(), ValidWhenTrue);
+      }
+      const llvm::Value *MaskV = nullptr;
+      if (matchAndWithLoad(Other, Load, MaskV)) {
+        if (auto Mask = constantWordValue(MaskV)) {
+          if (auto K = classifyKeepMask(*Mask)) {
+            return Accept(*K, ValidWhenTrue);
+          }
+        }
+      }
+    }
+    const llvm::Value *NonZero = nullptr;
+    if (isZeroWordConstant(A)) {
+      NonZero = B;
+    } else if (isZeroWordConstant(B)) {
+      NonZero = A;
+    }
+    if (NonZero != nullptr) {
+      const llvm::Value *MaskV = nullptr;
+      if (matchAndWithLoad(NonZero, Load, MaskV)) {
+        if (auto Mask = constantWordValue(MaskV)) {
+          if (auto K = classifyZeroMask(*Mask)) {
+            return Accept(*K, ValidWhenTrue);
+          }
+        }
+      }
+      if (auto Shift = matchShiftLeftAmount(NonZero, Load)) {
+        if (*Shift > 0 && *Shift < 256 && *Shift % 8 == 0) {
+          unsigned N = *Shift / 8;
+          if (N >= 1 && N <= 31) {
+            return Accept(bytesNGuardKind(N), ValidWhenTrue);
+          }
+        }
+      }
+      if (std::optional<unsigned> Shift =
+              matchShiftRightAmount(NonZero, Load)) {
+        if (*Shift == 160) {
+          return Accept(addressGuardKind(), ValidWhenTrue);
+        }
+      }
+    }
+    return std::nullopt;
+  }
+  if (P == llvm::CmpInst::ICMP_ULT || P == llvm::CmpInst::ICMP_ULE ||
+      P == llvm::CmpInst::ICMP_UGT || P == llvm::CmpInst::ICMP_UGE) {
+    const llvm::Value *ConstSide = nullptr;
+    bool Swap = false;
+    if (A == Load) {
+      ConstSide = B;
+    } else if (B == Load) {
+      ConstSide = A;
+      Swap = true;
+    }
+    if (ConstSide == nullptr) {
+      return std::nullopt;
+    }
+    std::optional<llvm::APInt> C = constantWordValue(ConstSide);
+    if (!C || C->getBitWidth() != 256) {
+      return std::nullopt;
+    }
+    llvm::CmpInst::Predicate NormP = P;
+    if (Swap) {
+      switch (P) {
+      case llvm::CmpInst::ICMP_ULT:
+        NormP = llvm::CmpInst::ICMP_UGT;
+        break;
+      case llvm::CmpInst::ICMP_ULE:
+        NormP = llvm::CmpInst::ICMP_UGE;
+        break;
+      case llvm::CmpInst::ICMP_UGT:
+        NormP = llvm::CmpInst::ICMP_ULT;
+        break;
+      case llvm::CmpInst::ICMP_UGE:
+        NormP = llvm::CmpInst::ICMP_ULE;
+        break;
+      default:
+        break;
+      }
+    }
+    if (NormP == llvm::CmpInst::ICMP_ULT && *C == llvm::APInt(256, 2)) {
+      return Accept(boolGuardKind(), /*ValidWhenTrue=*/true);
+    }
+    if (NormP == llvm::CmpInst::ICMP_ULE && *C == llvm::APInt(256, 1)) {
+      return Accept(boolGuardKind(), /*ValidWhenTrue=*/true);
+    }
+    if (NormP == llvm::CmpInst::ICMP_UGT && *C == llvm::APInt(256, 1)) {
+      return Accept(boolGuardKind(), /*ValidWhenTrue=*/false);
+    }
+    if (NormP == llvm::CmpInst::ICMP_UGE && *C == llvm::APInt(256, 2)) {
+      return Accept(boolGuardKind(), /*ValidWhenTrue=*/false);
+    }
+    llvm::APInt AddressLimit = llvm::APInt(256, 1) << 160;
+    llvm::APInt AddressMax = AddressLimit - 1;
+    if (NormP == llvm::CmpInst::ICMP_ULT && *C == AddressLimit) {
+      return Accept(addressGuardKind(), /*ValidWhenTrue=*/true);
+    }
+    if (NormP == llvm::CmpInst::ICMP_ULE && *C == AddressMax) {
+      return Accept(addressGuardKind(), /*ValidWhenTrue=*/true);
+    }
+    if (NormP == llvm::CmpInst::ICMP_UGT && *C == AddressMax) {
+      return Accept(addressGuardKind(), /*ValidWhenTrue=*/false);
+    }
+    if (NormP == llvm::CmpInst::ICMP_UGE && *C == AddressLimit) {
+      return Accept(addressGuardKind(), /*ValidWhenTrue=*/false);
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<AbiGuardKind>
+classifyGuardCondition(const llvm::Value *V, bool WantTrue,
+                       const llvm::Value *Load, unsigned Depth = 0) {
+  if (V == nullptr || Depth > 8) {
+    return std::nullopt;
+  }
+  if (const auto *Z = llvm::dyn_cast<llvm::ZExtInst>(V)) {
+    if (Z->getSrcTy()->isIntegerTy(1)) {
+      return classifyGuardCondition(Z->getOperand(0), WantTrue, Load,
+                                    Depth + 1);
+    }
+  }
+  if (const auto *X = llvm::dyn_cast<llvm::BinaryOperator>(V);
+      X != nullptr && X->getType()->isIntegerTy(1) &&
+      X->getOpcode() == llvm::Instruction::Xor) {
+    for (unsigned I = 0; I < 2; ++I) {
+      if (const auto *CI =
+              llvm::dyn_cast<llvm::ConstantInt>(X->getOperand(I));
+          CI != nullptr && CI->getBitWidth() == 1 && CI->isOne()) {
+        return classifyGuardCondition(X->getOperand(1 - I), !WantTrue, Load,
+                                      Depth + 1);
+      }
+    }
+  }
+  const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(V);
+  if (Cmp == nullptr) {
+    return std::nullopt;
+  }
+  if (Cmp->getPredicate() == llvm::CmpInst::ICMP_EQ ||
+      Cmp->getPredicate() == llvm::CmpInst::ICMP_NE) {
+    const llvm::Value *A = Cmp->getOperand(0);
+    const llvm::Value *B = Cmp->getOperand(1);
+    auto IsBooleanValue = [](const llvm::Value *Val) {
+      if (Val->getType()->isIntegerTy(1)) {
+        return true;
+      }
+      const auto *Z = llvm::dyn_cast<llvm::ZExtInst>(Val);
+      return Z != nullptr && Z->getSrcTy()->isIntegerTy(1);
+    };
+    const llvm::Value *W = nullptr;
+    if (isZeroWordConstant(A) && IsBooleanValue(B)) {
+      W = B;
+    } else if (isZeroWordConstant(B) && IsBooleanValue(A)) {
+      W = A;
+    }
+    if (W != nullptr) {
+      bool PredTrueMeansNonZero =
+          (Cmp->getPredicate() == llvm::CmpInst::ICMP_NE);
+      bool InnerWantTrue = (WantTrue == PredTrueMeansNonZero);
+      return classifyGuardCondition(W, InnerWantTrue, Load, Depth + 1);
+    }
+  }
+  return classifyGuardICmp(*Cmp, WantTrue, Load);
+}
+
+bool isRevertBasicBlock(const llvm::BasicBlock *BB) {
+  if (BB == nullptr) {
+    return false;
+  }
+  bool HasRevertCall = false;
+  for (const llvm::Instruction &I : *BB) {
+    const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+    if (Call == nullptr) {
+      continue;
+    }
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee != nullptr && Callee->getName() == "evm_revert") {
+      HasRevertCall = true;
+      break;
+    }
+  }
+  return HasRevertCall && BB->getTerminator() != nullptr &&
+         llvm::isa<llvm::UnreachableInst>(BB->getTerminator());
+}
+
+// A bool/bytesN ABI guard must be part of the entry's unconditional validation
+// chain: starting at the entry block, follow unconditional branches and the
+// non-revert arm of a guard branch.  A guard nested inside a business branch
+// (`if (cond) require(x < 2);`) is not reachable on this spine because the
+// business branch itself has two non-revert successors and stops the walk.
+bool isOnUnconditionalEntryGuardSpine(const llvm::Function &F,
+                                      const llvm::BasicBlock *TargetBB) {
+  if (TargetBB == nullptr || F.empty()) {
+    return false;
+  }
+  const llvm::BasicBlock *Current = &F.getEntryBlock();
+  std::set<const llvm::BasicBlock *> Visited;
+  unsigned Budget = 256;
+  while (Current != nullptr && Visited.insert(Current).second &&
+         Budget-- != 0) {
+    if (Current == TargetBB) {
+      return true;
+    }
+    const auto *Branch =
+        llvm::dyn_cast<llvm::BranchInst>(Current->getTerminator());
+    if (Branch == nullptr) {
+      return false;
+    }
+    if (!Branch->isConditional()) {
+      Current = Branch->getSuccessor(0);
+      continue;
+    }
+    const llvm::BasicBlock *TrueBB = Branch->getSuccessor(0);
+    const llvm::BasicBlock *FalseBB = Branch->getSuccessor(1);
+    const bool TrueReverts = isRevertBasicBlock(TrueBB);
+    const bool FalseReverts = isRevertBasicBlock(FalseBB);
+    if (TrueReverts == FalseReverts) {
+      return false;
+    }
+    Current = TrueReverts ? FalseBB : TrueBB;
+  }
+  return false;
+}
+
+std::optional<AbiGuardKind> guardKindForLoad(const llvm::Function &F,
+                                             const llvm::LoadInst *Load) {
+  std::optional<AbiGuardKind> Found;
+  for (const llvm::BasicBlock &BB : F) {
+    if (!isOnUnconditionalEntryGuardSpine(F, &BB)) {
+      continue;
+    }
+    const auto *Branch = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
+    if (Branch == nullptr || !Branch->isConditional()) {
+      continue;
+    }
+    const llvm::BasicBlock *TrueBB = Branch->getSuccessor(0);
+    const llvm::BasicBlock *FalseBB = Branch->getSuccessor(1);
+    bool TrueReverts = isRevertBasicBlock(TrueBB);
+    bool FalseReverts = isRevertBasicBlock(FalseBB);
+    if (TrueReverts == FalseReverts) {
+      continue;
+    }
+    bool ValidWhenTrue = FalseReverts;
+    std::optional<AbiGuardKind> Kind = classifyGuardCondition(
+        Branch->getCondition(), ValidWhenTrue, Load);
+    if (!Kind) {
+      continue;
+    }
+    if (!Found) {
+      Found = Kind;
+    } else if (Found->K != Kind->K || Found->Bytes != Kind->Bytes) {
+      return std::nullopt;
+    }
+  }
+  return Found;
+}
+
+// A bool/bytesN word must not feed wider arithmetic.  The guard helpers above
+// already consume comparisons and masks; this check keeps uint parameters that
+// merely happen to satisfy a small range check from being narrowed.
+bool isWordConstant(const llvm::Value *V, const llvm::APInt &Expected) {
+  std::optional<llvm::APInt> C = constantWordValue(V);
+  return C.has_value() && C->getBitWidth() == Expected.getBitWidth() &&
+         *C == Expected;
+}
+
+bool isAllowedBoolBitwiseUse(const llvm::Value *Load,
+                             const llvm::BinaryOperator &BO) {
+  const llvm::Value *Other = nullptr;
+  if (BO.getOperand(0) == Load) {
+    Other = BO.getOperand(1);
+  } else if (BO.getOperand(1) == Load) {
+    Other = BO.getOperand(0);
+  }
+  if (Other == nullptr) {
+    return false;
+  }
+  const llvm::APInt One(256, 1);
+  const llvm::APInt NotOne = llvm::APInt::getAllOnes(256) ^ One;
+  if (BO.getOpcode() == llvm::Instruction::And) {
+    return isWordConstant(Other, One) || isWordConstant(Other, NotOne);
+  }
+  if (BO.getOpcode() == llvm::Instruction::Xor) {
+    return isWordConstant(Other, One);
+  }
+  return false;
+}
+
+bool isAllowedBoolEvmBitwiseUse(const llvm::Value *Load,
+                                const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr) {
+    return false;
+  }
+  llvm::StringRef Name = Callee->getName();
+  if (Name == "evm_iszero") {
+    return true;
+  }
+  if (Call.arg_size() != 2) {
+    return false;
+  }
+  const llvm::Value *Other = nullptr;
+  if (Call.getArgOperand(0) == Load) {
+    Other = Call.getArgOperand(1);
+  } else if (Call.getArgOperand(1) == Load) {
+    Other = Call.getArgOperand(0);
+  }
+  if (Other == nullptr) {
+    return false;
+  }
+  const llvm::APInt One(256, 1);
+  const llvm::APInt NotOne = llvm::APInt::getAllOnes(256) ^ One;
+  if (Name == "evm_and") {
+    return isWordConstant(Other, One) || isWordConstant(Other, NotOne);
+  }
+  if (Name == "evm_xor") {
+    return isWordConstant(Other, One);
+  }
+  return false;
+}
+
+bool hasOnlyNarrowCompatibleUses(const llvm::Value *Load, bool IsBool) {
+  for (const llvm::User *User : Load->users()) {
+    if (llvm::isa<llvm::ICmpInst, llvm::PHINode, llvm::SelectInst,
+                  llvm::StoreInst, llvm::ReturnInst, llvm::BranchInst,
+                  llvm::ZExtInst, llvm::SExtInst, llvm::TruncInst,
+                  llvm::BitCastInst, llvm::FreezeInst>(User)) {
+      continue;
+    }
+    if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(User)) {
+      if (IsBool) {
+        if (!isAllowedBoolBitwiseUse(Load, *BO)) {
+          return false;
+        }
+        continue;
+      }
+      switch (BO->getOpcode()) {
+      case llvm::Instruction::And:
+      case llvm::Instruction::Or:
+      case llvm::Instruction::Xor:
+      case llvm::Instruction::Shl:
+      case llvm::Instruction::LShr:
+      case llvm::Instruction::AShr:
+        continue;
+      default:
+        return false;
+      }
+    }
+    if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(User)) {
+      const llvm::Function *Callee = Call->getCalledFunction();
+      if (Callee != nullptr && Callee->getName().starts_with("evm_")) {
+        llvm::StringRef Name = Callee->getName();
+        if (IsBool) {
+          if (isAllowedBoolEvmBitwiseUse(Load, *Call)) {
+            continue;
+          }
+          return false;
+        }
+        if (Name == "evm_and" || Name == "evm_or" || Name == "evm_xor" ||
+            Name == "evm_iszero") {
+          continue;
+        }
+        if (Name == "evm_shl" || Name == "evm_shr" || Name == "evm_sar") {
+          continue;
+        }
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+std::optional<AbiGuardKind>
+classifyIndexInstructionsGuardKind(const llvm::Function &F,
+                                   const UnnamedEntryAbiInfo &Info,
+                                   unsigned Index) {
+  auto It = Info.IndexInstructions.find(Index);
+  if (It == Info.IndexInstructions.end() || It->second.empty()) {
+    return std::nullopt;
+  }
+  std::optional<AbiGuardKind> Result;
+  for (const llvm::Instruction *Inst : It->second) {
+    const auto *Load = llvm::dyn_cast<llvm::LoadInst>(Inst);
+    if (Load == nullptr || !Load->getType()->isIntegerTy(256)) {
+      return std::nullopt;
+    }
+    std::optional<AbiGuardKind> Kind = guardKindForLoad(F, Load);
+    if (!Kind ||
+        (Kind->K != AbiGuardKind::Kind::Bool &&
+         Kind->K != AbiGuardKind::Kind::BytesN)) {
+      return std::nullopt;
+    }
+    if (!hasOnlyNarrowCompatibleUses(Load,
+                                     Kind->K == AbiGuardKind::Kind::Bool)) {
+      return std::nullopt;
+    }
+    if (!Result) {
+      Result = Kind;
+    } else if (Result->K != Kind->K || Result->Bytes != Kind->Bytes) {
+      return std::nullopt;
+    }
+  }
+  return Result;
+}
+
+bool valueDerivesFrom(const llvm::Value *V, const llvm::Value *Base,
+                      unsigned Depth = 0) {
+  if (V == nullptr || Base == nullptr || Depth > 4) {
+    return false;
+  }
+  if (V == Base) {
+    return true;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V);
+      BO != nullptr &&
+      (BO->getOpcode() == llvm::Instruction::Add ||
+       BO->getOpcode() == llvm::Instruction::Sub)) {
+    return valueDerivesFrom(BO->getOperand(0), Base, Depth + 1) ||
+           valueDerivesFrom(BO->getOperand(1), Base, Depth + 1);
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V);
+      Call != nullptr && Call->getCalledFunction() != nullptr &&
+      Call->arg_size() == 2) {
+    llvm::StringRef Name = Call->getCalledFunction()->getName();
+    if (Name == "evm_add" || Name == "evm_sub") {
+      return valueDerivesFrom(Call->getArgOperand(0), Base, Depth + 1) ||
+             valueDerivesFrom(Call->getArgOperand(1), Base, Depth + 1);
+    }
+  }
+  return false;
+}
+
+bool isStride32OfValue(const llvm::Value *V, const llvm::Value *Base) {
+  if (V == nullptr || Base == nullptr) {
+    return false;
+  }
+  auto Is32 = [](const llvm::Value *C) {
+    std::optional<llvm::APInt> Val = constantIntValue(C);
+    return Val.has_value() && Val->getActiveBits() <= 64 &&
+           Val->getZExtValue() == 32;
+  };
+  auto IsShift5 = [](const llvm::Value *C) {
+    std::optional<llvm::APInt> Val = constantIntValue(C);
+    return Val.has_value() && Val->getActiveBits() <= 64 &&
+           Val->getZExtValue() == 5;
+  };
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::Mul) {
+      if ((Is32(BO->getOperand(1)) &&
+           valueDerivesFrom(BO->getOperand(0), Base)) ||
+          (Is32(BO->getOperand(0)) &&
+           valueDerivesFrom(BO->getOperand(1), Base))) {
+        return true;
+      }
+    }
+    if (BO->getOpcode() == llvm::Instruction::Shl &&
+        IsShift5(BO->getOperand(1)) &&
+        valueDerivesFrom(BO->getOperand(0), Base)) {
+      return true;
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V);
+      Call != nullptr && Call->getCalledFunction() != nullptr &&
+      Call->arg_size() == 2) {
+    llvm::StringRef Name = Call->getCalledFunction()->getName();
+    if (Name == "evm_shl" && IsShift5(Call->getArgOperand(0)) &&
+        valueDerivesFrom(Call->getArgOperand(1), Base)) {
+      return true;
+    }
+    if (Name == "evm_mul") {
+      if ((Is32(Call->getArgOperand(0)) &&
+           valueDerivesFrom(Call->getArgOperand(1), Base)) ||
+          (Is32(Call->getArgOperand(1)) &&
+           valueDerivesFrom(Call->getArgOperand(0), Base))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool instructionDependsOnValue(const llvm::Value *V, const llvm::Value *Target,
+                               unsigned Depth = 0) {
+  if (V == nullptr || Target == nullptr || Depth > 8) {
+    return false;
+  }
+  if (V == Target) {
+    return true;
+  }
+  const auto *Inst = llvm::dyn_cast<llvm::Instruction>(V);
+  if (Inst == nullptr) {
+    return false;
+  }
+  for (const llvm::Use &Operand : Inst->operands()) {
+    if (instructionDependsOnValue(Operand.get(), Target, Depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool valueCallsFunction(const llvm::Value *V, llvm::StringRef Name,
+                        unsigned Depth = 0) {
+  if (V == nullptr || Depth > 8) {
+    return false;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    if (const llvm::Function *Callee = Call->getCalledFunction();
+        Callee != nullptr && Callee->getName() == Name) {
+      return true;
+    }
+  }
+  const auto *Inst = llvm::dyn_cast<llvm::Instruction>(V);
+  if (Inst == nullptr) {
+    return false;
+  }
+  for (const llvm::Use &Operand : Inst->operands()) {
+    if (valueCallsFunction(Operand.get(), Name, Depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool conditionReferencesValue(const llvm::Value *Condition,
+                              const llvm::Value *Target,
+                              unsigned Depth = 0) {
+  if (Condition == nullptr || Target == nullptr || Depth > 8) {
+    return false;
+  }
+  if (Condition == Target) {
+    return true;
+  }
+  if (const auto *Z = llvm::dyn_cast<llvm::ZExtInst>(Condition)) {
+    if (conditionReferencesValue(Z->getOperand(0), Target, Depth + 1)) {
+      return true;
+    }
+  }
+  if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(Condition)) {
+    if (conditionReferencesValue(Cmp->getOperand(0), Target, Depth + 1) ||
+        conditionReferencesValue(Cmp->getOperand(1), Target, Depth + 1)) {
+      return true;
+    }
+  }
+  if (const auto *X = llvm::dyn_cast<llvm::BinaryOperator>(Condition)) {
+    if (conditionReferencesValue(X->getOperand(0), Target, Depth + 1) ||
+        conditionReferencesValue(X->getOperand(1), Target, Depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool icmpUsedByRevertingBranch(const llvm::Function &F,
+                               const llvm::ICmpInst *Cmp) {
+  for (const llvm::BasicBlock &BB : F) {
+    const auto *Branch = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
+    if (Branch == nullptr || !Branch->isConditional()) {
+      continue;
+    }
+    if (!conditionReferencesValue(Branch->getCondition(), Cmp)) {
+      continue;
+    }
+    if (isRevertBasicBlock(Branch->getSuccessor(0)) !=
+        isRevertBasicBlock(Branch->getSuccessor(1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasCalldataSizeBoundCheckFor(const llvm::Function &F,
+                                  const llvm::Value *Expr) {
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&I);
+      if (Cmp == nullptr) {
+        continue;
+      }
+      const llvm::Value *A = Cmp->getOperand(0);
+      const llvm::Value *B = Cmp->getOperand(1);
+      bool ADepends = instructionDependsOnValue(A, Expr);
+      bool BDepends = instructionDependsOnValue(B, Expr);
+      if (!ADepends && !BDepends) {
+        continue;
+      }
+      bool AIsSize = valueCallsFunction(A, "evm_calldatasize");
+      bool BIsSize = valueCallsFunction(B, "evm_calldatasize");
+      if (!AIsSize && !BIsSize) {
+        continue;
+      }
+      if (icmpUsedByRevertingBranch(F, Cmp)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool instructionIsStride32(const llvm::Value *V, const llvm::Value *Length) {
+  return isStride32OfValue(V, Length);
+}
+
+bool lengthHasStride32BoundCheck(const llvm::Function &F,
+                                 const llvm::Instruction *LengthInst) {
+  if (LengthInst == nullptr) {
+    return false;
+  }
+  std::set<const llvm::Value *> Visited;
+  std::vector<const llvm::Value *> Worklist{LengthInst};
+  unsigned Budget = 64;
+  while (!Worklist.empty() && Budget-- != 0) {
+    const llvm::Value *Cur = Worklist.back();
+    Worklist.pop_back();
+    if (!Visited.insert(Cur).second) {
+      continue;
+    }
+    for (const llvm::User *User : Cur->users()) {
+      const auto *Inst = llvm::dyn_cast<llvm::Instruction>(User);
+      if (Inst == nullptr || !Inst->getType()->isIntegerTy(256)) {
+        continue;
+      }
+      if (instructionIsStride32(Inst, LengthInst)) {
+        if (hasCalldataSizeBoundCheckFor(F, Inst)) {
+          return true;
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::BinaryOperator>(Inst) ||
+          llvm::isa<llvm::CastInst>(Inst)) {
+        Worklist.push_back(Inst);
+      }
+    }
+  }
+  return false;
+}
+
+bool valueUsesStride32Of(const llvm::Value *V, const llvm::Value *Length,
+                         unsigned Depth = 0) {
+  if (V == nullptr || Depth > 6) {
+    return false;
+  }
+  if (isStride32OfValue(V, Length)) {
+    return true;
+  }
+  const auto *Inst = llvm::dyn_cast<llvm::Instruction>(V);
+  if (Inst == nullptr) {
+    return false;
+  }
+  for (const llvm::Use &Operand : Inst->operands()) {
+    if (valueUsesStride32Of(Operand.get(), Length, Depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool lengthHasDirectByteConflict(const llvm::Function &F,
+                                 const llvm::Instruction *LengthInst) {
+  if (LengthInst == nullptr) {
+    return false;
+  }
+  std::set<const llvm::Value *> Visited;
+  std::vector<const llvm::Value *> Worklist{LengthInst};
+  unsigned Budget = 64;
+  while (!Worklist.empty() && Budget-- != 0) {
+    const llvm::Value *Cur = Worklist.back();
+    Worklist.pop_back();
+    if (!Visited.insert(Cur).second) {
+      continue;
+    }
+    for (const llvm::User *User : Cur->users()) {
+      const auto *Inst = llvm::dyn_cast<llvm::Instruction>(User);
+      if (Inst == nullptr) {
+        continue;
+      }
+      if (instructionIsStride32(Inst, LengthInst)) {
+        continue;
+      }
+      if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(Inst)) {
+        const llvm::Value *A = Cmp->getOperand(0);
+        const llvm::Value *B = Cmp->getOperand(1);
+        if ((valueCallsFunction(A, "evm_calldatasize") ||
+             valueCallsFunction(B, "evm_calldatasize")) &&
+            icmpUsedByRevertingBranch(F, Cmp)) {
+          return true;
+        }
+        continue;
+      }
+      if (const auto *Copy = llvm::dyn_cast<llvm::MemCpyInst>(Inst)) {
+        const llvm::Value *Len = Copy->getLength();
+        if (instructionDependsOnValue(Len, LengthInst) &&
+            !valueUsesStride32Of(Len, LengthInst)) {
+          return true;
+        }
+        continue;
+      }
+      if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(Inst)) {
+        if (const llvm::Function *Callee = Call->getCalledFunction();
+            Callee != nullptr &&
+            Callee->getName() == "evm_calldatacopy" &&
+            Call->arg_size() >= 5) {
+          const llvm::Value *Len = Call->getArgOperand(4);
+          if (instructionDependsOnValue(Len, LengthInst) &&
+              !valueUsesStride32Of(Len, LengthInst)) {
+            return true;
+          }
+          continue;
+        }
+      }
+      if (llvm::isa<llvm::BinaryOperator>(Inst) ||
+          llvm::isa<llvm::CastInst>(Inst)) {
+        Worklist.push_back(Inst);
+      }
+    }
+  }
+  return false;
+}
+
+bool isWordConstantValue(const llvm::Value *V, std::uint64_t Expected) {
+  std::optional<llvm::APInt> C = constantIntValue(V);
+  return C.has_value() && C->getActiveBits() <= 64 &&
+         C->getZExtValue() == Expected;
+}
+
+bool isStride32IndexValue(const llvm::Value *V) {
+  if (V == nullptr) {
+    return false;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::Mul &&
+        (isWordConstantValue(BO->getOperand(0), 32) ||
+         isWordConstantValue(BO->getOperand(1), 32))) {
+      return true;
+    }
+    if (BO->getOpcode() == llvm::Instruction::Shl &&
+        isWordConstantValue(BO->getOperand(1), 5)) {
+      return true;
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V);
+      Call != nullptr && Call->getCalledFunction() != nullptr &&
+      Call->arg_size() == 2) {
+    llvm::StringRef Name = Call->getCalledFunction()->getName();
+    if (Name == "evm_shl" && isWordConstantValue(Call->getArgOperand(0), 5)) {
+      return true;
+    }
+    if (Name == "evm_mul" &&
+        (isWordConstantValue(Call->getArgOperand(0), 32) ||
+         isWordConstantValue(Call->getArgOperand(1), 32))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool valueHasStride32Term(const llvm::Value *V, unsigned Depth = 0) {
+  if (V == nullptr || Depth > 6) {
+    return false;
+  }
+  if (isStride32IndexValue(V)) {
+    return true;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    return valueHasStride32Term(BO->getOperand(0), Depth + 1) ||
+           valueHasStride32Term(BO->getOperand(1), Depth + 1);
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    for (const llvm::Use &Arg : Call->args()) {
+      if (valueHasStride32Term(Arg.get(), Depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void flattenAddOperands(const llvm::Value *V,
+                        std::vector<const llvm::Value *> &Out,
+                        unsigned Depth = 0) {
+  if (V == nullptr || Depth > 8) {
+    return;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V);
+      BO != nullptr && BO->getOpcode() == llvm::Instruction::Add) {
+    flattenAddOperands(BO->getOperand(0), Out, Depth + 1);
+    flattenAddOperands(BO->getOperand(1), Out, Depth + 1);
+    return;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V);
+      Call != nullptr && Call->getCalledFunction() != nullptr &&
+      Call->arg_size() == 2 &&
+      Call->getCalledFunction()->getName() == "evm_add") {
+    flattenAddOperands(Call->getArgOperand(0), Out, Depth + 1);
+    flattenAddOperands(Call->getArgOperand(1), Out, Depth + 1);
+    return;
+  }
+  Out.push_back(V);
+}
+
+bool offsetBindsParamHeadPlus36PlusStride(const llvm::Value *Offset,
+                                          const UnnamedEntryAbiInfo &Info,
+                                          unsigned ParamIndex) {
+  if (Offset == nullptr) {
+    return false;
+  }
+  std::vector<const llvm::Value *> Terms;
+  flattenAddOperands(Offset, Terms);
+  std::uint64_t ConstOffset = 0;
+  bool SawHead = false;
+  bool SawStride = false;
+  for (const llvm::Value *Term : Terms) {
+    if (std::optional<llvm::APInt> C = constantIntValue(Term);
+        C.has_value() && C->getActiveBits() <= 64) {
+      ConstOffset += C->getZExtValue();
+      continue;
+    }
+    if (valueHasStride32Term(Term)) {
+      SawStride = true;
+      continue;
+    }
+    if (const auto *HeadLoad = llvm::dyn_cast<llvm::LoadInst>(Term)) {
+      std::optional<std::string> Text = BodyBuilder::getStringMetadata(
+          *HeadLoad, "notdec.solidity.calldata.index");
+      if (!Text.has_value()) {
+        return false;
+      }
+      std::optional<unsigned> Parsed = detail::parseUnsignedDecimal(*Text);
+      if (!Parsed.has_value() || *Parsed != ParamIndex || SawHead) {
+        return false;
+      }
+      auto It = Info.IndexInstructions.find(ParamIndex);
+      if (It == Info.IndexInstructions.end() ||
+          std::find(It->second.begin(), It->second.end(), HeadLoad) ==
+              It->second.end()) {
+        return false;
+      }
+      SawHead = true;
+      continue;
+    }
+    return false;
+  }
+  return SawHead && SawStride && ConstOffset == 36;
+}
+
+bool isStride32ElementLoadForParam(const llvm::LoadInst &Load,
+                                   const UnnamedEntryAbiInfo &Info,
+                                   unsigned ParamIndex) {
+  const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Load.getPointerOperand());
+  if (ITP == nullptr) {
+    return false;
+  }
+  const auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(ITP->getOperand(0));
+  if (Add == nullptr || Add->getOpcode() != llvm::Instruction::Add) {
+    return false;
+  }
+  const llvm::Value *Offset = nullptr;
+  for (unsigned I = 0; I < 2; ++I) {
+    const auto *BaseInt =
+        llvm::dyn_cast<llvm::PtrToIntInst>(Add->getOperand(I));
+    if (BaseInt != nullptr &&
+        detail::isCalldataBasePointer(*BaseInt->getOperand(0))) {
+      Offset = Add->getOperand(1 - I);
+      break;
+    }
+  }
+  return Offset != nullptr &&
+         offsetBindsParamHeadPlus36PlusStride(Offset, Info, ParamIndex);
+}
+
+bool hasAddressElementValidationForParam(const llvm::Function &F,
+                                         const UnnamedEntryAbiInfo &Info,
+                                         unsigned ParamIndex) {
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      const auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I);
+      if (Load == nullptr || !Load->getType()->isIntegerTy(256)) {
+        continue;
+      }
+      if (!BodyBuilder::getStringMetadata(I,
+              "notdec.solidity.calldata.raw").has_value()) {
+        continue;
+      }
+      if (BodyBuilder::getStringMetadata(I,
+              "notdec.solidity.calldata.index").has_value() ||
+          BodyBuilder::getStringMetadata(I,
+              "notdec.solidity.calldata.length").has_value()) {
+        continue;
+      }
+      if (!isStride32ElementLoadForParam(*Load, Info, ParamIndex)) {
+        continue;
+      }
+      std::optional<AbiGuardKind> Kind = guardKindForLoad(F, Load);
+      if (Kind && Kind->K == AbiGuardKind::Kind::Address) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool functionHasDirectCallSite(const llvm::Function &F) {
+  bool Found = false;
+  for (const llvm::Use &Use : F.uses()) {
+    const auto *Call = llvm::dyn_cast<llvm::CallBase>(Use.getUser());
+    if (Call == nullptr || Call->getCalledFunction() != &F) {
+      return false;
+    }
+    Found = true;
+  }
+  return Found;
+}
+
+std::optional<llvm::APInt> uniformCallsiteConstantInt(
+    const llvm::Function &F, const llvm::Argument *Arg, bool &HasCallsite) {
+  HasCallsite = false;
+  if (Arg == nullptr) {
+    return std::nullopt;
+  }
+  std::optional<llvm::APInt> Common;
+  for (const llvm::Use &Use : F.uses()) {
+    const llvm::User *User = Use.getUser();
+    const auto *Call = llvm::dyn_cast<llvm::CallBase>(User);
+    if (Call == nullptr || Call->getCalledFunction() != &F ||
+        Arg->getArgNo() >= Call->arg_size()) {
+      return std::nullopt;
+    }
+    const auto *C = llvm::dyn_cast<llvm::ConstantInt>(
+        Call->getArgOperand(Arg->getArgNo()));
+    if (C == nullptr) {
+      return std::nullopt;
+    }
+    llvm::APInt Value = C->getValue().zextOrTrunc(256);
+    if (!Common) {
+      Common = Value;
+      HasCallsite = true;
+    } else if (*Common != Value) {
+      return std::nullopt;
+    }
+  }
+  if (!HasCallsite) {
+    return std::nullopt;
+  }
+  return Common;
+}
+
 void recoverUnnamedEntryParameters(
     const llvm::Function &F,
     const ::notdec::llvm2c::HTypeResult *HT,
@@ -169,16 +1469,44 @@ void recoverUnnamedEntryParameters(
     std::string DataLocation;
     if (Info.DynamicLengthIndices.count(Index) != 0 &&
         canDeclareDynamicBytesParameter(Info, Index)) {
-      Type = "bytes";
+      bool HasStride32 = false;
+      bool HasByteConflict = false;
+      auto LengthIt = Info.LengthInstructions.find(Index);
+      if (LengthIt != Info.LengthInstructions.end()) {
+        for (const llvm::Instruction *LengthInst : LengthIt->second) {
+          if (lengthHasStride32BoundCheck(F, LengthInst)) {
+            HasStride32 = true;
+          }
+          if (lengthHasDirectByteConflict(F, LengthInst)) {
+            HasByteConflict = true;
+          }
+        }
+      }
+      if (HasStride32 && !HasByteConflict) {
+        Type = hasAddressElementValidationForParam(F, Info, Index)
+                   ? "address[]"
+                   : "uint256[]";
+      } else {
+        Type = "bytes";
+      }
       DataLocation = "calldata";
-    } else if (HT != nullptr) {
-      auto It = Info.IndexInstructions.find(Index);
-      if (It != Info.IndexInstructions.end()) {
-        for (const llvm::Instruction *Inst : It->second) {
-          const notdec::ast::HType *Ty = HT->getDefaultValueType(
-              getExtValuePtr(const_cast<llvm::Instruction *>(Inst), nullptr));
-          Type = conservativeUnnamedScalarType(Ty);
-          break;
+    } else if (Info.DynamicLengthIndices.count(Index) == 0) {
+      if (std::optional<AbiGuardKind> Guard =
+              classifyIndexInstructionsGuardKind(F, Info, Index)) {
+        if (Guard->K == AbiGuardKind::Kind::Bool) {
+          Type = "bool";
+        } else if (Guard->K == AbiGuardKind::Kind::BytesN) {
+          Type = "bytes" + std::to_string(Guard->Bytes);
+        }
+      } else if (HT != nullptr) {
+        auto It = Info.IndexInstructions.find(Index);
+        if (It != Info.IndexInstructions.end()) {
+          for (const llvm::Instruction *Inst : It->second) {
+            const notdec::ast::HType *Ty = HT->getDefaultValueType(
+                getExtValuePtr(const_cast<llvm::Instruction *>(Inst), nullptr));
+            Type = conservativeUnnamedScalarType(Ty);
+            break;
+          }
         }
       }
     }
@@ -4086,14 +5414,44 @@ Function Reader::readFunction(const llvm::Function &F,
   constexpr unsigned kRuntimeArgs = 4;
   const unsigned ExtraArgs =
       F.arg_size() > kRuntimeArgs ? F.arg_size() - kRuntimeArgs : 0;
+  const std::size_t ParsedAbiParams = Result.Parameters.size();
+  const bool HasDirectCallSite = functionHasDirectCallSite(F);
   for (unsigned I = 0; I < ExtraArgs; ++I) {
     // ABI parameter names parsed from the function name already cover the
     // leading trailing args; only synthesize parameters for truly outlined
     // formals without an ABI spelling.
+    const llvm::Argument *Arg = F.getArg(kRuntimeArgs + I);
     std::string Name;
-    if (I < Result.Parameters.size()) {
+    if (I < ParsedAbiParams) {
       Name = Result.Parameters[I].Name;
     } else {
+      // F3-5: Gigahorse leaves selector/stack constants as trailing entry
+      // formals.  A dead formal or one whose every direct callsite passes the
+      // same ConstantInt is not a Solidity ABI parameter; filter it instead
+      // of exposing a bogus `uint256 argN`.  BodyValueExpr already renders a
+      // uniform-constant public argument as its literal value.  Anything
+      // else (non-constant, differing constants, or no callsites) stays a
+      // real parameter.
+      if (Arg != nullptr && Arg->getType()->isIntegerTy(256)) {
+        // Only entries that are actually called by the module dispatcher can
+        // have Gigahorse stack-constant pseudo formals.  An isolated top-level
+        // test function with no direct call site keeps every formal.
+        bool Filter = false;
+        if (HasDirectCallSite) {
+          Filter = Arg->use_empty();
+          if (!Filter) {
+            bool HasCallsite = false;
+            std::optional<llvm::APInt> Common =
+                uniformCallsiteConstantInt(F, Arg, HasCallsite);
+            if (HasCallsite && Common.has_value()) {
+              Filter = true;
+            }
+          }
+        }
+        if (Filter) {
+          continue;
+        }
+      }
       Name = "arg" + std::to_string(I);
       Result.Parameters.push_back(
           Parameter{TypeRef{"uint256"}, Name, /*DataLocation=*/"", false});
@@ -4105,14 +5463,21 @@ Function Reader::readFunction(const llvm::Function &F,
   // recovered here.  Outlined selector bodies already exposed their extra
   // trailing formals above (so Result.Parameters is non-empty) and are left
   // alone to avoid a parameter/name conflict.
+  const std::size_t BeforeRecoveryParams = Result.Parameters.size();
   if (Result.Parameters.empty()) {
     recoverUnnamedEntryParameters(F, HT, StorageSlots, Result);
   }
+  const bool RecoveredUnnamedParams =
+      Result.Parameters.size() > BeforeRecoveryParams;
 
   // Expose ABI parameters to the backend at index kRuntimeArgs + i as well.
   // A checked-calldata word load matches ABI argument i, and BodyBuilder
   // resolves it through this table without needing a second name mapping.
-  for (std::size_t I = 0; I < Result.Parameters.size(); ++I) {
+  // Synthetic trailing formals kept by F3-5 are already mapped at their own
+  // IR argument positions and must not be copied into ABI slots.
+  const std::size_t AbiNameCount =
+      RecoveredUnnamedParams ? Result.Parameters.size() : ParsedAbiParams;
+  for (std::size_t I = 0; I < AbiNameCount; ++I) {
     const std::size_t Index = kRuntimeArgs + I;
     if (Index >= ArgumentNames.size()) {
       ArgumentNames.resize(Index + 1);

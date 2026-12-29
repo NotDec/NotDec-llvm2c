@@ -35,6 +35,18 @@ bool isAddressValuedExpr(const ExprPtr &Expr) {
   if (isMsgSenderExpr(Expr) || isAddressTypedIdentifier(Expr)) {
     return true;
   }
+  if (const auto *Index = std::get_if<IndexAccessExpr>(&Expr->Node)) {
+    const auto *Base =
+        Index->Base == nullptr
+            ? nullptr
+            : std::get_if<IdentifierExpr>(&Index->Base->Node);
+    if (Base == nullptr || currentContext().ParameterTypes == nullptr) {
+      return false;
+    }
+    auto It = currentContext().ParameterTypes->find(Base->Name);
+    return It != currentContext().ParameterTypes->end() &&
+           It->second == "address[]";
+  }
   if (const auto *Member = std::get_if<MemberAccessExpr>(&Expr->Node)) {
     const auto *Base =
         Member->Base == nullptr
@@ -996,8 +1008,14 @@ ExprPtr makeBinaryExpr(ExprPtr Left, llvm::StringRef Operator, ExprPtr Right,
 
 
 ExprPtr makeZeroCompareExpr(const llvm::Value &V, llvm::StringRef Operator) {
-  return makeBinaryExpr(valueExpr(V), Operator, makeExpr(LiteralExpr{"0", ""}),
-                        3);
+  ExprPtr Expr = valueExpr(V);
+  if (isBoolValuedExpr(Expr)) {
+    // Solidity rejects `bool != 0`; convert a bool-valued operand to its
+    // 0/1 word representation before the zero comparison.
+    Expr = wordOperandExpr(std::move(Expr), V);
+  }
+  return makeBinaryExpr(std::move(Expr), Operator,
+                        makeExpr(LiteralExpr{"0", ""}), 3);
 }
 
 
