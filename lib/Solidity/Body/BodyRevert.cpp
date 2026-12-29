@@ -930,14 +930,7 @@ Statement formatRevertStatement(
           }
           llvm::StringRef Type(Spec->Params[W].Type);
           if (Type == "address") {
-            if (!isMsgSenderExpr(Arg)) {
-              Arg = toWord(std::move(Arg));
-              Arg = makeExpr(CallExpr{
-                  makeExpr(IdentifierExpr{"address"}),
-                  {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
-                                     {std::move(Arg)}, {}})},
-                  {}});
-            }
+            Arg = makeAddressExpr(std::move(Arg));
           } else if (Type == "uint256") {
             Arg = toWord(std::move(Arg));
           } else {

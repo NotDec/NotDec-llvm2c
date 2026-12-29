@@ -78,6 +78,8 @@ struct BodyCompletion {
 struct StorageContainerShape {
   bool IsMapping = false;
   bool IsArray = false;
+  bool IsDynamicArray = false;
+  bool IsStaticArray = false;
 };
 
 
@@ -253,6 +255,8 @@ bool isAddressPayableValuedExpr(const ExprPtr &Expr);
 bool isBoolReturnType();
 bool isBoolValuedExpr(const ExprPtr &Expr);
 ExprPtr wordCastAddressExpr(ExprPtr Expr);
+ExprPtr makeAddressExpr(ExprPtr Expr);
+ExprPtr makeAddressPayableExpr(ExprPtr Expr);
 ExprPtr wordReturnExpr(ExprPtr Expr, const llvm::Value &Stored,
                        unsigned SlotIndex = 0);
 std::optional<std::vector<ExprPtr>>

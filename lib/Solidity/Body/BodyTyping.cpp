@@ -194,12 +194,30 @@ bool isSingleArgCallExprNamed(const ExprPtr &Expr, llvm::StringRef Name,
   return true;
 }
 
-// Address returns need an address-typed expression.  Keep already-address-
+bool isAddressLikeConditionalBranch(const ExprPtr &Expr) {
+  if (Expr == nullptr) {
+    return false;
+  }
+  if (isAddressValuedForReturn(Expr)) {
+    return true;
+  }
+  if (isSingleArgCallExprNamed(Expr, "address") ||
+      isSingleArgCallExprNamed(Expr, "payable") ||
+      isSingleArgCallExprNamed(Expr, "uint160")) {
+    return true;
+  }
+  ExprPtr Inner;
+  return isSingleArgCallExprNamed(Expr, "uint256", &Inner) &&
+         isSingleArgCallExprNamed(Inner, "uint160");
+}
+
+// Address-typed contexts need an address expression.  Keep already-address-
 // valued values (msg.sender, address parameters/storage, tx.origin, ...)
-// unwrapped, unwrap the uint256(uint160(x)) shape produced for address
-// storage reads, and otherwise safely narrow the recovered word through
-// uint160.  Constant zero prints as address(0).
-ExprPtr makeAddressReturnExpr(ExprPtr Expr) {
+// unwrapped, peel redundant uint160()/uint256(uint160())/address() wrappers,
+// and otherwise safely narrow the recovered word through uint160.  Constant
+// zero prints as address(0).  Reusing this helper avoids nested fourfold casts
+// such as address(uint160(uint256(uint160(x)))).
+ExprPtr makeAddressExpr(ExprPtr Expr) {
   auto Address0 = []() {
     return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
                              {makeExpr(LiteralExpr{"0", ""})}, {}});
@@ -217,11 +235,22 @@ ExprPtr makeAddressReturnExpr(ExprPtr Expr) {
                            {std::move(Expr)}, {}})},
         {}});
   }
+  if (isBoolValuedExpr(Expr)) {
+    ExprPtr Cond = makeExpr(ConditionalExpr{
+        std::move(Expr), makeExpr(LiteralExpr{"1", ""}),
+        makeExpr(LiteralExpr{"0", ""})});
+    return makeAddressExpr(std::move(Cond));
+  }
   if (const auto *Cond = std::get_if<ConditionalExpr>(&Expr->Node)) {
-    ConditionalExpr New = *Cond;
-    New.TrueValue = makeAddressReturnExpr(std::move(New.TrueValue));
-    New.FalseValue = makeAddressReturnExpr(std::move(New.FalseValue));
-    return makeExpr(std::move(New));
+    if (isAddressLikeConditionalBranch(Cond->TrueValue) ||
+        isAddressLikeConditionalBranch(Cond->FalseValue)) {
+      ConditionalExpr New = *Cond;
+      New.TrueValue = makeAddressExpr(std::move(New.TrueValue));
+      New.FalseValue = makeAddressExpr(std::move(New.FalseValue));
+      return makeExpr(std::move(New));
+    }
+    // A numeric conditional such as `arg0 ? 1 : 0` stays a compact word
+    // inside the outer address(uint160(...)) wrap.
   }
   if (isAddressValuedForReturn(Expr)) {
     if (isAddressPayableValuedExpr(Expr)) {
@@ -230,36 +259,31 @@ ExprPtr makeAddressReturnExpr(ExprPtr Expr) {
     }
     return Expr;
   }
-  if (isSingleArgCallExprNamed(Expr, "address")) {
+  ExprPtr Inner;
+  if (isSingleArgCallExprNamed(Expr, "address", &Inner)) {
+    ExprPtr InnerArg;
+    if (isSingleArgCallExprNamed(Inner, "uint160", &InnerArg)) {
+      return makeAddressExpr(std::move(InnerArg));
+    }
+    if (isAddressValuedForReturn(Inner) ||
+        isAddressLikeConditionalBranch(Inner)) {
+      return makeAddressExpr(std::move(Inner));
+    }
     return Expr;
   }
-  ExprPtr Inner;
+  if (isSingleArgCallExprNamed(Expr, "payable", &Inner)) {
+    return makeAddressExpr(std::move(Inner));
+  }
   if (isSingleArgCallExprNamed(Expr, "uint160", &Inner)) {
-    if (isAddressValuedForReturn(Inner)) {
-      if (isAddressPayableValuedExpr(Inner)) {
-        return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
-                                 {std::move(Inner)}, {}});
-      }
-      return Inner;
-    }
-    return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
-                             {std::move(Expr)}, {}});
+    return makeAddressExpr(std::move(Inner));
   }
   if (isSingleArgCallExprNamed(Expr, "uint256", &Inner)) {
     ExprPtr InnerArg;
     if (isSingleArgCallExprNamed(Inner, "uint160", &InnerArg)) {
-      if (isAddressValuedForReturn(InnerArg)) {
-        if (isAddressPayableValuedExpr(InnerArg)) {
-          return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
-                                   {std::move(InnerArg)}, {}});
-        }
-        return InnerArg;
-      }
-      return makeExpr(CallExpr{
-          makeExpr(IdentifierExpr{"address"}),
-          {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
-                             {std::move(InnerArg)}, {}})},
-          {}});
+      return makeAddressExpr(std::move(InnerArg));
+    }
+    if (isAddressValuedForReturn(Inner)) {
+      return makeAddressExpr(std::move(Inner));
     }
   }
   return makeExpr(CallExpr{
@@ -267,6 +291,28 @@ ExprPtr makeAddressReturnExpr(ExprPtr Expr) {
       {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
                          {std::move(Expr)}, {}})},
       {}});
+}
+
+// selfdestruct requires address payable.  Keep payable values (block.coinbase,
+// payable(...)) untouched and add exactly one payable() wrapper otherwise.
+ExprPtr makeAddressPayableExpr(ExprPtr Expr) {
+  if (Expr != nullptr) {
+    if (isAddressPayableValuedExpr(Expr) ||
+        isSingleArgCallExprNamed(Expr, "payable")) {
+      return Expr;
+    }
+  }
+  ExprPtr Address = makeAddressExpr(std::move(Expr));
+  if (isAddressPayableValuedExpr(Address) ||
+      isSingleArgCallExprNamed(Address, "payable")) {
+    return Address;
+  }
+  return makeExpr(CallExpr{makeExpr(IdentifierExpr{"payable"}),
+                           {std::move(Address)}, {}});
+}
+
+ExprPtr makeAddressReturnExpr(ExprPtr Expr) {
+  return makeAddressExpr(std::move(Expr));
 }
 
 ExprPtr makeBoolReturnExpr(ExprPtr Expr, const llvm::Value &Stored) {

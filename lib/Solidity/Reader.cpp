@@ -88,8 +88,15 @@ void collectUnnamedEntryAbiInfo(const llvm::Function &F,
 // word-like (isWordLikeParameter returns false for bytes), so a load keeps its
 // existing uint256 __evm_calldataload fallback and cannot conflict with
 // word-typed arithmetic.  A non-load use has no raw fallback, so it must keep
-// the parameter as uint256 instead.
-bool canDeclareDynamicBytesParameter(const UnnamedEntryAbiInfo &Info,
+// the parameter as uint256 instead.  Dynamic struct decoders look like a
+// dynamic tail to the calldata annotations, so explicit struct-decoder
+// evidence rejects the `bytes calldata` guess.
+bool hasDynamicStructAbiEvidence(const llvm::Function &F,
+                                 const UnnamedEntryAbiInfo &Info,
+                                 unsigned Index);
+
+bool canDeclareDynamicBytesParameter(const llvm::Function &F,
+                                     const UnnamedEntryAbiInfo &Info,
                                      unsigned Index) {
   auto LengthIt = Info.LengthInstructions.find(Index);
   if (LengthIt == Info.LengthInstructions.end() || LengthIt->second.empty()) {
@@ -110,6 +117,9 @@ bool canDeclareDynamicBytesParameter(const UnnamedEntryAbiInfo &Info,
              *Inst, "notdec.solidity.calldata.raw").has_value()) {
       return false;
     }
+  }
+  if (hasDynamicStructAbiEvidence(F, Info, Index)) {
+    return false;
   }
   return true;
 }
@@ -1385,6 +1395,687 @@ bool hasAddressElementValidationForParam(const llvm::Function &F,
   return false;
 }
 
+bool extractCalldataPointerOffset(const llvm::Value *Ptr,
+                                  const llvm::Value *&Offset) {
+  if (Ptr == nullptr) {
+    return false;
+  }
+  if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr)) {
+    if (detail::isCalldataBasePointer(*GEP->getPointerOperand()) &&
+        GEP->getNumIndices() == 1 &&
+        GEP->getSourceElementType()->isIntegerTy(8)) {
+      Offset = GEP->getOperand(1);
+      return true;
+    }
+  }
+  const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Ptr);
+  if (ITP == nullptr) {
+    return false;
+  }
+  const auto *Add =
+      llvm::dyn_cast<llvm::BinaryOperator>(ITP->getOperand(0));
+  if (Add == nullptr || Add->getOpcode() != llvm::Instruction::Add) {
+    return false;
+  }
+  for (unsigned I = 0; I < 2; ++I) {
+    const auto *BaseInt =
+        llvm::dyn_cast<llvm::PtrToIntInst>(Add->getOperand(I));
+    if (BaseInt != nullptr &&
+        detail::isCalldataBasePointer(*BaseInt->getOperand(0))) {
+      Offset = Add->getOperand(1 - I);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool extractRawCalldataLoadOffset(const llvm::LoadInst &Load,
+                                  const llvm::Value *&Offset) {
+  if (!BodyBuilder::getStringMetadata(
+           Load, "notdec.solidity.calldata.raw").has_value()) {
+    return false;
+  }
+  return extractCalldataPointerOffset(Load.getPointerOperand(), Offset);
+}
+
+std::vector<const llvm::LoadInst *>
+paramAbiHeadLoads(const UnnamedEntryAbiInfo &Info, unsigned Index) {
+  std::vector<const llvm::LoadInst *> Result;
+  auto It = Info.IndexInstructions.find(Index);
+  if (It == Info.IndexInstructions.end()) {
+    return Result;
+  }
+  for (const llvm::Instruction *Inst : It->second) {
+    const auto *Load = llvm::dyn_cast<llvm::LoadInst>(Inst);
+    if (Load == nullptr) {
+      continue;
+    }
+    const llvm::Value *Offset = nullptr;
+    if (!extractRawCalldataLoadOffset(*Load, Offset)) {
+      continue;
+    }
+    std::optional<llvm::APInt> C = constantIntValue(Offset);
+    if (!C.has_value() || C->getActiveBits() > 64 ||
+        C->getZExtValue() != 4 + 32ull * Index) {
+      continue;
+    }
+    Result.push_back(Load);
+  }
+  return Result;
+}
+
+bool addSignedBounded(std::int64_t &Sum, std::int64_t Delta,
+                      std::int64_t Limit) {
+  if (Delta > Limit || Delta < -Limit) {
+    return false;
+  }
+  if (Delta > 0 && Sum > Limit - Delta) {
+    return false;
+  }
+  if (Delta < 0 && Sum < -Limit - Delta) {
+    return false;
+  }
+  Sum += Delta;
+  return true;
+}
+
+void flattenSignedAddOperands(
+    const llvm::Value *V, int Sign,
+    std::vector<std::pair<const llvm::Value *, int>> &Out,
+    unsigned Depth = 0) {
+  if (V == nullptr || Depth > 12) {
+    return;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::Add) {
+      flattenSignedAddOperands(BO->getOperand(0), Sign, Out, Depth + 1);
+      flattenSignedAddOperands(BO->getOperand(1), Sign, Out, Depth + 1);
+      return;
+    }
+    if (BO->getOpcode() == llvm::Instruction::Sub) {
+      flattenSignedAddOperands(BO->getOperand(0), Sign, Out, Depth + 1);
+      flattenSignedAddOperands(BO->getOperand(1), -Sign, Out, Depth + 1);
+      return;
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V);
+      Call != nullptr && Call->getCalledFunction() != nullptr &&
+      Call->arg_size() == 2) {
+    llvm::StringRef Name = Call->getCalledFunction()->getName();
+    if (Name == "evm_add") {
+      flattenSignedAddOperands(Call->getArgOperand(0), Sign, Out, Depth + 1);
+      flattenSignedAddOperands(Call->getArgOperand(1), Sign, Out, Depth + 1);
+      return;
+    }
+    if (Name == "evm_sub") {
+      flattenSignedAddOperands(Call->getArgOperand(0), Sign, Out, Depth + 1);
+      flattenSignedAddOperands(Call->getArgOperand(1), -Sign, Out, Depth + 1);
+      return;
+    }
+  }
+  Out.push_back({V, Sign});
+}
+
+bool offsetMatchesHeadPlusConst(
+    const llvm::Value *Value,
+    const std::vector<const llvm::LoadInst *> &Heads,
+    std::uint64_t ExpectedConst) {
+  if (Value == nullptr) {
+    return false;
+  }
+  std::vector<const llvm::Value *> Terms;
+  flattenAddOperands(Value, Terms);
+  bool SawHead = false;
+  std::uint64_t Sum = 0;
+  for (const llvm::Value *Term : Terms) {
+    if (Term == nullptr) {
+      return false;
+    }
+    if (std::find(Heads.begin(), Heads.end(), Term) != Heads.end()) {
+      if (SawHead) {
+        return false;
+      }
+      SawHead = true;
+      continue;
+    }
+    if (std::optional<llvm::APInt> C = constantIntValue(Term);
+        C.has_value() && C->getActiveBits() <= 60) {
+      std::uint64_t Val = C->getZExtValue();
+      if (Sum > (1ULL << 60) - Val) {
+        return false;
+      }
+      Sum += Val;
+      continue;
+    }
+    return false;
+  }
+  return SawHead && Sum == ExpectedConst;
+}
+
+bool matchesHeadPlus36PlusLength(
+    const llvm::Value *Value,
+    const std::vector<const llvm::LoadInst *> &Heads,
+    const llvm::Instruction *LengthInst) {
+  if (Value == nullptr || LengthInst == nullptr) {
+    return false;
+  }
+  std::vector<const llvm::Value *> Terms;
+  flattenAddOperands(Value, Terms);
+  bool SawHead = false;
+  bool SawLength = false;
+  std::uint64_t Sum = 0;
+  for (const llvm::Value *Term : Terms) {
+    if (Term == nullptr) {
+      return false;
+    }
+    if (std::find(Heads.begin(), Heads.end(), Term) != Heads.end()) {
+      if (SawHead) {
+        return false;
+      }
+      SawHead = true;
+      continue;
+    }
+    if (std::optional<llvm::APInt> C = constantIntValue(Term);
+        C.has_value() && C->getActiveBits() <= 60) {
+      std::uint64_t Val = C->getZExtValue();
+      if (Sum > (1ULL << 60) - Val) {
+        return false;
+      }
+      Sum += Val;
+      continue;
+    }
+    if (instructionDependsOnValue(Term, LengthInst)) {
+      if (SawLength || valueUsesStride32Of(Term, LengthInst)) {
+        return false;
+      }
+      SawLength = true;
+      continue;
+    }
+    return false;
+  }
+  return SawHead && SawLength && Sum == 36;
+}
+
+bool matchesCalldatasizeMinusHead36(
+    const llvm::Value *Value,
+    const std::vector<const llvm::LoadInst *> &Heads) {
+  if (Value == nullptr) {
+    return false;
+  }
+  std::vector<std::pair<const llvm::Value *, int>> Terms;
+  flattenSignedAddOperands(Value, 1, Terms);
+  bool SawSize = false;
+  bool SawHead = false;
+  std::int64_t Constant = 0;
+  for (const auto &Entry : Terms) {
+    const llvm::Value *Term = Entry.first;
+    const int Sign = Entry.second;
+    if (Term == nullptr || Sign == 0) {
+      return false;
+    }
+    if (valueCallsFunction(Term, "evm_calldatasize")) {
+      if (SawSize || Sign != 1) {
+        return false;
+      }
+      SawSize = true;
+      continue;
+    }
+    if (std::find(Heads.begin(), Heads.end(), Term) != Heads.end()) {
+      if (SawHead || Sign != -1) {
+        return false;
+      }
+      SawHead = true;
+      continue;
+    }
+    if (std::optional<llvm::APInt> C = constantIntValue(Term);
+        C.has_value() && C->getActiveBits() <= 60) {
+      std::int64_t Delta =
+          static_cast<std::int64_t>(Sign) *
+          static_cast<std::int64_t>(C->getZExtValue());
+      if (!addSignedBounded(Constant, Delta, 1LL << 60)) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return SawSize && SawHead && Constant == -36;
+}
+
+bool matchesPureLengthTerm(const llvm::Value *Value,
+                           const llvm::Instruction *LengthInst) {
+  if (Value == nullptr || LengthInst == nullptr) {
+    return false;
+  }
+  std::vector<std::pair<const llvm::Value *, int>> Terms;
+  flattenSignedAddOperands(Value, 1, Terms);
+  bool SawLength = false;
+  std::int64_t Constant = 0;
+  for (const auto &Entry : Terms) {
+    const llvm::Value *Term = Entry.first;
+    const int Sign = Entry.second;
+    if (Term == nullptr || Sign == 0) {
+      return false;
+    }
+    if (instructionDependsOnValue(Term, LengthInst)) {
+      if (SawLength || valueUsesStride32Of(Term, LengthInst)) {
+        return false;
+      }
+      SawLength = true;
+      continue;
+    }
+    if (std::optional<llvm::APInt> C = constantIntValue(Term);
+        C.has_value() && C->getActiveBits() <= 60) {
+      std::int64_t Delta =
+          static_cast<std::int64_t>(Sign) *
+          static_cast<std::int64_t>(C->getZExtValue());
+      if (!addSignedBounded(Constant, Delta, 1LL << 60)) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return SawLength && Constant == 0;
+}
+
+// Positive bytes evidence: the length word participates either in a copy of
+// head + 36 bytes (calldatacopy / llvm.memcpy) or in a byte-length bound check
+// "head + 36 + len <= calldatasize" / "len <= calldatasize - (head + 36)".
+// Stride-32 scalarized accesses (shl 5 / mul 32) are not byte-length evidence.
+bool hasBytesLengthBoundsOrCopyEvidence(
+    const llvm::Function &F,
+    const std::vector<const llvm::LoadInst *> &Heads,
+    const llvm::Instruction *LengthInst) {
+  if (LengthInst == nullptr || Heads.empty()) {
+    return false;
+  }
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      if (const auto *Copy = llvm::dyn_cast<llvm::MemCpyInst>(&I)) {
+        const llvm::Value *Len = Copy->getLength();
+        if (!instructionDependsOnValue(Len, LengthInst) ||
+            valueUsesStride32Of(Len, LengthInst)) {
+          continue;
+        }
+        const llvm::Value *SourceOffset = nullptr;
+        if (extractCalldataPointerOffset(Copy->getSource(), SourceOffset) &&
+            offsetMatchesHeadPlusConst(SourceOffset, Heads, 36)) {
+          return true;
+        }
+        continue;
+      }
+      if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        if (const llvm::Function *Callee = Call->getCalledFunction();
+            Callee != nullptr &&
+            Callee->getName() == "evm_calldatacopy" &&
+            Call->arg_size() >= 5) {
+          const llvm::Value *Len = Call->getArgOperand(4);
+          if (!instructionDependsOnValue(Len, LengthInst) ||
+              valueUsesStride32Of(Len, LengthInst)) {
+            continue;
+          }
+          if (offsetMatchesHeadPlusConst(Call->getArgOperand(3), Heads, 36)) {
+            return true;
+          }
+        }
+        continue;
+      }
+      if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+        switch (Cmp->getPredicate()) {
+        case llvm::CmpInst::ICMP_SGT:
+        case llvm::CmpInst::ICMP_SGE:
+        case llvm::CmpInst::ICMP_SLT:
+        case llvm::CmpInst::ICMP_SLE:
+        case llvm::CmpInst::ICMP_UGT:
+        case llvm::CmpInst::ICMP_UGE:
+        case llvm::CmpInst::ICMP_ULT:
+        case llvm::CmpInst::ICMP_ULE:
+          break;
+        default:
+          continue;
+        }
+        const llvm::Value *A = Cmp->getOperand(0);
+        const llvm::Value *B = Cmp->getOperand(1);
+        bool AIsSize = valueCallsFunction(A, "evm_calldatasize");
+        bool BIsSize = valueCallsFunction(B, "evm_calldatasize");
+        if (AIsSize == BIsSize) {
+          continue;
+        }
+        const llvm::Value *SizeSide = AIsSize ? A : B;
+        const llvm::Value *OtherSide = AIsSize ? B : A;
+        if (instructionDependsOnValue(SizeSide, LengthInst)) {
+          continue;
+        }
+        if (matchesHeadPlus36PlusLength(OtherSide, Heads, LengthInst) ||
+            (matchesPureLengthTerm(OtherSide, LengthInst) &&
+             matchesCalldatasizeMinusHead36(SizeSide, Heads))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// (a) A fixed-offset calldataload at head + C (C >= 36, e.g. 36/68/100/132/
+// 164) is a second-or-later struct head word, not a bytes length/stride
+// access.  Variable-index element loads (head + 36 + stride*idx) carry a
+// non-constant addend and are excluded.  A head + 36 first-word read is a
+// legitimate bytes access when positive bytes length/copy evidence exists; a
+// struct field load at head + 36 lacks that evidence.  Constants are bounded
+// before accumulation so uint64 cannot wrap.
+bool hasFixedStructFieldLoad(const llvm::Function &F,
+                             const UnnamedEntryAbiInfo &Info,
+                             unsigned Index) {
+  std::vector<const llvm::LoadInst *> Heads = paramAbiHeadLoads(Info, Index);
+  if (Heads.empty()) {
+    return false;
+  }
+  bool HasPositiveBytesEvidence = false;
+  auto LengthIt = Info.LengthInstructions.find(Index);
+  if (LengthIt != Info.LengthInstructions.end()) {
+    for (const llvm::Instruction *LengthInst : LengthIt->second) {
+      if (hasBytesLengthBoundsOrCopyEvidence(F, Heads, LengthInst)) {
+        HasPositiveBytesEvidence = true;
+        break;
+      }
+    }
+  }
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      const auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I);
+      if (Load == nullptr || !Load->getType()->isIntegerTy(256)) {
+        continue;
+      }
+      const llvm::Value *Offset = nullptr;
+      if (!extractRawCalldataLoadOffset(*Load, Offset)) {
+        continue;
+      }
+      std::vector<const llvm::Value *> Terms;
+      flattenAddOperands(Offset, Terms);
+      bool SawHead = false;
+      bool Invalid = false;
+      std::uint64_t Sum = 0;
+      for (const llvm::Value *Term : Terms) {
+        if (std::find(Heads.begin(), Heads.end(), Term) != Heads.end()) {
+          if (SawHead) {
+            Invalid = true;
+            break;
+          }
+          SawHead = true;
+          continue;
+        }
+        if (std::optional<llvm::APInt> C = constantIntValue(Term);
+            C.has_value() && C->getActiveBits() <= 60) {
+          std::uint64_t Val = C->getZExtValue();
+          if (Sum > (1ULL << 60) - Val) {
+            Invalid = true;
+            break;
+          }
+          Sum += Val;
+          continue;
+        }
+        Invalid = true;
+        break;
+      }
+      if (!Invalid && SawHead &&
+          (Sum >= 68 || (Sum >= 36 && !HasPositiveBytesEvidence))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool isAddressOrNarrowLengthMask(const llvm::APInt &Mask,
+                                 bool Ignore64BitMask) {
+  if (Mask.getBitWidth() != 256) {
+    return false;
+  }
+  for (unsigned W : {8u, 16u, 32u, 64u, 96u, 128u, 160u}) {
+    if (W == 64 && Ignore64BitMask) {
+      continue;
+    }
+    llvm::APInt Low = (llvm::APInt(256, 1) << W) - 1;
+    if (W == 160) {
+      if (Mask == Low || Mask == ~Low) {
+        return true;
+      }
+    } else if (Mask == ~Low) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// (b) The mis-annotated first tail word is validated as an address or a
+// narrow integer via a bit mask.  Standard bytes-length upper-bound checks are
+// icmp <= (1<<64)-1 / < (1<<64), not mask operations, and stay allowed.
+bool lengthHasAddressOrNarrowMask(const llvm::Instruction *LengthInst,
+                                  bool HasPositiveBytesEvidence) {
+  if (LengthInst == nullptr) {
+    return false;
+  }
+  auto CheckValue = [&](const llvm::Value *V) -> bool {
+    for (const llvm::User *User : V->users()) {
+      const llvm::Value *Other = nullptr;
+      if (!matchAndWithLoad(User, V, Other)) {
+        continue;
+      }
+      std::optional<llvm::APInt> Mask = constantWordValue(Other);
+      if (Mask.has_value() &&
+          isAddressOrNarrowLengthMask(*Mask, HasPositiveBytesEvidence)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (CheckValue(LengthInst)) {
+    return true;
+  }
+  for (const llvm::User *User : LengthInst->users()) {
+    if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(User)) {
+      if (CheckValue(Cast)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// (c) A multi-word struct decoder lower-bounds the tail size:
+//   calldatasize - (head + 4) >= K  or  > K - 1, K >= 64 and K % 32 == 0.
+// Compute K from the comparison's signed additive terms.  Both operand orders
+// and both success guards (D > K-1) and revert-on-true guards (D < K) are
+// normalized to D + 4 + Sum <op> 0 with D = calldatasize - (head + 4).
+std::optional<unsigned>
+tailMinSizeFromICmp(const llvm::ICmpInst &Cmp,
+                    const std::vector<const llvm::LoadInst *> &Heads) {
+  if (Heads.empty()) {
+    return std::nullopt;
+  }
+  llvm::CmpInst::Predicate Pred = Cmp.getPredicate();
+  switch (Pred) {
+  case llvm::CmpInst::ICMP_SGT:
+  case llvm::CmpInst::ICMP_SGE:
+  case llvm::CmpInst::ICMP_SLT:
+  case llvm::CmpInst::ICMP_SLE:
+  case llvm::CmpInst::ICMP_UGT:
+  case llvm::CmpInst::ICMP_UGE:
+  case llvm::CmpInst::ICMP_ULT:
+  case llvm::CmpInst::ICMP_ULE:
+    break;
+  default:
+    return std::nullopt;
+  }
+  std::vector<std::pair<const llvm::Value *, int>> Terms;
+  flattenSignedAddOperands(Cmp.getOperand(0), 1, Terms);
+  flattenSignedAddOperands(Cmp.getOperand(1), -1, Terms);
+  bool SawSize = false;
+  bool SawHead = false;
+  int SizeSign = 0;
+  int HeadSign = 0;
+  bool Invalid = false;
+  constexpr std::int64_t kConstantLimit = 1LL << 50;
+  std::int64_t Sum = 0;
+  for (const auto &Entry : Terms) {
+    const llvm::Value *Term = Entry.first;
+    const int Sign = Entry.second;
+    if (Term == nullptr || Sign == 0) {
+      Invalid = true;
+      break;
+    }
+    if (std::find(Heads.begin(), Heads.end(), Term) != Heads.end()) {
+      if (SawHead) {
+        Invalid = true;
+        break;
+      }
+      SawHead = true;
+      HeadSign = Sign;
+      continue;
+    }
+    if (valueCallsFunction(Term, "evm_calldatasize")) {
+      if (SawSize) {
+        Invalid = true;
+        break;
+      }
+      SawSize = true;
+      SizeSign = Sign;
+      continue;
+    }
+    if (std::optional<llvm::APInt> C = constantIntValue(Term); C.has_value()) {
+      if (!C->isSignedIntN(51)) {
+        Invalid = true;
+        break;
+      }
+      llvm::APInt Limit(64, 1);
+      Limit <<= 50;
+      llvm::APInt Narrow = C->sextOrTrunc(64);
+      if (Narrow.slt(-Limit) || Narrow.sgt(Limit)) {
+        Invalid = true;
+        break;
+      }
+      std::int64_t Value = Narrow.getSExtValue();
+      std::int64_t Delta = Sign > 0 ? Value : -Value;
+      if (!addSignedBounded(Sum, Delta, kConstantLimit)) {
+        Invalid = true;
+        break;
+      }
+      continue;
+    }
+    Invalid = true;
+    break;
+  }
+  if (Invalid || !SawSize || !SawHead || SizeSign != -HeadSign) {
+    return std::nullopt;
+  }
+  if (SizeSign == -1 && HeadSign == 1) {
+    Sum = -Sum;
+    switch (Pred) {
+    case llvm::CmpInst::ICMP_SGT:
+      Pred = llvm::CmpInst::ICMP_SLT;
+      break;
+    case llvm::CmpInst::ICMP_SLT:
+      Pred = llvm::CmpInst::ICMP_SGT;
+      break;
+    case llvm::CmpInst::ICMP_SGE:
+      Pred = llvm::CmpInst::ICMP_SLE;
+      break;
+    case llvm::CmpInst::ICMP_SLE:
+      Pred = llvm::CmpInst::ICMP_SGE;
+      break;
+    case llvm::CmpInst::ICMP_UGT:
+      Pred = llvm::CmpInst::ICMP_ULT;
+      break;
+    case llvm::CmpInst::ICMP_ULT:
+      Pred = llvm::CmpInst::ICMP_UGT;
+      break;
+    case llvm::CmpInst::ICMP_UGE:
+      Pred = llvm::CmpInst::ICMP_ULE;
+      break;
+    case llvm::CmpInst::ICMP_ULE:
+      Pred = llvm::CmpInst::ICMP_UGE;
+      break;
+    default:
+      return std::nullopt;
+    }
+  }
+  // LHS - RHS = calldatasize - head + Sum = D + 4 + Sum where
+  // D = calldatasize - (head + 4).  Revert-on-true guards are inverted:
+  //   SGT/UGT (D + 4 + Sum > 0) or SLE/ULE (revert D + 4 + Sum <= 0):
+  //     K = -(4 + Sum) + 1
+  //   SGE/UGE (D + 4 + Sum >= 0) or SLT/ULT (revert D + 4 + Sum < 0):
+  //     K = -(4 + Sum)
+  std::int64_t Base = -(4 + Sum);
+  std::int64_t Threshold = 0;
+  switch (Pred) {
+  case llvm::CmpInst::ICMP_SGT:
+  case llvm::CmpInst::ICMP_UGT:
+  case llvm::CmpInst::ICMP_SLE:
+  case llvm::CmpInst::ICMP_ULE:
+    Threshold = Base + 1;
+    break;
+  case llvm::CmpInst::ICMP_SGE:
+  case llvm::CmpInst::ICMP_UGE:
+  case llvm::CmpInst::ICMP_SLT:
+  case llvm::CmpInst::ICMP_ULT:
+    Threshold = Base;
+    break;
+  default:
+    return std::nullopt;
+  }
+  if (Threshold < 0 || Threshold > 0x100000) {
+    return std::nullopt;
+  }
+  return static_cast<unsigned>(Threshold);
+}
+
+bool hasMultiWordStructTailGuard(const llvm::Function &F,
+                                 const UnnamedEntryAbiInfo &Info,
+                                 unsigned Index) {
+  std::vector<const llvm::LoadInst *> Heads = paramAbiHeadLoads(Info, Index);
+  if (Heads.empty()) {
+    return false;
+  }
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&I);
+      if (Cmp == nullptr) {
+        continue;
+      }
+      std::optional<unsigned> K = tailMinSizeFromICmp(*Cmp, Heads);
+      if (K.has_value() && *K >= 64 && *K % 32 == 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool hasDynamicStructAbiEvidence(const llvm::Function &F,
+                                 const UnnamedEntryAbiInfo &Info,
+                                 unsigned Index) {
+  if (hasFixedStructFieldLoad(F, Info, Index)) {
+    return true;
+  }
+  auto LengthIt = Info.LengthInstructions.find(Index);
+  if (LengthIt != Info.LengthInstructions.end()) {
+    std::vector<const llvm::LoadInst *> Heads = paramAbiHeadLoads(Info, Index);
+    for (const llvm::Instruction *Inst : LengthIt->second) {
+      bool HasPositiveBytesEvidence =
+          hasBytesLengthBoundsOrCopyEvidence(F, Heads, Inst);
+      if (lengthHasAddressOrNarrowMask(Inst, HasPositiveBytesEvidence)) {
+        return true;
+      }
+    }
+  }
+  if (hasMultiWordStructTailGuard(F, Info, Index)) {
+    return true;
+  }
+  return false;
+}
+
 bool functionHasDirectCallSite(const llvm::Function &F) {
   bool Found = false;
   for (const llvm::Use &Use : F.uses()) {
@@ -1468,7 +2159,7 @@ void recoverUnnamedEntryParameters(
     std::string Type = "uint256";
     std::string DataLocation;
     if (Info.DynamicLengthIndices.count(Index) != 0 &&
-        canDeclareDynamicBytesParameter(Info, Index)) {
+        canDeclareDynamicBytesParameter(F, Info, Index)) {
       bool HasStride32 = false;
       bool HasByteConflict = false;
       auto LengthIt = Info.LengthInstructions.find(Index);

@@ -1308,12 +1308,7 @@ ExprPtr coerceMaskedWordToUint256Impl(ExprPtr WordValue, unsigned Depth) {
   }
   if (isAddressValuedExpr(WordValue) || isAddressCastCallExpr(WordValue) ||
       isPayableCastCallExpr(WordValue)) {
-    if (isAddressPayableValuedExpr(WordValue) ||
-        isPayableCastCallExpr(WordValue)) {
-      WordValue = makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
-                                    {std::move(WordValue)},
-                                    {}});
-    }
+    WordValue = makeAddressExpr(std::move(WordValue));
     return makeExpr(CallExpr{
         makeExpr(IdentifierExpr{"uint256"}),
         {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),

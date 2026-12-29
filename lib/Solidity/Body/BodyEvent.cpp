@@ -169,14 +169,7 @@ ExprPtr toEventWord(ExprPtr E) {
 
 ExprPtr convertEventArgument(ExprPtr Arg, llvm::StringRef Type) {
   if (Type == "address") {
-    if (!isMsgSenderExpr(Arg)) {
-      Arg = toEventWord(std::move(Arg));
-      Arg = makeExpr(CallExpr{
-          makeExpr(IdentifierExpr{"address"}),
-          {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
-                             {std::move(Arg)}, {}})},
-          {}});
-    }
+    Arg = makeAddressExpr(std::move(Arg));
   } else if (Type == "uint256") {
     Arg = toEventWord(std::move(Arg));
   } else if (Type == "bool") {

@@ -59,12 +59,18 @@ std::shared_ptr<StorageTypeShape> storageShapeForRef(const llvm::Value &V) {
     }
     return nullptr;
   }
-  if ((Name == "evm.storage.dynamic_array.elem" ||
-       Name == "evm.storage.static_array.elem") &&
-      Call->arg_size() >= 2) {
+  if (Name == "evm.storage.dynamic_array.elem" && Call->arg_size() >= 2) {
     std::shared_ptr<StorageTypeShape> Base =
         storageShapeForRef(*Call->getArgOperand(0));
-    if (Base != nullptr && Base->isArray()) {
+    if (Base != nullptr && Base->Kind == StorageTypeKind::DynamicArray) {
+      return Base->ValueShape;
+    }
+    return nullptr;
+  }
+  if (Name == "evm.storage.static_array.elem" && Call->arg_size() >= 2) {
+    std::shared_ptr<StorageTypeShape> Base =
+        storageShapeForRef(*Call->getArgOperand(0));
+    if (Base != nullptr && Base->Kind == StorageTypeKind::StaticArray) {
       return Base->ValueShape;
     }
     return nullptr;
@@ -79,6 +85,9 @@ StorageContainerShape storageContainerShapeForRef(const llvm::Value &V) {
   if (StorageShape != nullptr) {
     Shape.IsMapping = StorageShape->isMapping();
     Shape.IsArray = StorageShape->isArray();
+    Shape.IsDynamicArray =
+        StorageShape->Kind == StorageTypeKind::DynamicArray;
+    Shape.IsStaticArray = StorageShape->Kind == StorageTypeKind::StaticArray;
   }
   return Shape;
 }
@@ -193,19 +202,7 @@ ExprPtr castValueToWordExpr(ExprPtr Expr) {
 }
 
 ExprPtr toAddressStoreExpr(ExprPtr Expr) {
-  if (isAddressValuedExpr(Expr)) {
-    if (isAddressPayableValuedExpr(Expr)) {
-      return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
-                               {std::move(Expr)}, {}});
-    }
-    return Expr;
-  }
-  Expr = castValueToWordExpr(std::move(Expr));
-  return makeExpr(CallExpr{
-      makeExpr(IdentifierExpr{"address"}),
-      {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
-                         {std::move(Expr)}, {}})},
-      {}});
+  return makeAddressExpr(std::move(Expr));
 }
 
 ExprPtr toBoolStoreExpr(ExprPtr Expr, const llvm::Value *Operand) {
@@ -604,7 +601,9 @@ std::optional<ExprPtr> storageHelperExpr(const llvm::CallBase &Call) {
         return std::nullopt;
       }
       // A plain storage load on a dynamic-array slot reads its length word.
-      if (Shape.IsArray) {
+      // A fixed-size array stores elements inline, so the same slot word is
+      // not its `.length`; let the container fallback recover the raw sload.
+      if (Shape.IsDynamicArray) {
         return makeExpr(MemberAccessExpr{*Base, "length"});
       }
       // A whole mapping slot has no word-valued Solidity expression; only an
@@ -696,7 +695,12 @@ std::optional<ExprPtr> storageHelperExpr(const llvm::CallBase &Call) {
     if (Call.arg_size() < 2) {
       return std::nullopt;
     }
-    if (!storageContainerShapeForRef(*Call.getArgOperand(0)).IsArray) {
+    StorageContainerShape Shape =
+        storageContainerShapeForRef(*Call.getArgOperand(0));
+    const bool ShapeMatches =
+        Name == "evm.storage.dynamic_array.elem" ? Shape.IsDynamicArray
+                                                 : Shape.IsStaticArray;
+    if (!ShapeMatches) {
       return std::nullopt;
     }
     std::optional<ExprPtr> Base = storageRefExpr(*Call.getArgOperand(0));
@@ -712,7 +716,7 @@ std::optional<ExprPtr> storageHelperExpr(const llvm::CallBase &Call) {
     std::optional<ExprPtr> Base = storageRefExpr(*Call.getArgOperand(0));
     StorageContainerShape Shape =
         storageContainerShapeForRef(*Call.getArgOperand(0));
-    if (Base.has_value() && Shape.IsArray) {
+    if (Base.has_value() && Shape.IsDynamicArray) {
       return makeExpr(MemberAccessExpr{*Base, "length"});
     }
     if (!Base.has_value() || rendersAsContainerStateVariable(*Base)) {
@@ -1137,21 +1141,12 @@ std::optional<Statement> formatSelfDestruct(const llvm::CallBase &Call) {
   if (containsBareDynamicValue(Beneficiary)) {
     Beneficiary = makeExpr(UnresolvedValueExpr{"selfdestruct_beneficiary"});
   }
-  if (isAddressValuedExpr(Beneficiary)) {
-    if (!isAddressPayableValuedExpr(Beneficiary)) {
-      Beneficiary = makeExpr(CallExpr{makeExpr(IdentifierExpr{"payable"}),
-                                      {std::move(Beneficiary)}, {}});
-    }
-  } else {
-    Beneficiary = wordifyOperand(wordOperandExpr(
-        std::move(Beneficiary), *Call.getArgOperand(1)));
-    Beneficiary = makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
-                                    {std::move(Beneficiary)}, {}});
-    Beneficiary = makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
-                                    {std::move(Beneficiary)}, {}});
-    Beneficiary = makeExpr(CallExpr{makeExpr(IdentifierExpr{"payable"}),
-                                    {std::move(Beneficiary)}, {}});
+  if (!isAddressPayableValuedExpr(Beneficiary)) {
+    Beneficiary = wordOperandExpr(std::move(Beneficiary),
+                                  *Call.getArgOperand(1));
+    Beneficiary = wordifyOperand(std::move(Beneficiary));
   }
+  Beneficiary = makeAddressPayableExpr(std::move(Beneficiary));
   return makeStmt(ExpressionStatement{makeExpr(CallExpr{
       makeExpr(IdentifierExpr{"selfdestruct"}), {std::move(Beneficiary)}, {}})});
 }

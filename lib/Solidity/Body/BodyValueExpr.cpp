@@ -949,14 +949,10 @@ ExprPtr valueExprImpl(const llvm::Value &V, llvm::StringRef FallbackName) {
     }
     if (Callee != nullptr && Call->arg_size() == 2) {
       if (Callee->getName() == "evm_balance") {
-        // evm_balance(env, addr) -> address(uint160(addr)).balance
+        // evm_balance(env, addr) -> addr.balance (dedup address casts)
         ExprPtr BalanceArg = wordOperandExpr(
             valueExpr(*Call->getArgOperand(1)), *Call->getArgOperand(1));
-        ExprPtr Address =
-            makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
-                              {std::move(BalanceArg)}, {}});
-        Address = makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
-                                    {std::move(Address)}, {}});
+        ExprPtr Address = makeAddressExpr(std::move(BalanceArg));
         return makeExpr(MemberAccessExpr{std::move(Address), "balance"});
       }
       if (Callee->getName() == "evm_signextend") {

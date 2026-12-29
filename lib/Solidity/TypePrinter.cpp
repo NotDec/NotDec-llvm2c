@@ -52,9 +52,6 @@ const HType *mappingValueType(const HType *Ty) {
 const HType *arrayElementType(const HType *Ty) {
   const notdec::ast::RecordDecl *Decl = getRecordDecl(Ty);
   const auto *ArrayField = findField(Decl, "dynamic_array");
-  if (ArrayField == nullptr) {
-    ArrayField = findField(Decl, "static_array");
-  }
   const auto *ElemField = findField(
       ArrayField == nullptr ? nullptr : getRecordDecl(ArrayField->Type), "elem");
   return ElemField == nullptr ? nullptr : ElemField->Type;
@@ -99,12 +96,13 @@ buildStorageTypeShapeImpl(const HType *Ty, unsigned Depth) {
     return Shape;
   }
   const notdec::ast::RecordDecl *Decl = getRecordDecl(Ty);
-  if (Decl != nullptr &&
-      (findField(Decl, "dynamic_array") != nullptr ||
-       findField(Decl, "static_array") != nullptr)) {
-    Shape->Kind = findField(Decl, "dynamic_array") != nullptr
-                      ? StorageTypeKind::DynamicArray
-                      : StorageTypeKind::StaticArray;
+  if (Decl != nullptr && findField(Decl, "dynamic_array") != nullptr) {
+    // A `static_array` record has no known element count: add(base_slot, idx)
+    // is NOT a Solidity fixed-size array layout, and declaring it as `T[]`
+    // would switch reads to keccak256(slot) + idx.  Only `dynamic_array`
+    // records and explicit ArrayType with NumElements describe legal array
+    // state-variable layouts.
+    Shape->Kind = StorageTypeKind::DynamicArray;
     Shape->ValueShape = buildStorageTypeShapeImpl(arrayElementType(Ty), Depth + 1);
     return Shape;
   }
@@ -149,8 +147,7 @@ static bool hasMappingField(const notdec::ast::RecordDecl *Decl) {
 }
 
 static bool hasArrayField(const notdec::ast::RecordDecl *Decl) {
-  return findField(Decl, "dynamic_array") != nullptr ||
-         findField(Decl, "static_array") != nullptr;
+  return findField(Decl, "dynamic_array") != nullptr;
 }
 
 std::string TypePrinter::formatType(const HType *Ty) {
@@ -226,9 +223,7 @@ std::string formatStateVariableTypeImpl(const HType *Ty, unsigned Depth) {
     return Element + "[]";
   }
   const notdec::ast::RecordDecl *Decl = getRecordDecl(Ty);
-  if (Decl != nullptr &&
-      (findField(Decl, "dynamic_array") != nullptr ||
-       findField(Decl, "static_array") != nullptr)) {
+  if (Decl != nullptr && findField(Decl, "dynamic_array") != nullptr) {
     return formatStateVariableTypeImpl(arrayElementType(Ty), Depth + 1) + "[]";
   }
   return TypePrinter::formatType(Ty);
