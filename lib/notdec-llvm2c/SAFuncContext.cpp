@@ -46,32 +46,93 @@ IdentifierNamer &SAFuncContext::getIdentifierNamer() {
 clang::Expr *SAFuncContext::cacheExpr(llvm::Instruction &Inst,
                                       clang::Expr *Expr, CFGBlock &block,
                                       QualType Ty, std::optional<size_t> Slot) {
+  auto &ASTCtx = getASTContext();
   if (Ty.isNull()) {
-    Ty = toLValueType(getASTContext(), Expr->getType());
+    Ty = toLValueType(ASTCtx, Expr->getType());
   }
-  if (Ty->canDecayToPointerType()) {
-    Ty = Ctx.getASTContext().getDecayedType(Ty);
+  // Decay array/function types to pointers first: after decay they are valid
+  // temporary variable types and must not be mistaken for non-instantiable.
+  if (!Ty.isNull() && Ty->canDecayToPointerType()) {
+    Ty = ASTCtx.getDecayedType(Ty);
+  }
+  // C local variables must be instantiable complete object types. A non-void
+  // LLVM result must never be cached as void/incomplete/function type (for
+  // example an indirect call returning i64 but typed `void` would declare
+  // `void v1;`). Fall back to the IR result type, then unsigned long.
+  auto IsNonInstantiable = [](clang::QualType QT) {
+    return QT.isNull() || QT->isVoidType() || QT->isIncompleteType() ||
+           QT->isFunctionType();
+  };
+  if (!Inst.getType()->isVoidTy()) {
+    if (IsNonInstantiable(Ty)) {
+      Ty = TB.visitType(*Inst.getType());
+      if (!Ty.isNull() && Ty->canDecayToPointerType()) {
+        Ty = ASTCtx.getDecayedType(Ty);
+      }
+      if (IsNonInstantiable(Ty)) {
+        Ty = ASTCtx.UnsignedLongTy;
+      }
+    }
+  }
+  // A void source expression cannot be used as a cast operand. Ensure the
+  // temporary still has an instantiable object type so the zero RHS below is
+  // legal C.
+  if (Expr->getType()->isVoidType() && IsNonInstantiable(Ty)) {
+    Ty = ASTCtx.UnsignedLongTy;
   }
   // This local is an uninitialized temporary that is assigned immediately
   // below. Strip only top-level const so the assignment remains writable;
   // pointee const (for example `const char *`) must be preserved.
-  Ty = stripTopLevelObjectConst(getASTContext(), Ty);
+  Ty = stripTopLevelObjectConst(ASTCtx, Ty);
 
   // Create a local variable for it, in order to be faithful to the IR.
   auto Name = getIdentifierNamer().getTempName(Inst, Ty);
   clang::IdentifierInfo *II2 = getIdentifierInfo(Name);
 
   clang::VarDecl *Decl = clang::VarDecl::Create(
-      getASTContext(), FD, clang::SourceLocation(), clang::SourceLocation(),
-      II2, Ty, nullptr, clang::SC_None);
+      ASTCtx, FD, clang::SourceLocation(), clang::SourceLocation(), II2, Ty,
+      nullptr, clang::SC_None);
 
-  clang::DeclStmt *DS = new (getASTContext())
+  clang::DeclStmt *DS = new (ASTCtx)
       clang::DeclStmt(clang::DeclGroupRef(Decl), clang::SourceLocation(),
                       clang::SourceLocation());
   VarDecls.push_back(DS);
+
+  // A void source expression (for example a call whose C declaration returns
+  // void while the LLVM result is non-void) cannot be cast: `(long)void_call()`
+  // is invalid C. Emit the expression as its own statement to preserve side
+  // effects, then assign a legal zero value of the temporary's type.
+  if (Expr->getType()->isVoidType()) {
+    addStmt(block, *Expr, Inst, Slot);
+    clang::Expr *Zero = nullptr;
+    if (Ty->isAggregateType()) {
+      // `(T){0}` zero-initializes records/unions/arrays via a compound literal.
+      clang::Expr *ZeroInit = clang::IntegerLiteral::Create(
+          ASTCtx, llvm::APInt(32, 0, false), ASTCtx.IntTy,
+          clang::SourceLocation());
+      clang::Expr *Inits[] = {ZeroInit};
+      auto *Init = new (ASTCtx) clang::InitListExpr(
+          ASTCtx, clang::SourceLocation(), Inits, clang::SourceLocation());
+      Zero = new (ASTCtx) clang::CompoundLiteralExpr(
+          clang::SourceLocation(), ASTCtx.getTrivialTypeSourceInfo(Ty), Ty,
+          clang::VK_LValue, Init, false);
+    } else {
+      clang::Expr *ZeroInit = clang::IntegerLiteral::Create(
+          ASTCtx, llvm::APInt(32, 0, false), ASTCtx.IntTy,
+          clang::SourceLocation());
+      Zero = TB.checkCast(ZeroInit, Ty);
+    }
+    clang::Expr *assign = createBinaryOperator(
+        ASTCtx, makeDeclRefExpr(Decl), Zero, clang::BO_Assign, Decl->getType(),
+        clang::VK_LValue);
+    // Do not reuse Slot: the slot was already filled with the void expression.
+    addStmt(block, *assign, Inst);
+    return makeDeclRefExpr(Decl);
+  }
+
   clang::Expr *assign = createBinaryOperator(
-      getASTContext(), makeDeclRefExpr(Decl), TB.checkCast(Expr, Ty),
-      clang::BO_Assign, Decl->getType(), clang::VK_LValue);
+      ASTCtx, makeDeclRefExpr(Decl), TB.checkCast(Expr, Ty), clang::BO_Assign,
+      Decl->getType(), clang::VK_LValue);
 
   addStmt(block, *assign, Inst, Slot);
   return makeDeclRefExpr(Decl);

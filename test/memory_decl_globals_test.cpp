@@ -43,6 +43,7 @@
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
@@ -2247,6 +2248,407 @@ void testMemmoveIntrinsicConstantGlobalAddress() {
         clangSyntaxClean(Path, ClangDiag), ClangDiag);
 }
 
+// 回归：间接调用 `%res = call i64 %fn(...)` 的 `%fn` 恢复类型为
+// `(void (*)())*`（即 C 的 `void (*)(void)`）时，调用点会按结果类型强转为
+// 返回整型的函数指针；CallExpr 的返回类型必须取强转后的函数类型，否则会
+// 生成非法 `void v0;`（clang: variable has incomplete type 'void'）。
+void testIndirectCallVoidFnPtrNonVoidResult() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-indirect-call-void-fnptr-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *CallerTy =
+      llvm::FunctionType::get(I64, {I64, I64, PtrTy}, /*isVarArg=*/false);
+  auto *Caller = llvm::Function::Create(
+      CallerTy, llvm::GlobalValue::ExternalLinkage, "call_through_void_fnptr",
+      M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Caller);
+  llvm::IRBuilder<> Builder(Entry);
+  auto *FnArg = Caller->getArg(2);
+  llvm::Value *CallArgs[] = {Caller->getArg(0), Caller->getArg(1)};
+  auto *Res = Builder.CreateCall(
+      llvm::FunctionType::get(I64, {I64, I64}, /*isVarArg=*/false), FnArg,
+      CallArgs, "res");
+  // 让结果有多个使用，强制落盘为局部临时变量以覆盖 cacheExpr 路径。
+  auto *R1 = Builder.CreateAdd(Res, Builder.getInt64(1), "r1");
+  auto *R2 = Builder.CreateMul(Res, Builder.getInt64(2), "r2");
+  Builder.CreateRet(Builder.CreateAdd(R1, R2, "r3"));
+
+  std::unique_ptr<llvm2c::HTypeResult> Result = makeMemoryResult();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *VoidFnTy = HTCtx->getFunctionType(false, {}, {});
+  auto *VoidFnPtr = HTCtx->getPointerType(false, 64, VoidFnTy);
+  check("indirect-void-fnptr: callee HType formatting is (void (*)())*",
+        VoidFnPtr->getAsString() == "(void (*)())*");
+  auto SetBoth = [&](llvm::Value *V, notdec::ast::HType *Ty) {
+    Result->ValueTypesLower[V] = Ty;
+    Result->ValueTypesUpper[V] = Ty;
+  };
+  SetBoth(FnArg, VoidFnPtr);
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  ScopedTempFile Temp("/tmp/notdec-indirect-call-void-fnptr-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::decompileModule(M, MAM, Out, std::move(Opts), std::move(Result));
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("indirect-void-fnptr: decompiled output is non-empty", !C.empty(), C);
+  const std::string FunctionMarker = "// ====== Function Definitions ======";
+  std::size_t FunctionPos = C.find(FunctionMarker);
+  check("indirect-void-fnptr: output has function definitions section",
+        FunctionPos != std::string::npos, C);
+  std::string FunctionBody =
+      FunctionPos == std::string::npos ? std::string() : C.substr(FunctionPos);
+  check("indirect-void-fnptr: call casts callee to non-void function pointer",
+        contains(FunctionBody, "long (*"), C);
+  check("indirect-void-fnptr: no void temporary declaration",
+        !contains(FunctionBody, "void v") &&
+            !contains(FunctionBody, "void res;") &&
+            !contains(FunctionBody, "void temp"),
+        C);
+  check("indirect-void-fnptr: call result cached as integer local",
+        contains(FunctionBody, "\n    long res;\n"), C);
+  check("indirect-void-fnptr: call result assigned from cast call",
+        contains(FunctionBody, "res = ((long (*"), C);
+  std::string ClangDiag;
+  check("indirect-void-fnptr: generated C passes clang -fsyntax-only -Werror",
+        clangSyntaxClean(Path, ClangDiag), ClangDiag);
+}
+
+// 负向/保持不变：真正的 `call void %fn()` 不应被强转为非 void 函数指针，
+// 也不应为 0-use 调用结果创建临时变量。
+void testIndirectVoidCallStaysVoid() {
+  std::error_code EC;
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-indirect-void-call-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *VoidTy = llvm::Type::getVoidTy(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *CallerTy =
+      llvm::FunctionType::get(VoidTy, {PtrTy}, /*isVarArg=*/false);
+  auto *Caller = llvm::Function::Create(
+      CallerTy, llvm::GlobalValue::ExternalLinkage,
+      "call_through_void_fnptr_void", M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Caller);
+  llvm::IRBuilder<> Builder(Entry);
+  auto *FnArg = Caller->getArg(0);
+  Builder.CreateCall(
+      llvm::FunctionType::get(VoidTy, {}, /*isVarArg=*/false), FnArg);
+  Builder.CreateRetVoid();
+
+  std::unique_ptr<llvm2c::HTypeResult> Result = makeMemoryResult();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *VoidFnTy = HTCtx->getFunctionType(false, {}, {});
+  auto *VoidFnPtr = HTCtx->getPointerType(false, 64, VoidFnTy);
+  auto SetBoth = [&](llvm::Value *V, notdec::ast::HType *Ty) {
+    Result->ValueTypesLower[V] = Ty;
+    Result->ValueTypesUpper[V] = Ty;
+  };
+  SetBoth(FnArg, VoidFnPtr);
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  ScopedTempFile Temp("/tmp/notdec-indirect-void-call-test-" +
+                      std::to_string(::getpid()) + ".c");
+  const std::string &Path = Temp.Path;
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::decompileModule(M, MAM, Out, std::move(Opts), std::move(Result));
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  std::string C((std::istreambuf_iterator<char>(In)),
+                std::istreambuf_iterator<char>());
+  check("indirect-void-call: decompiled output is non-empty", !C.empty(), C);
+  const std::string FunctionMarker = "// ====== Function Definitions ======";
+  std::size_t FunctionPos = C.find(FunctionMarker);
+  check("indirect-void-call: output has function definitions section",
+        FunctionPos != std::string::npos, C);
+  std::string FunctionBody =
+      FunctionPos == std::string::npos ? std::string() : C.substr(FunctionPos);
+  check("indirect-void-call: call expression preserved",
+        contains(FunctionBody, "arg0();") ||
+            contains(FunctionBody, "(arg0)();"),
+        C);
+  check("indirect-void-call: callee not cast to non-void function pointer",
+        !contains(FunctionBody, "long (*") &&
+            !contains(FunctionBody, "unsigned long (*"),
+        C);
+  check("indirect-void-call: no temporary variable created",
+        !contains(FunctionBody, "void v") &&
+            !contains(FunctionBody, "long v"),
+        C);
+  std::string ClangDiag;
+  check("indirect-void-call: generated C passes clang -fsyntax-only -Werror",
+        clangSyntaxClean(Path, ClangDiag), ClangDiag);
+}
+
+std::string decompileMemoryModuleToCFile(
+    llvm::Module &M, std::unique_ptr<llvm2c::HTypeResult> Result,
+    const std::string &Path) {
+  std::error_code EC;
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  llvm::PassBuilder PB;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  llvm::raw_fd_ostream Out(Path, EC);
+  assert(!EC && "cannot open output C file");
+  llvm2c::Options Opts;
+  Opts.structurer = "structured-phoenix";
+  Opts.filterUnusedDefinitions = true;
+  llvm2c::decompileModule(M, MAM, Out, std::move(Opts), std::move(Result));
+  Out.flush();
+  Out.close();
+
+  std::ifstream In(Path);
+  return std::string((std::istreambuf_iterator<char>(In)),
+                     std::istreambuf_iterator<char>());
+}
+
+std::string functionDefinitionsOf(const std::string &C) {
+  const std::string Marker = "// ====== Function Definitions ======";
+  std::size_t FunctionPos = C.find(Marker);
+  return FunctionPos == std::string::npos ? std::string()
+                                          : C.substr(FunctionPos);
+}
+
+// 回归：CFGBuilder 间接调用的防御分支。`%fn` 恢复为 `void (*)()`，但调用点
+// 结果 IR 类型为 i64。强转前恢复签名携带过期的 void 返回类型，防御分支必须
+// 用 RetTy（i64 -> long）修复 CallExpr 返回类型，并保留结果赋值而非零值兜底。
+void testIndirectCallDefenseBranchVoidCalleeLongResult() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-indirect-call-defense-i64-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *CallerTy =
+      llvm::FunctionType::get(I64, {PtrTy, I64}, /*isVarArg=*/false);
+  auto *Caller = llvm::Function::Create(
+      CallerTy, llvm::GlobalValue::ExternalLinkage, "call_through_void_fnptr2",
+      M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Caller);
+  llvm::IRBuilder<> Builder(Entry);
+  auto *FnArg = Caller->getArg(0);
+  auto *Res = Builder.CreateCall(
+      llvm::FunctionType::get(I64, {I64}, /*isVarArg=*/false), FnArg,
+      {Caller->getArg(1)}, "res");
+  // 两个使用点强制 cacheExpr 落盘为局部临时变量。
+  auto *R1 = Builder.CreateAdd(Res, Builder.getInt64(1), "r1");
+  auto *R2 = Builder.CreateMul(Res, Builder.getInt64(2), "r2");
+  Builder.CreateRet(Builder.CreateAdd(R1, R2, "r3"));
+
+  std::unique_ptr<llvm2c::HTypeResult> Result = makeMemoryResult();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *VoidFnTy = HTCtx->getFunctionType(false, {}, {});
+  auto *VoidFnPtr = HTCtx->getPointerType(false, 64, VoidFnTy);
+  Result->ValueTypesLower[FnArg] = VoidFnPtr;
+  Result->ValueTypesUpper[FnArg] = VoidFnPtr;
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  ScopedTempFile Temp("/tmp/notdec-indirect-call-defense-i64-" +
+                      std::to_string(::getpid()) + ".c");
+  std::string C = decompileMemoryModuleToCFile(M, std::move(Result), Temp.Path);
+  check("indirect-defense-i64: decompiled output is non-empty", !C.empty(), C);
+  std::string FunctionBody = functionDefinitionsOf(C);
+  check("indirect-defense-i64: output has function definitions section",
+        !FunctionBody.empty(), C);
+  check("indirect-defense-i64: call result cached as integer local",
+        contains(FunctionBody, "\n    long res;\n"), C);
+  check("indirect-defense-i64: call result assigned from cast call",
+        contains(FunctionBody, "res = ((long (*"), C);
+  check("indirect-defense-i64: no void temporary or zero fallback",
+        !contains(FunctionBody, "void v") &&
+            !contains(FunctionBody, "void res;") &&
+            !contains(FunctionBody, "res = 0"),
+        C);
+  std::string ClangDiag;
+  check("indirect-defense-i64: generated C passes clang -fsyntax-only -Werror",
+        clangSyntaxClean(Temp.Path, ClangDiag), ClangDiag);
+}
+
+// 回归：CFGBuilder 防御分支对“IR 非 void、但 TypeBuilder 无法表达返回类型”
+// 的间接调用：`spirv.Literal` 布局类型为 void，visitType 返回 void，防御分支
+// 最终回退到 unsigned long，重建函数指针签名并重新 checkCast callee。
+void testIndirectCallDefenseBranchUnsizedReturnType() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-indirect-call-defense-unsized-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *VoidTy = llvm::Type::getVoidTy(Ctx);
+  auto *TargetTy = llvm::TargetExtType::get(Ctx, "spirv.Literal", {}, {});
+  auto *SinkTy = llvm::FunctionType::get(VoidTy, {PtrTy}, /*isVarArg=*/true);
+  auto *Sink = llvm::Function::Create(
+      SinkTy, llvm::GlobalValue::ExternalLinkage, "sink", M);
+  auto *CallerTy =
+      llvm::FunctionType::get(VoidTy, {PtrTy, PtrTy, I64}, /*isVarArg=*/false);
+  auto *Caller = llvm::Function::Create(
+      CallerTy, llvm::GlobalValue::ExternalLinkage,
+      "call_through_unsized_fnptr", M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Caller);
+  llvm::IRBuilder<> Builder(Entry);
+  auto *OutArg = Caller->getArg(0);
+  auto *FnArg = Caller->getArg(1);
+  auto *Res = Builder.CreateCall(
+      llvm::FunctionType::get(TargetTy, {I64}, /*isVarArg=*/false), FnArg,
+      {Caller->getArg(2)}, "res");
+  // 两个可变参数调用使用点强制 cacheExpr 落盘为局部临时变量。
+  Builder.CreateCall(Sink, {OutArg, Res});
+  Builder.CreateCall(Sink, {OutArg, Res});
+  Builder.CreateRetVoid();
+
+  std::unique_ptr<llvm2c::HTypeResult> Result = makeMemoryResult();
+  auto *HTCtx = Result->HTCtx.get();
+  auto *VoidFnTy = HTCtx->getFunctionType(false, {}, {});
+  auto *VoidFnPtr = HTCtx->getPointerType(false, 64, VoidFnTy);
+  Result->ValueTypesLower[FnArg] = VoidFnPtr;
+  Result->ValueTypesUpper[FnArg] = VoidFnPtr;
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  ScopedTempFile Temp("/tmp/notdec-indirect-call-defense-unsized-" +
+                      std::to_string(::getpid()) + ".c");
+  std::string C = decompileMemoryModuleToCFile(M, std::move(Result), Temp.Path);
+  check("indirect-defense-unsized: decompiled output is non-empty", !C.empty(),
+        C);
+  std::string FunctionBody = functionDefinitionsOf(C);
+  check("indirect-defense-unsized: output has function definitions section",
+        !FunctionBody.empty(), C);
+  check("indirect-defense-unsized: result falls back to unsigned long local",
+        contains(FunctionBody, "\n    unsigned long res;\n"), C);
+  check("indirect-defense-unsized: callee re-cast to unsigned long fn pointer",
+        contains(FunctionBody, "(unsigned long (*"), C);
+  check("indirect-defense-unsized: result assigned from cast call",
+        contains(FunctionBody, "res = ((unsigned long (*"), C);
+  check("indirect-defense-unsized: no void declaration or zero fallback",
+        !contains(FunctionBody, "void res;") &&
+            !contains(FunctionBody, "res = 0"),
+        C);
+  std::string ClangDiag;
+  check(
+      "indirect-defense-unsized: generated C passes clang -fsyntax-only -Werror",
+      clangSyntaxClean(Temp.Path, ClangDiag), ClangDiag);
+}
+
+// 回归：cacheExpr 的 void 源表达式安全路径。直接调用一个 C 声明返回 void
+// （IR 返回 `spirv.Literal`，visitType 降级为 void）但结果有使用的外部函数：
+// 旧实现会生成非法 `(unsigned long)ext_l(p)` 强转；修复后应把调用作为独立
+// 语句保留副作用，再用合法零值写入临时变量。
+void testCacheExprVoidSourceCallZeroFallback() {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("memory-decl-cache-void-source-test", Ctx);
+  M.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+  M.setDataLayout("e-p:64:64");
+
+  auto *I64 = llvm::Type::getInt64Ty(Ctx);
+  auto *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  auto *VoidTy = llvm::Type::getVoidTy(Ctx);
+  auto *TargetTy = llvm::TargetExtType::get(Ctx, "spirv.Literal", {}, {});
+  auto *ExtTy =
+      llvm::FunctionType::get(TargetTy, {PtrTy}, /*isVarArg=*/false);
+  auto *Ext = llvm::Function::Create(
+      ExtTy, llvm::GlobalValue::ExternalLinkage, "ext_l", M);
+  auto *SinkTy = llvm::FunctionType::get(VoidTy, {PtrTy}, /*isVarArg=*/true);
+  auto *Sink = llvm::Function::Create(
+      SinkTy, llvm::GlobalValue::ExternalLinkage, "sink", M);
+  auto *CallerTy =
+      llvm::FunctionType::get(VoidTy, {PtrTy}, /*isVarArg=*/false);
+  auto *Caller = llvm::Function::Create(
+      CallerTy, llvm::GlobalValue::ExternalLinkage, "call_void_source", M);
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", Caller);
+  llvm::IRBuilder<> Builder(Entry);
+  auto *OutArg = Caller->getArg(0);
+  auto *Res = Builder.CreateCall(Ext, {OutArg}, "res");
+  Builder.CreateCall(Sink, {OutArg, Res});
+  Builder.CreateCall(Sink, {OutArg, Res});
+  Builder.CreateRetVoid();
+  (void)I64;
+  (void)VoidTy;
+
+  assert(!llvm::verifyModule(M, &llvm::errs()));
+
+  ScopedTempFile Temp("/tmp/notdec-cache-void-source-" +
+                      std::to_string(::getpid()) + ".c");
+  std::string C = decompileMemoryModuleToCFile(M, makeMemoryResult(), Temp.Path);
+  check("cache-void-source: decompiled output is non-empty", !C.empty(), C);
+  std::string FunctionBody = functionDefinitionsOf(C);
+  check("cache-void-source: output has function definitions section",
+        !FunctionBody.empty(), C);
+  check("cache-void-source: result cached as unsigned long local",
+        contains(FunctionBody, "\n    unsigned long res;\n"), C);
+  check("cache-void-source: void call emitted as standalone statement",
+        contains(FunctionBody, "ext_l(arg0);") ||
+            contains(FunctionBody, "ext_l(p);") ||
+            contains(FunctionBody, "\n    ext_l("),
+        C);
+  check("cache-void-source: no invalid cast from void call",
+        !contains(FunctionBody, "(unsigned long)ext_l") &&
+            !contains(FunctionBody, "(long)ext_l"),
+        C);
+  check("cache-void-source: temp assigned legal zero value",
+        contains(FunctionBody, "res = 0UL;"), C);
+  std::string ClangDiag;
+  check("cache-void-source: generated C passes clang -fsyntax-only -Werror",
+        clangSyntaxClean(Temp.Path, ClangDiag), ClangDiag);
+}
+
 } // namespace
  
 int main() {
@@ -2272,6 +2674,11 @@ int main() {
     testMemcpyIntrinsicDeclaration();
     testMemmoveIntrinsic32BitSizeType();
     testMemmoveIntrinsicConstantGlobalAddress();
+    testIndirectCallVoidFnPtrNonVoidResult();
+    testIndirectVoidCallStaysVoid();
+    testIndirectCallDefenseBranchVoidCalleeLongResult();
+    testIndirectCallDefenseBranchUnsizedReturnType();
+    testCacheExprVoidSourceCallZeroFallback();
   } catch (const std::exception &E) {
     llvm::errs() << "memory-decl-globals-test: FAILED: " << E.what() << "\n";
     return 1;

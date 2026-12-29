@@ -816,20 +816,68 @@ void CFGBuilder::visitCallInst(llvm::CallInst &I) {
     auto FuncPtrTy = Ctx.getPointerType(FunctionType);
     if (Ty->isPointerType()) {
       Ty = Ty->getPointeeType();
-      CalleeExpr = getTypeBuilder().checkCast(CalleeExpr, FuncPtrTy);
-    } else {
-      CalleeExpr = getTypeBuilder().checkCast(CalleeExpr, FuncPtrTy);
     }
-    FRef = CalleeExpr;
-
-    // create func ptr type cast
-    if (Ty->isFunctionType()) {
-      Ret = llvm::cast<clang::FunctionType>(Ty)->getReturnType();
-    } else {
+    // Report non-function-pointer callees using the recovered (pre-cast) type
+    // before the cast below repairs it to a function pointer type.
+    if (!Ty->isFunctionType()) {
       llvm::errs() << "Warning: indirect call operand is not a function "
                       "pointer, using inferred call type: "
                    << I << "\n";
+    }
+    CalleeExpr = getTypeBuilder().checkCast(CalleeExpr, FuncPtrTy);
+    FRef = CalleeExpr;
+
+    // create func ptr type cast
+    // Derive the call's return type from the post-cast function pointer: the
+    // cast may repair a wrong recovered signature (for example recovered
+    // `void (*)(void)` for `%r = call i64 %fn(...)`). The recovered pre-cast
+    // return type is only used to detect a stale `void` signature and route it
+    // through the defensive repair below.
+    const clang::FunctionType *PostCastFT = nullptr;
+    if (FRef != nullptr && FRef->getType()->isPointerType()) {
+      PostCastFT =
+          FRef->getType()->getPointeeType()->getAs<clang::FunctionType>();
+    }
+    if (PostCastFT != nullptr) {
+      Ret = PostCastFT->getReturnType();
+    } else {
       Ret = RetTy;
+    }
+
+    // Extra defense for non-void calls: never keep a missing/void C result
+    // type. Fall back to the recovered call result type, then the IR result
+    // type, and make sure the callee is cast to the matching function pointer.
+    // If the recovered (pre-cast) callee signature carries a stale `void`
+    // return for a non-void call, route it through the same defensive repair.
+    clang::QualType RecoveredRet;
+    if (Ty->isFunctionType()) {
+      RecoveredRet = llvm::cast<clang::FunctionType>(Ty)->getReturnType();
+    }
+    if (!I.getType()->isVoidTy() && !RecoveredRet.isNull() &&
+        RecoveredRet->isVoidType()) {
+      Ret = RecoveredRet;
+    }
+    if (!I.getType()->isVoidTy() && (Ret.isNull() || Ret->isVoidType())) {
+      clang::QualType FallbackRet = RetTy;
+      if (FallbackRet.isNull() || FallbackRet->isVoidType()) {
+        FallbackRet = getTypeBuilder().visitType(*I.getType());
+      }
+      if (FallbackRet.isNull() || FallbackRet->isVoidType()) {
+        FallbackRet = Ctx.UnsignedLongTy;
+      }
+      if (!FallbackRet.isNull() && !FallbackRet->isVoidType()) {
+        if (FallbackRet->isArrayType() || FallbackRet->isFunctionType()) {
+          FallbackRet = Ctx.getDecayedType(FallbackRet);
+        }
+        Ret = FallbackRet;
+        FunctionType = Ctx.getFunctionType(
+            Ret, ArgTypes, FunctionProtoType::ExtProtoInfo());
+        FuncPtrTy = Ctx.getPointerType(FunctionType);
+        if (FRef != nullptr && FRef->getType().getCanonicalType() !=
+                                   FuncPtrTy.getCanonicalType()) {
+          FRef = getTypeBuilder().checkCast(FRef, FuncPtrTy);
+        }
+      }
     }
 
     llvm::errs() << "CFGBuilder.visitCallInst: Warning: Func ptr call does no "
