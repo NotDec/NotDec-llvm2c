@@ -3460,12 +3460,36 @@ Block readBody(const llvm::Function &F,
                 Payloads, makeStmt(ExpressionStatement{std::move(*CallEscape)})));
             continue;
           }
-          if (std::optional<ExprPtr> BuiltinEscape = evmBuiltinEscapeExpr(*Call);
-              BuiltinEscape.has_value() && Call->use_empty()) {
-            Out.push_back(addPayload(
-                Payloads,
-                makeStmt(ExpressionStatement{std::move(*BuiltinEscape)})));
-            continue;
+          if (Call->use_empty()) {
+            auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+            auto SavedAllocBases = currentContext().AllocBases;
+            const unsigned SavedNextAllocBase =
+                currentContext().NextAllocBase;
+            auto SavedAllocState = saveAllocLocalState();
+            auto RestorePreviewState = [&]() {
+              restoreAllocLocalState(std::move(SavedAllocState));
+              currentContext().IntrinsicUses =
+                  std::move(SavedIntrinsicUses);
+              currentContext().AllocBases = std::move(SavedAllocBases);
+              currentContext().NextAllocBase = SavedNextAllocBase;
+            };
+            if (std::optional<ExprPtr> BuiltinEscape =
+                    evmBuiltinEscapeExpr(*Call)) {
+              if (isSideEffectingEvmIntrinsic(*Call)) {
+                Out.push_back(addPayload(
+                    Payloads,
+                    makeStmt(ExpressionStatement{std::move(*BuiltinEscape)})));
+                continue;
+              }
+              // A dead read-only builtin query has no observable effect.
+              // Omit it and drop any speculative intrinsic/alloc use recorded
+              // while previewing it.
+              RestorePreviewState();
+              continue;
+            }
+            // Not a dead builtin escape; discard any speculative state from
+            // the failed preview and let the remaining formatters run.
+            RestorePreviewState();
           }
           if (std::optional<std::vector<Statement>> Returns =
                   formatMultiWordReturn(*Call)) {

@@ -2881,18 +2881,17 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Asm.Body = "value := shl(128, add(index, 1))";
   } else if (Name == "__evm_alloc") {
     Fn.Name = Name.str();
-    // Real EVM linear-memory allocator: reserve size bytes from slot 0x40 and
-    // advance the pointer by the 32-byte padded extent.
+    // Real EVM linear-memory allocator: reserve the exact requested size from
+    // slot 0x40.  MemoryBufferAnalysis already wrote the exact NewPtr - Base
+    // increment back to 0x40, so do not round up again here.
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "ptr", "", false});
-    Asm.Body = "ptr := mload(0x40) let padded := and(add(size, 31), not(31)) "
-               "mstore(0x40, add(ptr, padded))";
+    Asm.Body = "ptr := mload(0x40) mstore(0x40, add(ptr, size))";
   } else if (Name == "__evm_finalize_alloc") {
     Fn.Name = Name.str();
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "base", "", false});
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "size", "", false});
-    Asm.Body = "let padded := and(add(size, 31), not(31)) "
-               "let next := add(base, padded) "
+    Asm.Body = "let next := add(base, size) "
                "if gt(next, mload(0x40)) { mstore(0x40, next) }";
   } else if (Name == "__evm_sstore") {
     Fn.Name = Name.str();
@@ -5004,7 +5003,8 @@ Contract Reader::readContract(const llvm::Module &M,
     // A nonpayable guard on some sibling function must not turn the fallback
     // itself payable; the fallback still becomes payable through the direct
     // callvalue evidence when its source really reads msg.value.
-    if (Entry.getName().starts_with("public_fallback")) {
+    if (Entry.getName() == "public_fallback" ||
+        Entry.getName().starts_with("public_fallback_")) {
       return false;
     }
     const bool SelfNonpayable =
@@ -5096,10 +5096,19 @@ Contract Reader::readContract(const llvm::Module &M,
     }
   }
 
+  bool AddedFallback = false;
   for (const llvm::Function *F : PublicFunctions) {
-    Result.Functions.push_back(readFunction(*F, &StorageSlots, &EventParamTypes,
-                                            HT, &Helpers,
-                                            HasSiblingNonpayable(*F)));
+    Function Fn = readFunction(*F, &StorageSlots, &EventParamTypes, HT,
+                               &Helpers, HasSiblingNonpayable(*F));
+    if (Fn.Kind == FunctionKind::Fallback) {
+      if (!AddedFallback) {
+        AddedFallback = true;
+      } else {
+        Fn.Kind = FunctionKind::Function;
+        Fn.Visibility = "public";
+      }
+    }
+    Result.Functions.push_back(std::move(Fn));
   }
   std::set<std::string> UsedNames;
   for (const Function &Fn : Result.Functions) {
@@ -5116,26 +5125,42 @@ Contract Reader::readContract(const llvm::Module &M,
         &StorageSlots, &EventParamTypes, &Helpers,
         HasSiblingNonpayable(*Info->F)));
   }
-  bool AddedFallback = false;
   if (PrimaryOutlinedFallback != nullptr) {
-    const bool FallbackDispatcherNonpayable =
-        PrimaryOutlinedFallback->Dispatcher != nullptr &&
-        hasTruthyFunctionMetadata(*PrimaryOutlinedFallback->Dispatcher,
-                                  "notdec.solidity.nonpayable");
-    Function RenderedFallback = readOutlinedFunction(
-        *PrimaryOutlinedFallback->F, OutlinedEntryMode::Fallback, "fallback",
-        PrimaryOutlinedFallback->ExtraArgs, &StorageSlots, &EventParamTypes,
-        &Helpers, /*HasSiblingNonpayable=*/false, FallbackDispatcherNonpayable);
-    if (FallbackDispatcherNonpayable) {
-      RenderedFallback.StateMutability = "";
+    if (!AddedFallback) {
+      const bool FallbackDispatcherNonpayable =
+          PrimaryOutlinedFallback->Dispatcher != nullptr &&
+          hasTruthyFunctionMetadata(*PrimaryOutlinedFallback->Dispatcher,
+                                    "notdec.solidity.nonpayable");
+      Function RenderedFallback = readOutlinedFunction(
+          *PrimaryOutlinedFallback->F, OutlinedEntryMode::Fallback, "fallback",
+          PrimaryOutlinedFallback->ExtraArgs, &StorageSlots, &EventParamTypes,
+          &Helpers, /*HasSiblingNonpayable=*/false,
+          FallbackDispatcherNonpayable);
+      if (FallbackDispatcherNonpayable) {
+        RenderedFallback.StateMutability = "";
+      }
+      Result.Functions.push_back(std::move(RenderedFallback));
+      AddedFallback = true;
+    } else {
+      std::string Name =
+          uniqueFunctionName("private__selector_outlined_body", UsedNames);
+      Result.Functions.push_back(readOutlinedFunction(
+          *PrimaryOutlinedFallback->F, OutlinedEntryMode::InternalHelper, Name,
+          {}, &StorageSlots, &EventParamTypes, &Helpers));
     }
-    Result.Functions.push_back(std::move(RenderedFallback));
-    AddedFallback = true;
   } else if (SelectorOnlyFallback != nullptr) {
-    Result.Functions.push_back(readOutlinedFunction(
-        *SelectorOnlyFallback, OutlinedEntryMode::Fallback, "fallback", {},
-        &StorageSlots, &EventParamTypes, &Helpers));
-    AddedFallback = true;
+    if (!AddedFallback) {
+      Result.Functions.push_back(readOutlinedFunction(
+          *SelectorOnlyFallback, OutlinedEntryMode::Fallback, "fallback", {},
+          &StorageSlots, &EventParamTypes, &Helpers));
+      AddedFallback = true;
+    } else {
+      std::string Name =
+          uniqueFunctionName("private__selector_outlined_body", UsedNames);
+      Result.Functions.push_back(readOutlinedFunction(
+          *SelectorOnlyFallback, OutlinedEntryMode::InternalHelper, Name, {},
+          &StorageSlots, &EventParamTypes, &Helpers));
+    }
   }
   for (std::size_t I = 1; I < FallbackOutlines.size(); ++I) {
     std::string Name =
@@ -5184,8 +5209,10 @@ Contract Reader::readContract(const llvm::Module &M,
   if (!AddedFallback && PublicFunctions.empty() &&
       EmptyPayableFallback != nullptr && !MultipleEmptyPayableFallbacks) {
     Function Fallback;
+    Fallback.Kind = FunctionKind::Fallback;
     Fallback.Name = "fallback";
-    Fallback.Visibility = "public payable";
+    Fallback.Visibility = "external";
+    Fallback.StateMutability = "payable";
     Fallback.Body = Block{};
     Result.Functions.push_back(std::move(Fallback));
   }
@@ -5498,6 +5525,16 @@ Function Reader::readFunction(const llvm::Function &F,
   const bool IsPayable = functionIsPayable(F, HasSiblingNonpayable);
   if (IsPayable) {
     Result.StateMutability = "payable";
+  }
+  if ((F.getName() == "public_fallback" ||
+       F.getName().starts_with("public_fallback_")) &&
+      Result.Name == "fallback" &&
+      Result.Parameters.empty() && Result.Returns.empty()) {
+    // evm2llvm's public_fallback___* is Solidity's fallback entry, not an
+    // ordinary ABI function with the 0x552079dc selector.
+    Result.Kind = FunctionKind::Fallback;
+    Result.Name = "fallback";
+    Result.Visibility = "external";
   }
   std::vector<std::string> ReturnTypes;
   ReturnTypes.reserve(Result.Returns.size());
