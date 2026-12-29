@@ -145,29 +145,198 @@ ExprPtr wordCastAddressExpr(ExprPtr Expr) {
 }
 
 
-// ABI returns are declared from the recovered return words; everything except a
-// single bool word is uint256.  A bool-valued expression therefore has to be
-// lowered to 0/1 before it can be returned as a word.
-ExprPtr wordReturnExpr(ExprPtr Expr, const llvm::Value &Stored) {
-  Expr = wordCastAddressExpr(std::move(Expr));
-  if (isBoolReturnType()) {
-    // An unresolved word prints as an integer placeholder, which Solidity
-    // rejects as a bool return.  Comparing it with zero keeps the placeholder
-    // (and its debug name) while making the expression bool-typed.
-    if (isUnresolvedExpr(Expr)) {
-      return makeBinaryExpr(std::move(Expr), "!=",
-                            makeExpr(LiteralExpr{"0", ""}), 3);
+bool isAddressStorageIdentifierExpr(const ExprPtr &Expr) {
+  const auto *Id =
+      Expr == nullptr ? nullptr : std::get_if<IdentifierExpr>(&Expr->Node);
+  if (Id == nullptr) {
+    return false;
+  }
+  for (const auto &Entry : storageSlotLayouts()) {
+    const StorageSlotLayout &Layout = Entry.second;
+    if (!Layout.Active) {
+      continue;
+    }
+    if (!Layout.Split) {
+      if (Layout.SingleName == Id->Name && Layout.SingleType == "address") {
+        return true;
+      }
+    } else {
+      for (const StorageFieldLayout &Field : Layout.Fields) {
+        if (Field.Name == Id->Name && Field.Type == "address") {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool isAddressValuedForReturn(const ExprPtr &Expr) {
+  return isAddressValuedExpr(Expr) || isAddressStorageIdentifierExpr(Expr);
+}
+
+bool isSingleArgCallExprNamed(const ExprPtr &Expr, llvm::StringRef Name,
+                              ExprPtr *ArgOut = nullptr) {
+  const auto *Call =
+      Expr == nullptr ? nullptr : std::get_if<CallExpr>(&Expr->Node);
+  if (Call == nullptr || Call->Callee == nullptr ||
+      Call->Arguments.size() != 1) {
+    return false;
+  }
+  const auto *Callee =
+      std::get_if<IdentifierExpr>(&Call->Callee->Node);
+  if (Callee == nullptr || Callee->Name != Name) {
+    return false;
+  }
+  if (ArgOut != nullptr) {
+    *ArgOut = Call->Arguments.front();
+  }
+  return true;
+}
+
+// Address returns need an address-typed expression.  Keep already-address-
+// valued values (msg.sender, address parameters/storage, tx.origin, ...)
+// unwrapped, unwrap the uint256(uint160(x)) shape produced for address
+// storage reads, and otherwise safely narrow the recovered word through
+// uint160.  Constant zero prints as address(0).
+ExprPtr makeAddressReturnExpr(ExprPtr Expr) {
+  auto Address0 = []() {
+    return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
+                             {makeExpr(LiteralExpr{"0", ""})}, {}});
+  };
+  if (Expr == nullptr) {
+    return Address0();
+  }
+  if (const auto *Literal = std::get_if<LiteralExpr>(&Expr->Node)) {
+    if (Literal->Text == "0") {
+      return Address0();
+    }
+    return makeExpr(CallExpr{
+        makeExpr(IdentifierExpr{"address"}),
+        {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
+                           {std::move(Expr)}, {}})},
+        {}});
+  }
+  if (const auto *Cond = std::get_if<ConditionalExpr>(&Expr->Node)) {
+    ConditionalExpr New = *Cond;
+    New.TrueValue = makeAddressReturnExpr(std::move(New.TrueValue));
+    New.FalseValue = makeAddressReturnExpr(std::move(New.FalseValue));
+    return makeExpr(std::move(New));
+  }
+  if (isAddressValuedForReturn(Expr)) {
+    if (isAddressPayableValuedExpr(Expr)) {
+      return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
+                               {std::move(Expr)}, {}});
     }
     return Expr;
   }
+  if (isSingleArgCallExprNamed(Expr, "address")) {
+    return Expr;
+  }
+  ExprPtr Inner;
+  if (isSingleArgCallExprNamed(Expr, "uint160", &Inner)) {
+    if (isAddressValuedForReturn(Inner)) {
+      if (isAddressPayableValuedExpr(Inner)) {
+        return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
+                                 {std::move(Inner)}, {}});
+      }
+      return Inner;
+    }
+    return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
+                             {std::move(Expr)}, {}});
+  }
+  if (isSingleArgCallExprNamed(Expr, "uint256", &Inner)) {
+    ExprPtr InnerArg;
+    if (isSingleArgCallExprNamed(Inner, "uint160", &InnerArg)) {
+      if (isAddressValuedForReturn(InnerArg)) {
+        if (isAddressPayableValuedExpr(InnerArg)) {
+          return makeExpr(CallExpr{makeExpr(IdentifierExpr{"address"}),
+                                   {std::move(InnerArg)}, {}});
+        }
+        return InnerArg;
+      }
+      return makeExpr(CallExpr{
+          makeExpr(IdentifierExpr{"address"}),
+          {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
+                             {std::move(InnerArg)}, {}})},
+          {}});
+    }
+  }
+  return makeExpr(CallExpr{
+      makeExpr(IdentifierExpr{"address"}),
+      {makeExpr(CallExpr{makeExpr(IdentifierExpr{"uint160"}),
+                         {std::move(Expr)}, {}})},
+      {}});
+}
+
+ExprPtr makeBoolReturnExpr(ExprPtr Expr, const llvm::Value &Stored) {
+  if (std::optional<llvm::APInt> C = constantIntValue(&Stored)) {
+    if (C->isZero()) {
+      return makeExpr(LiteralExpr{"false", ""});
+    }
+    if (C->isOne()) {
+      return makeExpr(LiteralExpr{"true", ""});
+    }
+  }
+  if (Expr != nullptr) {
+    if (const auto *Literal = std::get_if<LiteralExpr>(&Expr->Node)) {
+      if (Literal->Text == "0") {
+        return makeExpr(LiteralExpr{"false", ""});
+      }
+      if (Literal->Text == "1") {
+        return makeExpr(LiteralExpr{"true", ""});
+      }
+      if (Literal->Text == "false" || Literal->Text == "true") {
+        return Expr;
+      }
+    }
+  }
+  if (isUnresolvedExpr(Expr)) {
+    // An unresolved word prints as an integer placeholder, which Solidity
+    // rejects as a bool return.  Comparing it with zero keeps the placeholder
+    // (and its debug name) while making the expression bool-typed.
+    return makeBinaryExpr(std::move(Expr), "!=",
+                          makeExpr(LiteralExpr{"0", ""}), 3);
+  }
+  if (isBoolValuedExpr(Expr)) {
+    return Expr;
+  }
+  if (const auto *Cond =
+          Expr == nullptr ? nullptr : std::get_if<ConditionalExpr>(&Expr->Node)) {
+    ConditionalExpr New = *Cond;
+    New.TrueValue = makeBoolReturnExpr(std::move(New.TrueValue), Stored);
+    New.FalseValue = makeBoolReturnExpr(std::move(New.FalseValue), Stored);
+    return makeExpr(std::move(New));
+  }
+  return makeBinaryExpr(std::move(Expr), "!=",
+                        makeExpr(LiteralExpr{"0", ""}), 3);
+}
+
+// ABI returns are declared per recovered slot (address, bool, intN or
+// uint256).  Render each slot value so the returned expression matches its
+// declared Solidity type.
+ExprPtr wordReturnExpr(ExprPtr Expr, const llvm::Value &Stored,
+                       unsigned SlotIndex) {
+  const std::vector<std::string> *ReturnTypes =
+      currentContext().ReturnTypes;
+  const std::string SlotType =
+      (ReturnTypes != nullptr && SlotIndex < ReturnTypes->size())
+          ? (*ReturnTypes)[SlotIndex]
+          : std::string("uint256");
+  if (SlotType == "address") {
+    return makeAddressReturnExpr(std::move(Expr));
+  }
+  if (SlotType == "bool") {
+    return makeBoolReturnExpr(std::move(Expr), Stored);
+  }
+  Expr = wordCastAddressExpr(std::move(Expr));
   if (Stored.getType()->isIntegerTy(1) || isBoolValuedExpr(Expr)) {
     return makeExpr(ConditionalExpr{std::move(Expr),
                                     makeExpr(LiteralExpr{"1", ""}),
                                     makeExpr(LiteralExpr{"0", ""})});
   }
   const bool SignedReturn =
-      currentContext().ReturnTypes != nullptr && currentContext().ReturnTypes->size() == 1 &&
-      signedIntegerTypeWidth(currentContext().ReturnTypes->front()).has_value();
+      signedIntegerTypeWidth(SlotType).has_value();
   if (!SignedReturn && isSignedIntegerExpr(Expr)) {
     return wordOperandExpr(std::move(Expr), Stored, /*AllowSigned=*/false);
   }

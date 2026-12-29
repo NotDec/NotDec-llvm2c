@@ -167,7 +167,8 @@ formatSingleWordReturn(const llvm::CallBase &Call,
       if (ConsumedStores != nullptr && MatchStore != nullptr) {
         ConsumedStores->insert(MatchStore);
       }
-      return makeStmt(ReturnStatement{wordReturnExpr(valueExpr(*Stored), *Stored)});
+      return makeStmt(ReturnStatement{
+          wordReturnExpr(valueExpr(*Stored), *Stored, 0)});
     }
     return std::nullopt;
   }
@@ -192,7 +193,7 @@ formatSingleWordReturn(const llvm::CallBase &Call,
     }
     return makeStmt(ReturnStatement{
         wordReturnExpr(valueExpr(*Store->getValueOperand()),
-                       *Store->getValueOperand())});
+                       *Store->getValueOperand(), 0)});
   }
 
   return std::nullopt;
@@ -308,8 +309,9 @@ formatMultiWordReturn(const llvm::CallBase &Call,
   const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
   auto SavedIntrinsicUses = currentContext().IntrinsicUses;
   auto SavedAllocState = saveAllocLocalState();
-  for (const llvm::Value *Value : Stored) {
-    Values.push_back(wordReturnExpr(valueExpr(*Value), *Value));
+  for (unsigned I = 0; I < Count; ++I) {
+    const llvm::Value *Value = Stored[I];
+    Values.push_back(wordReturnExpr(valueExpr(*Value), *Value, I));
   }
   if (Count <= 4) {
     if (ConsumedStores != nullptr) {

@@ -1768,40 +1768,6 @@ std::optional<std::string> signedReturnTypeForWord(const llvm::Value *V) {
   return "int" + std::to_string((ByteIndex->getZExtValue() + 1) * 8);
 }
 
-const llvm::Value *ptrToIntSource(const llvm::Value *V) {
-  if (const auto *Inst = llvm::dyn_cast_or_null<llvm::PtrToIntInst>(V)) {
-    return Inst->getOperand(0);
-  }
-  if (const auto *Expr = llvm::dyn_cast_or_null<llvm::ConstantExpr>(V);
-      Expr != nullptr && Expr->getOpcode() == llvm::Instruction::PtrToInt &&
-      Expr->getNumOperands() == 1) {
-    return Expr->getOperand(0);
-  }
-  return nullptr;
-}
-
-// MemoryBufferAnalysis rewrites dynamic one-word ABI returns to calloc-backed
-// pointers.  In that shape the evm_return offset is an SSA value, so the stored
-// return word has to be found by following the returned pointer instead of a
-// constant offset.
-const llvm::Value *findAllocatedSingleWordReturnValue(
-    const llvm::CallBase &Call) {
-  const llvm::Value *StorePointer = ptrToIntSource(Call.getArgOperand(1));
-  if (StorePointer == nullptr) {
-    return nullptr;
-  }
-  for (auto It = llvm::BasicBlock::const_iterator(&Call), Begin =
-                                                      Call.getParent()->begin();
-       It != Begin;) {
-    --It;
-    const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&*It);
-    if (Store != nullptr && Store->getPointerOperand() == StorePointer) {
-      return Store->getValueOperand();
-    }
-  }
-  return nullptr;
-}
-
 const llvm::Value *findStoredReturnValue(const llvm::CallBase &Call,
                                          const llvm::APInt &ReturnOffset) {
   for (auto It = llvm::BasicBlock::const_iterator(&Call), Begin =
@@ -1819,78 +1785,6 @@ const llvm::Value *findStoredReturnValue(const llvm::CallBase &Call,
     }
   }
   return nullptr;
-}
-
-bool returnsSingleBoolWord(const llvm::Function &F) {
-  bool SawReturn = false;
-  for (const llvm::BasicBlock &BB : F) {
-    for (const llvm::Instruction &I : BB) {
-      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
-      if (Call == nullptr) {
-        continue;
-      }
-      const llvm::Function *Callee = Call->getCalledFunction();
-      if (Callee == nullptr || Callee->getName() != "evm_return" ||
-          Call->arg_size() < 3) {
-        continue;
-      }
-      std::optional<llvm::APInt> ReturnOffset =
-          constantIntValue(Call->getArgOperand(1));
-      std::optional<llvm::APInt> ReturnLength =
-          constantIntValue(Call->getArgOperand(2));
-      if (!ReturnLength.has_value() || *ReturnLength != 32) {
-        return false;
-      }
-
-      // A Solidity bool is ABI-encoded as one 32-byte word whose value is
-      // produced from an i1 comparison result.
-      const llvm::Value *Stored =
-          ReturnOffset.has_value()
-              ? findStoredReturnValue(*Call, *ReturnOffset)
-              : findAllocatedSingleWordReturnValue(*Call);
-      if (!isAbiBoolWord(Stored)) {
-        return false;
-      }
-      SawReturn = true;
-    }
-  }
-  return SawReturn;
-}
-
-std::optional<std::string> singleSignedReturnType(const llvm::Function &F) {
-  std::optional<std::string> SignedType;
-  for (const llvm::BasicBlock &BB : F) {
-    for (const llvm::Instruction &I : BB) {
-      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
-      if (Call == nullptr) {
-        continue;
-      }
-      const llvm::Function *Callee = Call->getCalledFunction();
-      if (Callee == nullptr || Callee->getName() != "evm_return" ||
-          Call->arg_size() < 3) {
-        continue;
-      }
-      std::optional<llvm::APInt> ReturnOffset =
-          constantIntValue(Call->getArgOperand(1));
-      std::optional<llvm::APInt> ReturnLength =
-          constantIntValue(Call->getArgOperand(2));
-      if (!ReturnOffset.has_value() || !ReturnLength.has_value() ||
-          *ReturnLength != 32) {
-        return std::nullopt;
-      }
-
-      const llvm::Value *Stored = findStoredReturnValue(*Call, *ReturnOffset);
-      std::optional<std::string> CurrentType = signedReturnTypeForWord(Stored);
-      if (!CurrentType.has_value()) {
-        return std::nullopt;
-      }
-      if (SignedType.has_value() && *SignedType != *CurrentType) {
-        return std::nullopt;
-      }
-      SignedType = *CurrentType;
-    }
-  }
-  return SignedType;
 }
 
 std::optional<std::string>
@@ -4355,6 +4249,633 @@ bool fullWordLoadMaskedToLowBitsForBool(const llvm::CallBase &Load,
   return SawBoolUse;
 }
 
+// ---------------------------------------------------------------------------
+// WP-G2c: per-slot Solidity return type inference.
+//
+// A return slot is typed from the IR values that are stored into that slot
+// on every static `evm_return` path.  The inference is intentionally pure
+// dataflow: it recognizes address values from environment calls, address
+// parameters, address storage loads, exact 160-bit masking (and exact
+// shift-then-mask extraction), plus select/PHI merges whose inputs all agree.
+// Boolean slots are inferred from i1/zext-i1/and-1/bool storage or bool ABI
+// parameters.  Constant 0/1 alone is never enough evidence to retype a slot,
+// so `return 0` / `return 1` stay uint256.
+// ---------------------------------------------------------------------------
+
+thread_local std::map<std::uint64_t, std::string> CurrentSlotTypes;
+
+std::optional<std::string>
+parameterTypeForIrValue(const llvm::Value *V, const llvm::Function &Fn,
+                        const ParameterTypeMap *ParameterTypes,
+                        const std::vector<std::string> *ArgumentNames) {
+  constexpr unsigned kRuntimeArgs = 4;
+  auto LookupName =
+      [&](const std::string &Name) -> std::optional<std::string> {
+    if (ParameterTypes == nullptr) {
+      return std::nullopt;
+    }
+    auto It = ParameterTypes->find(Name);
+    if (It == ParameterTypes->end()) {
+      return std::nullopt;
+    }
+    return It->second;
+  };
+  auto LookupIndex = [&](unsigned Index) -> std::optional<std::string> {
+    const unsigned NameIndex = kRuntimeArgs + Index;
+    if (ArgumentNames != nullptr && NameIndex < ArgumentNames->size()) {
+      const std::string &Name = (*ArgumentNames)[NameIndex];
+      if (!Name.empty()) {
+        if (std::optional<std::string> T = LookupName(Name)) {
+          return T;
+        }
+      }
+    }
+    const std::vector<std::string> AbiTypes = abiParamTypesForFunction(Fn);
+    if (Index < AbiTypes.size()) {
+      return AbiTypes[Index];
+    }
+    return std::nullopt;
+  };
+  if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(V)) {
+    if (Arg->getParent() == &Fn && Arg->getArgNo() >= kRuntimeArgs) {
+      return LookupIndex(Arg->getArgNo() - kRuntimeArgs);
+    }
+    if (Arg->hasName()) {
+      return LookupName(Arg->getName().str());
+    }
+    return std::nullopt;
+  }
+  if (const auto *Inst = llvm::dyn_cast<llvm::Instruction>(V)) {
+    if (std::optional<unsigned> Index = calldataIndexOf(*Inst)) {
+      return LookupIndex(*Index);
+    }
+    if (std::optional<std::string> Text = BodyBuilder::getStringMetadata(
+            *Inst, "notdec.evm.calldata.arg_index")) {
+      if (std::optional<unsigned> Index =
+              detail::parseUnsignedDecimal(*Text)) {
+        return LookupIndex(*Index);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string>
+mappingValueSolidityType(llvm::StringRef Type) {
+  Type = Type.trim();
+  if (!Type.consume_front("mapping")) {
+    return std::nullopt;
+  }
+  Type = Type.trim();
+  if (!Type.consume_front("(") || !Type.ends_with(")")) {
+    return std::nullopt;
+  }
+  Type = Type.drop_back(1);
+  unsigned Depth = 0;
+  std::size_t Arrow = llvm::StringRef::npos;
+  for (std::size_t I = 0; I + 1 < Type.size(); ++I) {
+    const char C = Type[I];
+    if (C == '(' || C == '[') {
+      ++Depth;
+    } else if ((C == ')' || C == ']') && Depth > 0) {
+      --Depth;
+    }
+    if (Depth == 0 && C == '=' && Type[I + 1] == '>') {
+      Arrow = I;
+      break;
+    }
+  }
+  if (Arrow == llvm::StringRef::npos) {
+    return std::nullopt;
+  }
+  llvm::StringRef Value = Type.slice(Arrow + 2, Type.size()).trim();
+  if (Value.empty()) {
+    return std::nullopt;
+  }
+  return Value.str();
+}
+
+std::optional<std::string>
+arrayElementSolidityType(llvm::StringRef Type) {
+  Type = Type.trim();
+  if (!Type.ends_with("]")) {
+    return std::nullopt;
+  }
+  std::size_t Open = Type.rfind('[');
+  if (Open == llvm::StringRef::npos) {
+    return std::nullopt;
+  }
+  return Type.take_front(Open).trim().str();
+}
+
+std::optional<std::string> storageSlotSolidityType(std::uint64_t Slot) {
+  if (const detail::StorageSlotLayout *Layout =
+          detail::storageSlotLayoutFor(Slot)) {
+    if (Layout->Active && !Layout->Split) {
+      return Layout->SingleType;
+    }
+  }
+  auto It = CurrentSlotTypes.find(Slot);
+  if (It != CurrentSlotTypes.end()) {
+    return It->second;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string>
+storageRefSolidityType(const llvm::Value *V, unsigned Depth = 0) {
+  if (V == nullptr || Depth > 16) {
+    return std::nullopt;
+  }
+  if (std::optional<std::uint64_t> Slot = directSlotRef(V)) {
+    return storageSlotSolidityType(*Slot);
+  }
+  const auto *Call = llvm::dyn_cast<llvm::CallBase>(V);
+  if (Call == nullptr) {
+    return std::nullopt;
+  }
+  llvm::StringRef Name = callNameOf(*Call);
+  if (Name == "evm.storage.slot" && Call->arg_size() >= 1) {
+    return storageRefSolidityType(Call->getArgOperand(0), Depth + 1);
+  }
+  if (Name == "evm.storage.map.value" && Call->arg_size() >= 1) {
+    std::optional<std::string> Base =
+        storageRefSolidityType(Call->getArgOperand(0), Depth + 1);
+    if (!Base.has_value()) {
+      return std::nullopt;
+    }
+    return mappingValueSolidityType(*Base);
+  }
+  if ((Name == "evm.storage.dynamic_array.elem" ||
+       Name == "evm.storage.static_array.elem") &&
+      Call->arg_size() >= 1) {
+    std::optional<std::string> Base =
+        storageRefSolidityType(Call->getArgOperand(0), Depth + 1);
+    if (!Base.has_value()) {
+      return std::nullopt;
+    }
+    return arrayElementSolidityType(*Base);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string>
+storageLoadValueSolidityType(const llvm::Value *V) {
+  const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(V);
+  if (Call == nullptr || Call->arg_size() < 1) {
+    return std::nullopt;
+  }
+  llvm::StringRef Name = callNameOf(*Call);
+  if (Name == "evm_sload" || Name == "evm.storage.load" ||
+      Name == "evm.storage.field") {
+    return storageRefSolidityType(Call->getArgOperand(0));
+  }
+  if (Name == "evm.storage.packed.load" ||
+      Name == "evm.storage.packed.store") {
+    if (std::optional<std::uint64_t> Slot =
+            directSlotRef(Call->getArgOperand(0))) {
+      if (const detail::StorageSlotLayout *Layout =
+              detail::storageSlotLayoutFor(*Slot);
+          Layout != nullptr && Layout->Active) {
+        if (!Layout->Split) {
+          return Layout->SingleType;
+        }
+        if (std::optional<detail::PackedBitRange> Range =
+                detail::parsePackedBitRange(*Call)) {
+          for (const detail::StorageFieldLayout &Field : Layout->Fields) {
+            if (Field.Offset == Range->Offset &&
+                Field.Width == Range->Width) {
+              return Field.Type;
+            }
+          }
+        }
+      }
+    }
+    return storageRefSolidityType(Call->getArgOperand(0));
+  }
+  return std::nullopt;
+}
+
+bool isExact160BitMask(const llvm::Value *V) {
+  std::optional<llvm::APInt> C = detail::evalConstantWord(V);
+  if (!C.has_value() || C->getBitWidth() != 256) {
+    return false;
+  }
+  return *C == llvm::APInt::getLowBitsSet(256, 160);
+}
+
+bool isArithmeticCallName(llvm::StringRef Name) {
+  return Name == "evm_add" || Name == "evm_sub" || Name == "evm_mul" ||
+         Name == "evm_div" || Name == "evm_sdiv" || Name == "evm_mod" ||
+         Name == "evm_smod" || Name == "evm_addmod" ||
+         Name == "evm_mulmod" || Name == "evm_exp";
+}
+
+bool hasArithmeticUse(const llvm::Value *V) {
+  if (V == nullptr) {
+    return false;
+  }
+  for (const llvm::User *User : V->users()) {
+    if (const auto *Bin = llvm::dyn_cast<llvm::BinaryOperator>(User)) {
+      switch (Bin->getOpcode()) {
+      case llvm::Instruction::Add:
+      case llvm::Instruction::Sub:
+      case llvm::Instruction::Mul:
+      case llvm::Instruction::UDiv:
+      case llvm::Instruction::SDiv:
+      case llvm::Instruction::URem:
+      case llvm::Instruction::SRem:
+        return true;
+      default:
+        break;
+      }
+      continue;
+    }
+    if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(User)) {
+      if (isArithmeticCallName(callNameOf(*Call))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// `(1 << shift) & mask160` is a shifted arithmetic result, not a packed
+// address extraction.  Packed address reads are `shr(shift, word) & mask160`;
+// accept those when the shifted word is not itself a constant.
+bool isNonAddressMaskOperand(const llvm::Value *X) {
+  if (X == nullptr) {
+    return true;
+  }
+  if (const auto *Bin = llvm::dyn_cast<llvm::BinaryOperator>(X)) {
+    switch (Bin->getOpcode()) {
+    case llvm::Instruction::Add:
+    case llvm::Instruction::Sub:
+    case llvm::Instruction::Mul:
+    case llvm::Instruction::UDiv:
+    case llvm::Instruction::SDiv:
+    case llvm::Instruction::URem:
+    case llvm::Instruction::SRem:
+    case llvm::Instruction::Shl:
+      return true;
+    case llvm::Instruction::LShr:
+      return detail::evalConstantWord(Bin->getOperand(0)).has_value();
+    case llvm::Instruction::AShr:
+      return true;
+    default:
+      return false;
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(X)) {
+    llvm::StringRef Name = callNameOf(*Call);
+    if (isArithmeticCallName(Name) || Name == "evm_shl" ||
+        Name == "evm_sar") {
+      return true;
+    }
+    if (Name == "evm_shr") {
+      if (Call->arg_size() >= 2) {
+        return detail::evalConstantWord(Call->getArgOperand(1)).has_value();
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+enum class SlotValueEvidence { None, Neutral, Evidence };
+
+SlotValueEvidence combineEvidence(SlotValueEvidence A,
+                                  SlotValueEvidence B) {
+  if (A == SlotValueEvidence::None || B == SlotValueEvidence::None) {
+    return SlotValueEvidence::None;
+  }
+  if (A == SlotValueEvidence::Neutral &&
+      B == SlotValueEvidence::Neutral) {
+    return SlotValueEvidence::Neutral;
+  }
+  return SlotValueEvidence::Evidence;
+}
+
+SlotValueEvidence classifyAddressEvidence(
+    const llvm::Value *V, const llvm::Function &Fn,
+    const ParameterTypeMap *ParameterTypes,
+    const std::vector<std::string> *ArgumentNames, unsigned Depth = 0) {
+  if (V == nullptr || Depth > 16) {
+    return SlotValueEvidence::None;
+  }
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    return CI->getValue().isZero() ? SlotValueEvidence::Neutral
+                                   : SlotValueEvidence::None;
+  }
+  if (std::optional<llvm::APInt> Const = detail::evalConstantWord(V)) {
+    return Const->isZero() ? SlotValueEvidence::Neutral
+                           : SlotValueEvidence::None;
+  }
+  if (llvm::isa<llvm::UndefValue, llvm::PoisonValue>(V)) {
+    return SlotValueEvidence::None;
+  }
+  if (std::optional<std::string> ParamType = parameterTypeForIrValue(
+          V, Fn, ParameterTypes, ArgumentNames)) {
+    if (*ParamType == "address" || *ParamType == "address payable") {
+      return SlotValueEvidence::Evidence;
+    }
+  }
+  if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(V)) {
+    (void)Arg;
+    return SlotValueEvidence::None;
+  }
+  if (llvm::isa<llvm::SelectInst>(V) == false &&
+      llvm::isa<llvm::Instruction>(V) == false) {
+    return SlotValueEvidence::None;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    llvm::StringRef Name = callNameOf(*Call);
+    if (Name == "evm_caller" || Name == "evm_address" ||
+        Name == "evm_origin" || Name == "evm_coinbase") {
+      return SlotValueEvidence::Evidence;
+    }
+    if (Name == "evm.storage.packed.load") {
+      if (std::optional<detail::PackedBitRange> Range =
+              detail::parsePackedBitRange(*Call)) {
+        if (Range->Offset == 0 && Range->Width == 160 &&
+            !hasArithmeticUse(V)) {
+          return SlotValueEvidence::Evidence;
+        }
+      }
+    }
+  }
+  if (std::optional<std::string> StorageType =
+          storageLoadValueSolidityType(V)) {
+    if (*StorageType == "address" || *StorageType == "address payable") {
+      return SlotValueEvidence::Evidence;
+    }
+  }
+  const llvm::Value *A = nullptr;
+  const llvm::Value *B = nullptr;
+  if (getBitwiseOperands(V, llvm::Instruction::And, "evm_and", A, B)) {
+    const bool AMask = isExact160BitMask(A);
+    const bool BMask = isExact160BitMask(B);
+    if (AMask || BMask) {
+      const llvm::Value *X = AMask ? B : A;
+      if (hasArithmeticUse(V) || isNonAddressMaskOperand(X)) {
+        return SlotValueEvidence::None;
+      }
+      if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(X)) {
+        return CI->getValue().isZero() ? SlotValueEvidence::Neutral
+                                       : SlotValueEvidence::Evidence;
+      }
+      return SlotValueEvidence::Evidence;
+    }
+    return SlotValueEvidence::None;
+  }
+  if (const auto *Select = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    return combineEvidence(
+        classifyAddressEvidence(Select->getTrueValue(), Fn, ParameterTypes,
+                                ArgumentNames, Depth + 1),
+        classifyAddressEvidence(Select->getFalseValue(), Fn, ParameterTypes,
+                                ArgumentNames, Depth + 1));
+  }
+  if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    bool SawIncoming = false;
+    SlotValueEvidence Acc = SlotValueEvidence::Neutral;
+    for (const llvm::Value *Incoming : Phi->incoming_values()) {
+      if (Incoming == V) {
+        continue;
+      }
+      SawIncoming = true;
+      Acc = combineEvidence(
+          Acc, classifyAddressEvidence(Incoming, Fn, ParameterTypes,
+                                       ArgumentNames, Depth + 1));
+      if (Acc == SlotValueEvidence::None) {
+        return Acc;
+      }
+    }
+    return SawIncoming ? Acc : SlotValueEvidence::None;
+  }
+  if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(V)) {
+    return classifyAddressEvidence(Freeze->getOperand(0), Fn, ParameterTypes,
+                                   ArgumentNames, Depth + 1);
+  }
+  return SlotValueEvidence::None;
+}
+
+SlotValueEvidence classifyBoolEvidence(
+    const llvm::Value *V, const llvm::Function &Fn,
+    const ParameterTypeMap *ParameterTypes,
+    const std::vector<std::string> *ArgumentNames, unsigned Depth = 0) {
+  if (V == nullptr || Depth > 16) {
+    return SlotValueEvidence::None;
+  }
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    if (CI->getValue().isZero() || CI->getValue().isOne()) {
+      return SlotValueEvidence::Neutral;
+    }
+    return SlotValueEvidence::None;
+  }
+  if (std::optional<llvm::APInt> Const = detail::evalConstantWord(V)) {
+    if (Const->isZero() || Const->isOne()) {
+      return SlotValueEvidence::Neutral;
+    }
+    return SlotValueEvidence::None;
+  }
+  if (V->getType()->isIntegerTy(1)) {
+    return SlotValueEvidence::Evidence;
+  }
+  if (llvm::isa<llvm::UndefValue, llvm::PoisonValue>(V)) {
+    return SlotValueEvidence::None;
+  }
+  if (std::optional<std::string> ParamType = parameterTypeForIrValue(
+          V, Fn, ParameterTypes, ArgumentNames)) {
+    if (*ParamType == "bool") {
+      return SlotValueEvidence::Evidence;
+    }
+  }
+  if (std::optional<std::string> StorageType =
+          storageLoadValueSolidityType(V)) {
+    if (*StorageType == "bool") {
+      return SlotValueEvidence::Evidence;
+    }
+  }
+  if (const auto *Select = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    return combineEvidence(
+        classifyBoolEvidence(Select->getTrueValue(), Fn, ParameterTypes,
+                             ArgumentNames, Depth + 1),
+        classifyBoolEvidence(Select->getFalseValue(), Fn, ParameterTypes,
+                             ArgumentNames, Depth + 1));
+  }
+  if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    bool SawIncoming = false;
+    SlotValueEvidence Acc = SlotValueEvidence::Neutral;
+    for (const llvm::Value *Incoming : Phi->incoming_values()) {
+      if (Incoming == V) {
+        continue;
+      }
+      SawIncoming = true;
+      Acc = combineEvidence(
+          Acc, classifyBoolEvidence(Incoming, Fn, ParameterTypes,
+                                    ArgumentNames, Depth + 1));
+      if (Acc == SlotValueEvidence::None) {
+        return Acc;
+      }
+    }
+    return SawIncoming ? Acc : SlotValueEvidence::None;
+  }
+  if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(V)) {
+    return classifyBoolEvidence(Freeze->getOperand(0), Fn, ParameterTypes,
+                                ArgumentNames, Depth + 1);
+  }
+  if (isBoolValuedIrValue(V, 0)) {
+    return SlotValueEvidence::Evidence;
+  }
+  return SlotValueEvidence::None;
+}
+
+const llvm::Value *findReturnSlotSource(const llvm::CallBase &Call,
+                                        std::uint64_t SlotByteOffset) {
+  if (Call.arg_size() < 3) {
+    return nullptr;
+  }
+  const llvm::Value *BaseInt = Call.getArgOperand(1);
+  if (std::optional<llvm::APInt> ReturnOffset =
+          constantIntValue(BaseInt)) {
+    if (ReturnOffset->getActiveBits() <= 64) {
+      const llvm::APInt Target =
+          *ReturnOffset + llvm::APInt(ReturnOffset->getBitWidth(),
+                                      SlotByteOffset);
+      if (const llvm::Value *V = findStoredReturnValue(Call, Target)) {
+        return V;
+      }
+    }
+  }
+  const llvm::Value *BasePtr = detail::ptrToIntPointerValue(BaseInt);
+  if (const llvm::Value *V = detail::findReturnBufferStoreBefore(
+          Call, BasePtr, BaseInt, SlotByteOffset, nullptr)) {
+    return V;
+  }
+  if (SlotByteOffset == 0) {
+    if (const llvm::Value *V =
+            detail::findAllocatedSingleWordReturnValue(Call)) {
+      return V;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<Parameter> readReturnsWithContext(
+    const llvm::Function &F, const StorageSlotMap *StorageSlots,
+    const ParameterTypeMap *ParameterTypes,
+    const std::vector<std::string> *ArgumentNames) {
+  std::optional<std::uint64_t> StaticReturnBytes;
+  std::vector<const llvm::CallBase *> ReturnCalls;
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+      if (Call == nullptr) {
+        continue;
+      }
+      const llvm::Function *Callee = Call->getCalledFunction();
+      if (Callee == nullptr || Callee->getName() != "evm_return" ||
+          Call->arg_size() < 3) {
+        continue;
+      }
+      std::optional<std::string> ReturnKind =
+          BodyBuilder::getStringMetadata(I, "notdec.solidity.abi_return");
+      if (ReturnKind.has_value() && *ReturnKind == "returndata_forward") {
+        return {};
+      }
+      const auto *Len =
+          llvm::dyn_cast<llvm::ConstantInt>(Call->getArgOperand(2));
+      if (Len == nullptr || Len->getValue().ugt(UINT64_MAX)) {
+        return {};
+      }
+      std::uint64_t Bytes = Len->getZExtValue();
+      if (Bytes == 0 || Bytes % 32 != 0) {
+        if (ReturnKind.has_value() && *ReturnKind == "dynamic_candidate") {
+          return {};
+        }
+        continue;
+      }
+      if (StaticReturnBytes.has_value() && *StaticReturnBytes != Bytes) {
+        return {};
+      }
+      StaticReturnBytes = Bytes;
+      ReturnCalls.push_back(Call);
+    }
+  }
+  if (!StaticReturnBytes.has_value()) {
+    return {};
+  }
+  (void)StorageSlots;
+  const std::uint64_t Count = *StaticReturnBytes / 32;
+  std::vector<std::string> SlotTypes(Count, "uint256");
+  for (std::uint64_t SlotIdx = 0; SlotIdx < Count; ++SlotIdx) {
+    std::vector<const llvm::Value *> Sources;
+    Sources.reserve(ReturnCalls.size());
+    bool Tracked = !ReturnCalls.empty();
+    for (const llvm::CallBase *Call : ReturnCalls) {
+      const llvm::Value *Source =
+          findReturnSlotSource(*Call, SlotIdx * 32);
+      if (Source == nullptr) {
+        Tracked = false;
+        break;
+      }
+      Sources.push_back(Source);
+    }
+    if (!Tracked) {
+      continue;
+    }
+    bool AllAddressCompatible = true;
+    bool SawAddressEvidence = false;
+    bool AllBoolCompatible = true;
+    bool SawBoolEvidence = false;
+    bool SignedCompatible = true;
+    std::optional<std::string> SignedType;
+    for (const llvm::Value *Source : Sources) {
+      SlotValueEvidence AddressKind = classifyAddressEvidence(
+          Source, F, ParameterTypes, ArgumentNames);
+      if (AddressKind == SlotValueEvidence::None) {
+        AllAddressCompatible = false;
+      } else if (AddressKind == SlotValueEvidence::Evidence) {
+        SawAddressEvidence = true;
+      }
+      SlotValueEvidence BoolKind = classifyBoolEvidence(
+          Source, F, ParameterTypes, ArgumentNames);
+      if (BoolKind == SlotValueEvidence::None) {
+        AllBoolCompatible = false;
+      } else if (BoolKind == SlotValueEvidence::Evidence) {
+        SawBoolEvidence = true;
+      }
+      if (SignedCompatible) {
+        std::optional<std::string> Current =
+            signedReturnTypeForWord(Source);
+        if (!Current.has_value()) {
+          SignedCompatible = false;
+        } else if (SignedType.has_value() && *SignedType != *Current) {
+          SignedCompatible = false;
+        } else {
+          SignedType = *Current;
+        }
+      }
+    }
+    if (AllAddressCompatible && SawAddressEvidence) {
+      SlotTypes[SlotIdx] = "address";
+    } else if (AllBoolCompatible && SawBoolEvidence) {
+      SlotTypes[SlotIdx] = "bool";
+    } else if (SignedCompatible && SignedType.has_value()) {
+      SlotTypes[SlotIdx] = *SignedType;
+    } else {
+      SlotTypes[SlotIdx] = "uint256";
+    }
+  }
+  std::vector<Parameter> Result;
+  Result.reserve(Count);
+  for (std::uint64_t I = 0; I < Count; ++I) {
+    Result.push_back(Parameter{TypeRef{SlotTypes[I]},
+                               "ret" + std::to_string(I)});
+  }
+  return Result;
+}
+
 struct ScalarSlotAccess {
   bool HasEscape = false;
   std::vector<const llvm::CallBase *> Loads;
@@ -4933,6 +5454,31 @@ void recoverScalarStorageTypes(const llvm::Module &M, Contract &Result,
   Result.StateVariables = std::move(NewVariables);
 }
 
+thread_local std::map<std::string, std::string> CurrentStateVariableTypes;
+
+bool isNarrowStateVariableType(llvm::StringRef Type) {
+  if (Type == "bool" || Type == "address") {
+    return true;
+  }
+  if (Type.starts_with("uint")) {
+    Type = Type.drop_front(4);
+  } else if (Type.starts_with("int")) {
+    Type = Type.drop_front(3);
+  } else {
+    return false;
+  }
+  for (char C : Type) {
+    if (C < '0' || C > '9') {
+      return false;
+    }
+  }
+  unsigned Bits = 0;
+  if (Type.empty() || Type.getAsInteger(10, Bits)) {
+    return false;
+  }
+  return Bits >= 8 && Bits <= 248 && Bits % 8 == 0;
+}
+
 void injectNarrowStateVariableTypes(ParameterTypeMap &ParameterTypes) {
   for (const auto &Entry : detail::storageSlotLayouts()) {
     const detail::StorageSlotLayout &Layout = Entry.second;
@@ -4951,6 +5497,9 @@ void injectNarrowStateVariableTypes(ParameterTypeMap &ParameterTypes) {
       }
     }
   }
+  for (const auto &Entry : CurrentStateVariableTypes) {
+    ParameterTypes.emplace(Entry.first, Entry.second);
+  }
 }
 
 } // namespace
@@ -4959,6 +5508,8 @@ Contract Reader::readContract(const llvm::Module &M,
                               const ::notdec::llvm2c::HTypeResult *HT) {
   Contract Result;
   detail::storageSlotLayouts().clear();
+  CurrentSlotTypes.clear();
+  CurrentStateVariableTypes.clear();
   BodyBuilder::clearUsedIntrinsics();
   StorageSlotMap StorageSlots;
   readEvents(M, Result);
@@ -4975,6 +5526,21 @@ Contract Reader::readContract(const llvm::Module &M,
   if (HT != nullptr) {
     readStateVariables(*HT, Result, StorageSlots);
     recoverScalarStorageTypes(M, Result, StorageSlots);
+  }
+  CurrentSlotTypes.clear();
+  for (const auto &Entry : StorageSlots) {
+    const StorageSlotInfo &Info = Entry.second;
+    auto VarIt = std::find_if(
+        Result.StateVariables.begin(), Result.StateVariables.end(),
+        [&](const StateVariable &Var) { return Var.Name == Info.Name; });
+    if (VarIt != Result.StateVariables.end()) {
+      CurrentSlotTypes[Entry.first] = VarIt->Type.Name;
+    }
+  }
+  for (const StateVariable &Var : Result.StateVariables) {
+    if (isNarrowStateVariableType(Var.Type.Name)) {
+      CurrentStateVariableTypes.emplace(Var.Name, Var.Type.Name);
+    }
   }
 
   std::vector<const llvm::Function *> PublicFunctions;
@@ -5567,7 +6133,8 @@ Function Reader::readFunction(const llvm::Function &F,
   injectNarrowStateVariableTypes(ParameterTypes);
 
   Result.Visibility = "public";
-  Result.Returns = readReturns(F);
+  Result.Returns = readReturnsWithContext(F, StorageSlots, &ParameterTypes,
+                                          &ArgumentNames);
   const bool IsPayable = functionIsPayable(F, HasSiblingNonpayable);
   if (IsPayable) {
     Result.StateMutability = "payable";
@@ -5653,7 +6220,8 @@ Function Reader::readOutlinedFunction(
           Parameter{TypeRef{"uint256"}, ParamName, /*DataLocation=*/"", false});
       ParameterTypes.emplace(ParamName, "uint256");
     }
-    Result.Returns = readReturns(F);
+    Result.Returns = readReturnsWithContext(F, StorageSlots, &ParameterTypes,
+                                            &ArgumentNames);
   } else if (Mode == OutlinedEntryMode::Fallback) {
     Result.Kind = FunctionKind::Fallback;
     Result.Visibility = "external";
@@ -5674,7 +6242,8 @@ Function Reader::readOutlinedFunction(
       Result.StateMutability = "payable";
     }
     AssignEntryExtraArgNames();
-    Result.Returns = readReturns(F);
+    Result.Returns = readReturnsWithContext(F, StorageSlots, &ParameterTypes,
+                                            &ArgumentNames);
   }
   const bool BodyIsPayable =
       Mode == OutlinedEntryMode::Fallback
@@ -5910,66 +6479,7 @@ Block Reader::readBody(const llvm::Function &F,
 }
 
 std::vector<Parameter> Reader::readReturns(const llvm::Function &F) {
-  std::optional<std::uint64_t> StaticReturnBytes;
-  for (const llvm::BasicBlock &BB : F) {
-    for (const llvm::Instruction &I : BB) {
-      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
-      if (Call == nullptr) {
-        continue;
-      }
-      const llvm::Function *Callee = Call->getCalledFunction();
-      if (Callee == nullptr || Callee->getName() != "evm_return" ||
-          Call->arg_size() < 3) {
-        continue;
-      }
-      std::optional<std::string> ReturnKind =
-          BodyBuilder::getStringMetadata(I, "notdec.solidity.abi_return");
-      if (ReturnKind.has_value() && *ReturnKind == "returndata_forward") {
-        // Forwarding an external call's returndata cannot be described by a
-        // fixed `returns (uint256, ...)` list.
-        return {};
-      }
-      const auto *Len = llvm::dyn_cast<llvm::ConstantInt>(Call->getArgOperand(2));
-      if (Len == nullptr || Len->getValue().ugt(UINT64_MAX)) {
-        // A non-constant return length conflicts with a static return list.
-        return {};
-      }
-      std::uint64_t Bytes = Len->getZExtValue();
-      if (Bytes == 0 || Bytes % 32 != 0) {
-        if (ReturnKind.has_value() && *ReturnKind == "dynamic_candidate") {
-          return {};
-        }
-        continue;
-      }
-      // HType recovery conservatively tags some fixed-size multi-word buffer
-      // returns as dynamic_candidate.  A constant, 32-byte-aligned byte length
-      // is the actual IR contract and is exactly representable by static
-      // ret0..retN-1 named returns, so keep it (e.g. 0189's 5/9-word returns).
-      if (StaticReturnBytes.has_value() && *StaticReturnBytes != Bytes) {
-        return {};
-      }
-      StaticReturnBytes = Bytes;
-    }
-  }
-
-  std::vector<Parameter> Result;
-  if (!StaticReturnBytes.has_value()) {
-    return Result;
-  }
-  std::uint64_t Count = *StaticReturnBytes / 32;
-  std::string ReturnType = "uint256";
-  if (Count == 1 && returnsSingleBoolWord(F)) {
-    ReturnType = "bool";
-  } else if (Count == 1) {
-    if (std::optional<std::string> SignedType = singleSignedReturnType(F)) {
-      ReturnType = *SignedType;
-    }
-  }
-  for (std::uint64_t I = 0; I < Count; ++I) {
-    Result.push_back(Parameter{TypeRef{ReturnType},
-                               "ret" + std::to_string(I)});
-  }
-  return Result;
+  return readReturnsWithContext(F, nullptr, nullptr, nullptr);
 }
 
 void Reader::applyFunctionNameAndParams(llvm::StringRef IRName,

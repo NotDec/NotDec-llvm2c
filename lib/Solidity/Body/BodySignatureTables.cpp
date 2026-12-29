@@ -409,8 +409,21 @@ std::optional<BodyBuilder::KnownEventSpec> lookupExternalEventSignature(
             }
             return false;
           };
-          if (RawTypes.size() == IndexedCount + *ConstDataWords &&
-              llvm::all_of(RawTypes, isFixedScalarAbiType)) {
+          const bool AllFixedScalar =
+              llvm::all_of(RawTypes, isFixedScalarAbiType);
+          const bool SingleDynamicStringOrBytes =
+              RawTypes.size() == IndexedCount + 1 &&
+              !RawTypes.empty() &&
+              (RawTypes.back() == "string" ||
+               RawTypes.back() == "bytes") &&
+              std::all_of(RawTypes.begin(),
+                          RawTypes.begin() + IndexedCount,
+                          isFixedScalarAbiType) &&
+              *ConstDataWords >= 2;
+          const bool FixedScalarMatch =
+              RawTypes.size() == IndexedCount + *ConstDataWords &&
+              AllFixedScalar;
+          if (FixedScalarMatch || SingleDynamicStringOrBytes) {
             std::vector<KnownEventParam> Params;
             Params.reserve(RawTypes.size());
             for (std::size_t P = 0; P < RawTypes.size(); ++P) {

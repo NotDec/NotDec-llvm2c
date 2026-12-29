@@ -253,7 +253,8 @@ bool isAddressPayableValuedExpr(const ExprPtr &Expr);
 bool isBoolReturnType();
 bool isBoolValuedExpr(const ExprPtr &Expr);
 ExprPtr wordCastAddressExpr(ExprPtr Expr);
-ExprPtr wordReturnExpr(ExprPtr Expr, const llvm::Value &Stored);
+ExprPtr wordReturnExpr(ExprPtr Expr, const llvm::Value &Stored,
+                       unsigned SlotIndex = 0);
 std::optional<std::vector<ExprPtr>>
 multiWordReturnElements(const llvm::Value &V, std::size_t Count,
                         unsigned Depth = 0);
@@ -411,6 +412,16 @@ std::optional<BodyBuilder::KnownEventSpec> lookupExternalEventSignature(
     std::optional<unsigned> ConstDataWords);
 std::optional<BodyBuilder::KnownCustomErrorSpec> lookupKnownCustomErrorTable(
     llvm::StringRef Normalized);
+
+// Decode a constant ABI-encoded single non-indexed string/bytes event payload
+// from the stores feeding an evm_log buffer.  Returns nullopt unless the
+// offset=32 word, the length word and every padded payload word are constant
+// stores relative to the log buffer base.
+std::optional<std::string> decodeConstSingleDynamicEventLiteral(
+    const llvm::Instruction &I,
+    std::optional<unsigned> ExpectedDataWords = std::nullopt,
+    std::vector<const llvm::StoreInst *> *UsedStores = nullptr);
+bool isPrintableUtf8EventString(llvm::StringRef Text);
 
 } // namespace notdec::backend::solidity::detail
 
