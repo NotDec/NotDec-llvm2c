@@ -1539,7 +1539,8 @@ void simplifyLocalScopes(Block &Body) {
 using AllocSlotMap = std::map<std::string, unsigned>;
 
 void rewriteAllocBlock(Block &Body, const AllocSlotMap &Slots,
-                       const std::string &FrameName);
+                       const std::string &FrameName,
+                       const std::set<std::string> &ZeroInitOnDecl);
 
 void rewriteAllocExpr(ExprPtr &Expr, const AllocSlotMap &Slots,
                       const std::string &FrameName) {
@@ -1607,19 +1608,31 @@ void rewriteAllocExpr(ExprPtr &Expr, const AllocSlotMap &Slots,
 }
 
 bool rewriteAllocStmt(Statement &Stmt, const AllocSlotMap &Slots,
-                      const std::string &FrameName) {
+                      const std::string &FrameName,
+                      const std::set<std::string> &ZeroInitOnDecl) {
   if (auto *Decl = std::get_if<VariableDeclarationStatement>(&Stmt.Node)) {
     rewriteAllocExpr(Decl->InitialValue, Slots, FrameName);
     if (Decl->Variables.size() == 1 && Decl->Variables[0].has_value()) {
       auto It = Slots.find(Decl->Variables[0]->Name);
       if (It != Slots.end()) {
         ExprPtr Init = std::move(Decl->InitialValue);
-        if (Init == nullptr) {
-          return false;
-        }
         ExprPtr Target = makeExpr(IndexAccessExpr{
             makeExpr(IdentifierExpr{FrameName}),
             makeExpr(LiteralExpr{std::to_string(It->second), ""})});
+        if (Init == nullptr) {
+          // A declaration without an initializer relies on the local being
+          // zero-initialized every time the declaration executes.  At the
+          // function top the frame array is already zeroed, so dropping the
+          // declaration preserves that.  Inside a loop the declaration can
+          // execute more than once, so explicitly clear the slot to keep the
+          // per-iteration zero-initialization semantics.
+          if (ZeroInitOnDecl.count(Decl->Variables[0]->Name) == 0) {
+            return false;
+          }
+          Stmt = makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
+              std::move(Target), "=", makeExpr(LiteralExpr{"0", ""})})});
+          return true;
+        }
         Stmt = makeStmt(ExpressionStatement{makeExpr(AssignmentExpr{
             std::move(Target), "=", std::move(Init)})});
       }
@@ -1652,47 +1665,50 @@ bool rewriteAllocStmt(Statement &Stmt, const AllocSlotMap &Slots,
         } else if constexpr (std::is_same_v<T, IfStatement>) {
           rewriteAllocExpr(Node.Condition, Slots, FrameName);
           if (Node.Then != nullptr) {
-            rewriteAllocBlock(*Node.Then, Slots, FrameName);
+            rewriteAllocBlock(*Node.Then, Slots, FrameName, ZeroInitOnDecl);
           }
           if (Node.Else != nullptr) {
-            rewriteAllocBlock(*Node.Else, Slots, FrameName);
+            rewriteAllocBlock(*Node.Else, Slots, FrameName, ZeroInitOnDecl);
           }
         } else if constexpr (std::is_same_v<T, ForStatement>) {
-          if (Node.Init != nullptr && !rewriteAllocStmt(*Node.Init, Slots, FrameName)) {
+          if (Node.Init != nullptr &&
+              !rewriteAllocStmt(*Node.Init, Slots, FrameName, ZeroInitOnDecl)) {
             Node.Init.reset();
           }
           rewriteAllocExpr(Node.Condition, Slots, FrameName);
           rewriteAllocExpr(Node.Loop, Slots, FrameName);
-          if (Node.Body != nullptr && !rewriteAllocStmt(*Node.Body, Slots, FrameName)) {
+          if (Node.Body != nullptr &&
+              !rewriteAllocStmt(*Node.Body, Slots, FrameName, ZeroInitOnDecl)) {
             Node.Body.reset();
           }
         } else if constexpr (std::is_same_v<T, WhileStatement>) {
           rewriteAllocExpr(Node.Condition, Slots, FrameName);
           if (Node.Body != nullptr) {
-            rewriteAllocBlock(*Node.Body, Slots, FrameName);
+            rewriteAllocBlock(*Node.Body, Slots, FrameName, ZeroInitOnDecl);
           }
         } else if constexpr (std::is_same_v<T, DoWhileStatement>) {
-          if (Node.Body != nullptr && !rewriteAllocStmt(*Node.Body, Slots, FrameName)) {
+          if (Node.Body != nullptr &&
+              !rewriteAllocStmt(*Node.Body, Slots, FrameName, ZeroInitOnDecl)) {
             Node.Body.reset();
           }
           rewriteAllocExpr(Node.Condition, Slots, FrameName);
         } else if constexpr (std::is_same_v<T, TryStatement>) {
           rewriteAllocExpr(Node.ExternalCall, Slots, FrameName);
           if (Node.Body != nullptr) {
-            rewriteAllocBlock(*Node.Body, Slots, FrameName);
+            rewriteAllocBlock(*Node.Body, Slots, FrameName, ZeroInitOnDecl);
           }
           for (TryCatchClause &Clause : Node.Catches) {
             if (Clause.Body != nullptr) {
-              rewriteAllocBlock(*Clause.Body, Slots, FrameName);
+              rewriteAllocBlock(*Clause.Body, Slots, FrameName, ZeroInitOnDecl);
             }
           }
         } else if constexpr (std::is_same_v<T, UncheckedBlockStatement>) {
           if (Node.Body != nullptr) {
-            rewriteAllocBlock(*Node.Body, Slots, FrameName);
+            rewriteAllocBlock(*Node.Body, Slots, FrameName, ZeroInitOnDecl);
           }
         } else if constexpr (std::is_same_v<T, BlockStatement>) {
           if (Node.Body != nullptr) {
-            rewriteAllocBlock(*Node.Body, Slots, FrameName);
+            rewriteAllocBlock(*Node.Body, Slots, FrameName, ZeroInitOnDecl);
           }
         }
       },
@@ -1701,11 +1717,12 @@ bool rewriteAllocStmt(Statement &Stmt, const AllocSlotMap &Slots,
 }
 
 void rewriteAllocBlock(Block &Body, const AllocSlotMap &Slots,
-                       const std::string &FrameName) {
+                       const std::string &FrameName,
+                       const std::set<std::string> &ZeroInitOnDecl) {
   std::vector<Statement> Out;
   Out.reserve(Body.Statements.size());
   for (Statement &Stmt : Body.Statements) {
-    if (rewriteAllocStmt(Stmt, Slots, FrameName)) {
+    if (rewriteAllocStmt(Stmt, Slots, FrameName, ZeroInitOnDecl)) {
       Out.push_back(std::move(Stmt));
     }
   }
@@ -1809,6 +1826,54 @@ void packAllocLocalsIntoFrame(Block &Body,
   if (PeakOverlap < 3) {
     return;
   }
+  // Packing alloc locals already pays for the frame array pointer's stack
+  // slot.  At very high stack pressure (the function is already near or over
+  // the 16-slot EVM DUP/SWAP limit), also fold single-declaration scalar
+  // `temp_*` locals into the same frame so their individual stack slots are
+  // released without adding another frame pointer slot.  This is deliberately
+  // gated on both an existing packed frame (PeakOverlap >= 3) and high total
+  // stack pressure so ordinary functions keep their original output.
+  std::set<std::string> ZeroInitOnDecl;
+  {
+    std::size_t TotalDeclVars = 0;
+    for (const auto &Entry : State.Decls) {
+      TotalDeclVars += Entry.second.size();
+    }
+    if (TotalDeclVars + ParamCount >= 16) {
+      for (const auto &Entry : State.Decls) {
+        const std::string &Name = Entry.first;
+        if (Name.rfind("temp_", 0) != 0) {
+          continue;
+        }
+        if (Seen.count(Name) != 0) {
+          continue;
+        }
+        if (State.UnsupportedDecls.count(Name) != 0) {
+          continue;
+        }
+        if (Entry.second.size() != 1) {
+          continue;
+        }
+        const BranchScopeNarrowing::LocalDecl &D = Entry.second.front();
+        if (!D.Single || D.Var.Type.Name != "uint256" ||
+            D.Var.Type.Syntax != nullptr || !D.Var.DataLocation.empty()) {
+          continue;
+        }
+        // ReservedNames carries all hoisted temp names (TempNameReserved) as
+        // well as external names (args, storage slots, function name,
+        // returns), so it cannot reject hoisted temps on its own; the frame
+        // name selection below still consults it to stay collision-free.
+        // Only candidates that are single-declaration scalar locals of this
+        // body are packed, and all expression/statement shapes (including
+        // TupleExpr lvalues) are rewritten by rewriteAllocExpr/Stmt.
+        if (!D.Path.empty() && D.Path.back().LoopDepth > 0) {
+          ZeroInitOnDecl.insert(Name);
+        }
+        Seen.insert(Name);
+        Packed.push_back(Name);
+      }
+    }
+  }
   std::string FrameName = "__mem";
   for (unsigned I = 0;; ++I) {
     if (I > 0) {
@@ -1824,7 +1889,7 @@ void packAllocLocalsIntoFrame(Block &Body,
   for (std::size_t I = 0; I < Packed.size(); ++I) {
     Slots.emplace(Packed[I], static_cast<unsigned>(I));
   }
-  rewriteAllocBlock(Body, Slots, FrameName);
+  rewriteAllocBlock(Body, Slots, FrameName, ZeroInitOnDecl);
   VariableDeclaration FrameDecl{
       TypeRef{"uint256[" + std::to_string(Packed.size()) + "]", nullptr},
       "memory", FrameName};
