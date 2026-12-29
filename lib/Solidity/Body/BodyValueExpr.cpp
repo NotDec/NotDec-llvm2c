@@ -391,7 +391,7 @@ annotatedAbiArrayLengthExpr(const llvm::Instruction &I) {
   }
   auto It = currentContext().ParameterTypes->find(Name);
   if (It == currentContext().ParameterTypes->end() ||
-      (It->second != "uint256[]" && It->second != "address[]")) {
+      !llvm::StringRef(It->second).ends_with("[]")) {
     return std::nullopt;
   }
   return makeExpr(MemberAccessExpr{makeExpr(IdentifierExpr{Name}), "length"});

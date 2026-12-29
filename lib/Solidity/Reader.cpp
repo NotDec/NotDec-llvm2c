@@ -3556,6 +3556,101 @@ bool isKnownAbiTypeName(llvm::StringRef Type) {
   return false;
 }
 
+// The ABI spelling evm2llvm embeds in public function names sanitizes every
+// punctuation character to '_', so `(`, `)`, `,`, `[` and `]` all become '_'.
+// An array dimension ("[]") is therefore encoded as two adjacent underscores
+// after its element type, and a 0-argument parameter list leaves a single
+// trailing underscore from its "(".  Decode the name by splitting with
+// KeepEmpty=true and parsing the parameter suffix from right to left: a
+// parameter is a known ABI type token followed by an even number of empty
+// tokens (two per array dimension).  A lone trailing empty token is the "("
+// separator of a 0-argument signature, not an array.
+struct ParsedPublicName {
+  bool IsSelector = false;
+  std::string Selector;
+  std::string BaseName;
+  std::string EncodedParams;
+  std::vector<std::string> ParamTypes;
+};
+
+ParsedPublicName parsePublicFunctionName(llvm::StringRef IRName) {
+  ParsedPublicName Parsed;
+  llvm::StringRef Name = IRName;
+  Name.consume_front("public_");
+  // The trailing ")_0xID" is sanitized to "__0xID"; rfind consumes the closing
+  // parenthesis plus the name/id separator, leaving sanitize(sig_without_close).
+  if (std::size_t SuffixPos = Name.rfind("__0x");
+      SuffixPos != llvm::StringRef::npos) {
+    Name = Name.take_front(SuffixPos);
+  }
+  while (Name.starts_with("_")) {
+    Name = Name.drop_front();
+  }
+  if (Name.starts_with("0x")) {
+    Parsed.IsSelector = true;
+    Parsed.Selector = Name.split('_').first.str();
+    return Parsed;
+  }
+  if (Name.empty()) {
+    return Parsed;
+  }
+
+  llvm::SmallVector<llvm::StringRef, 8> Tokens;
+  Name.split(Tokens, '_', -1, /*KeepEmpty=*/true);
+  std::size_t I = Tokens.size();
+  while (I > 0) {
+    std::size_t J = I;
+    while (J > 0 && Tokens[J - 1].empty()) {
+      --J;
+    }
+    const std::size_t EmptyCount = I - J;
+    if (J == 0 || Tokens[J - 1].empty() ||
+        !isKnownAbiTypeName(Tokens[J - 1]) || EmptyCount % 2 != 0) {
+      break;
+    }
+    std::string Type = Tokens[J - 1].str();
+    for (std::size_t D = 0; D < EmptyCount / 2; ++D) {
+      Type += "[]";
+    }
+    Parsed.ParamTypes.push_back(std::move(Type));
+    I = J - 1;
+  }
+  std::reverse(Parsed.ParamTypes.begin(), Parsed.ParamTypes.end());
+
+  // With parameters, I is the index of the first parameter type token.
+  // Without parameters, a trailing empty token is the single "_" from "(";
+  // drop only that placeholder so underscores belonging to the function name
+  // are preserved.  A lone trailing "_" after a type-named function such as
+  // `address()` is rejected above because its empty count is odd.
+  std::size_t BaseTokenCount = I;
+  if (Parsed.ParamTypes.empty() && BaseTokenCount > 0 &&
+      Tokens[BaseTokenCount - 1].empty()) {
+    --BaseTokenCount;
+  }
+  std::string BaseName;
+  for (std::size_t K = 0; K < BaseTokenCount; ++K) {
+    if (K != 0) {
+      BaseName += "_";
+    }
+    BaseName += Tokens[K].str();
+  }
+  Parsed.BaseName = std::move(BaseName);
+
+  if (!Parsed.ParamTypes.empty()) {
+    // Rebuild the encoded parameter suffix (including array underscores) for
+    // parseAbiParameters.
+    std::string Encoded;
+    for (std::size_t K = I; K < Tokens.size(); ++K) {
+      if (K != I) {
+        Encoded += "_";
+      }
+      Encoded += Tokens[K].str();
+    }
+    Parsed.EncodedParams = std::move(Encoded);
+  }
+  return Parsed;
+}
+
 std::string sanitizeIdentifierLocal(llvm::StringRef Name) {
   std::string Result;
   Result.reserve(Name.size());
@@ -3577,70 +3672,21 @@ std::vector<std::string> abiParamTypesForFunction(const llvm::Function &F) {
   if (!Name.starts_with("public_")) {
     return {};
   }
-  Name.consume_front("public_");
-  std::size_t SuffixPos = Name.rfind("__0x");
-  if (SuffixPos != llvm::StringRef::npos) {
-    Name = Name.take_front(SuffixPos);
+  ParsedPublicName Parsed = parsePublicFunctionName(F.getName());
+  if (Parsed.IsSelector) {
+    return {};
   }
-  while (Name.ends_with("_")) {
-    Name = Name.drop_back();
-  }
-  while (Name.starts_with("_")) {
-    Name = Name.drop_front();
-  }
-  std::vector<std::string> Result;
-  if (Name.empty() || Name.starts_with("0x")) {
-    return Result;
-  }
-  llvm::SmallVector<llvm::StringRef, 4> Parts;
-  Name.split(Parts, '_', -1, false);
-  std::size_t ParamStart = Parts.size();
-  while (ParamStart > 0 && isKnownAbiTypeName(Parts[ParamStart - 1])) {
-    --ParamStart;
-  }
-  for (std::size_t I = ParamStart; I < Parts.size(); ++I) {
-    if (isKnownAbiTypeName(Parts[I])) {
-      Result.push_back(Parts[I].str());
-    }
-  }
-  return Result;
+  return Parsed.ParamTypes;
 }
 
 std::string functionDisplayNameLocal(const llvm::Function &F) {
   llvm::StringRef Name = F.getName();
   if (Name.starts_with("public_")) {
-    llvm::StringRef Base = Name.drop_front(7);
-    std::size_t SuffixPos = Base.rfind("__0x");
-    if (SuffixPos != llvm::StringRef::npos) {
-      Base = Base.take_front(SuffixPos);
+    ParsedPublicName Parsed = parsePublicFunctionName(F.getName());
+    if (Parsed.IsSelector) {
+      return "public_" + Parsed.Selector;
     }
-    while (Base.ends_with("_")) {
-      Base = Base.drop_back();
-    }
-    while (Base.starts_with("_")) {
-      Base = Base.drop_front();
-    }
-    if (Base.empty()) {
-      return "public_unknown";
-    }
-    if (Base.starts_with("0x")) {
-      llvm::StringRef Selector = Base.split('_').first;
-      return ("public_" + Selector).str();
-    }
-    llvm::SmallVector<llvm::StringRef, 4> Parts;
-    Base.split(Parts, '_', -1, false);
-    std::size_t ParamStart = Parts.size();
-    while (ParamStart > 0 && isKnownAbiTypeName(Parts[ParamStart - 1])) {
-      --ParamStart;
-    }
-    std::string Result;
-    for (std::size_t I = 0; I < ParamStart; ++I) {
-      if (I != 0) {
-        Result += "_";
-      }
-      Result += Parts[I].str();
-    }
-    return Result.empty() ? "public_unknown" : Result;
+    return Parsed.BaseName.empty() ? "public_unknown" : Parsed.BaseName;
   }
   return sanitizeIdentifierLocal(Name);
 }
@@ -5928,69 +5974,46 @@ std::vector<Parameter> Reader::readReturns(const llvm::Function &F) {
 
 void Reader::applyFunctionNameAndParams(llvm::StringRef IRName,
                                         Function &Result) {
-  llvm::StringRef Name = IRName;
-  Name.consume_front("public_");
-
-  std::size_t SuffixPos = Name.rfind("__0x");
-  if (SuffixPos != llvm::StringRef::npos) {
-    Name = Name.take_front(SuffixPos);
-  }
-  while (Name.ends_with("_")) {
-    Name = Name.drop_back();
-  }
-
-  while (Name.starts_with("_")) {
-    Name = Name.drop_front();
-  }
-  if (Name.starts_with("0x")) {
-    llvm::StringRef Selector = Name.split('_').first;
-    Result.Name = ("public_" + Selector).str();
+  ParsedPublicName Parsed = parsePublicFunctionName(IRName);
+  if (Parsed.IsSelector) {
+    Result.Name = "public_" + Parsed.Selector;
     return;
   }
-  if (Name.empty()) {
-    Result.Name = "public_unknown";
-    return;
-  }
-
-  llvm::SmallVector<llvm::StringRef, 4> Parts;
-  Name.split(Parts, '_', -1, false);
-  std::size_t ParamStart = Parts.size();
-  while (ParamStart > 0 && isKnownAbiType(Parts[ParamStart - 1])) {
-    --ParamStart;
-  }
-
-  std::string BaseName;
-  for (std::size_t I = 0; I < ParamStart; ++I) {
-    if (I != 0) {
-      BaseName += "_";
-    }
-    BaseName += Parts[I].str();
-  }
-  Result.Name = sanitizeIdentifier(BaseName);
-
-  std::string EncodedParams;
-  for (std::size_t I = ParamStart; I < Parts.size(); ++I) {
-    if (I != ParamStart) {
-      EncodedParams += "_";
-    }
-    EncodedParams += Parts[I].str();
-  }
-  Result.Parameters = parseAbiParameters(EncodedParams);
+  Result.Name = Parsed.BaseName.empty()
+                    ? "public_unknown"
+                    : sanitizeIdentifier(Parsed.BaseName);
+  Result.Parameters = parseAbiParameters(Parsed.EncodedParams);
 }
 
 std::vector<Parameter> Reader::parseAbiParameters(llvm::StringRef Encoded) {
   std::vector<Parameter> Result;
-  llvm::SmallVector<llvm::StringRef, 4> Parts;
-  Encoded.split(Parts, '_', -1, false);
-  for (llvm::StringRef Part : Parts) {
-    if (!isKnownAbiType(Part)) {
+  if (Encoded.empty()) {
+    return Result;
+  }
+  llvm::SmallVector<llvm::StringRef, 8> Parts;
+  Encoded.split(Parts, '_', -1, /*KeepEmpty=*/true);
+  for (std::size_t I = 0; I < Parts.size();) {
+    if (Parts[I].empty() || !isKnownAbiType(Parts[I])) {
+      ++I;
       continue;
     }
-    Parameter Param{TypeRef{Part.str()},
+    std::string Type = Parts[I].str();
+    ++I;
+    std::size_t EmptyCount = 0;
+    while (I < Parts.size() && Parts[I].empty()) {
+      ++EmptyCount;
+      ++I;
+    }
+    for (std::size_t D = 0; D < EmptyCount / 2; ++D) {
+      Type += "[]";
+    }
+    Parameter Param{TypeRef{Type},
                     "arg" + std::to_string(Result.size())};
     // Dynamic ABI parameters need an explicit data location on function
-    // signatures.  Public/external inputs come from calldata.
-    if (Part == "string" || Part == "bytes") {
+    // signatures.  Public/external inputs come from calldata; this covers
+    // bytes/string as well as every T[] dynamic array (and T[][], ...).
+    if (Type == "string" || Type == "bytes" ||
+        Type.find('[') != std::string::npos) {
       Param.DataLocation = "calldata";
     }
     Result.push_back(std::move(Param));
@@ -5999,21 +6022,7 @@ std::vector<Parameter> Reader::parseAbiParameters(llvm::StringRef Encoded) {
 }
 
 bool Reader::isKnownAbiType(llvm::StringRef Type) {
-  if (Type == "address" || Type == "bool" || Type == "string" ||
-      Type == "bytes") {
-    return true;
-  }
-  if (Type.consume_front("uint") || Type.consume_front("int")) {
-    if (Type.empty()) {
-      return true;
-    }
-    return llvm::all_of(Type, [](char C) { return std::isdigit(C); });
-  }
-  if (Type.consume_front("bytes")) {
-    return !Type.empty() &&
-           llvm::all_of(Type, [](char C) { return std::isdigit(C); });
-  }
-  return false;
+  return isKnownAbiTypeName(Type);
 }
 
 std::string Reader::sanitizeIdentifier(llvm::StringRef Name) {
