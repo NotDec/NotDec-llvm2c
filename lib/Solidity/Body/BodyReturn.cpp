@@ -362,6 +362,58 @@ formatMultiWordReturn(const llvm::CallBase &Call,
   return Statements;
 }
 
+// Single dynamic string/bytes ABI return: the signature already declares
+// returns (string memory) / returns (bytes memory) and the original buffer
+// construction is kept as-is.  Replace only the backend escape with a helper
+// call that decodes the ABI payload into a Solidity memory value (the prelude
+// helper safely falls back to the raw buffer bytes if the layout is not a
+// single dynamic ABI payload).
+std::optional<Statement>
+formatDynamicStringBytesReturn(const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr || Callee->getName() != "evm_return" ||
+      Call.arg_size() < 3) {
+    return std::nullopt;
+  }
+  const std::vector<std::string> *ReturnTypes = currentContext().ReturnTypes;
+  if (ReturnTypes == nullptr || ReturnTypes->size() != 1) {
+    return std::nullopt;
+  }
+  const std::string &ReturnType = (*ReturnTypes)[0];
+  if (ReturnType != "string" && ReturnType != "bytes") {
+    return std::nullopt;
+  }
+  std::optional<std::string> ReturnKind =
+      getStringMetadata(Call, "notdec.solidity.abi_return");
+  if (!ReturnKind.has_value() || *ReturnKind != "dynamic_candidate") {
+    return std::nullopt;
+  }
+  auto SavedAllocBases = currentContext().AllocBases;
+  const unsigned SavedNextAllocBase = currentContext().NextAllocBase;
+  auto SavedIntrinsicUses = currentContext().IntrinsicUses;
+  auto SavedAllocState = saveAllocLocalState();
+  ExprPtr Offset = wordOperandExpr(valueExpr(*Call.getArgOperand(1)),
+                                   *Call.getArgOperand(1));
+  ExprPtr Length = wordOperandExpr(valueExpr(*Call.getArgOperand(2)),
+                                   *Call.getArgOperand(2));
+  if (containsUnresolvedValue(Offset) || containsBareDynamicValue(Offset) ||
+      containsUnresolvedValue(Length) || containsBareDynamicValue(Length)) {
+    currentContext().AllocBases = std::move(SavedAllocBases);
+    currentContext().NextAllocBase = SavedNextAllocBase;
+    currentContext().IntrinsicUses = std::move(SavedIntrinsicUses);
+    restoreAllocLocalState(std::move(SavedAllocState));
+    return std::nullopt;
+  }
+  const bool IsString = ReturnType == "string";
+  const std::string DecodeName =
+      IsString ? "__evm_decode_string" : "__evm_decode_bytes";
+  recordIntrinsicUse(DecodeName);
+  return makeStmt(ReturnStatement{makeExpr(CallExpr{
+      makeExpr(IdentifierExpr{DecodeName}),
+      {std::move(Offset), std::move(Length)},
+      {}})});
+}
+
 
 // Last-resort return escape for every evm_return that the high-level word
 // formatters could not represent: dynamic lengths, returndata forwarding,

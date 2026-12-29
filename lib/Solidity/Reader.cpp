@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -3507,6 +3508,58 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "length", "", false});
     Asm.Body = "return(offset, length)";
+  } else if (Name == "__evm_decode_bytes") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "buf", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "len", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"bytes"}, "out", "memory", false});
+    // Decode a single dynamic ABI return payload (offset=32, length, data)
+    // into a Solidity bytes memory value.  If the buffer does not have the
+    // exact single-dynamic layout, return the original bytes unchanged.
+    //
+    // Solidity's own ABI encoder often writes the return buffer directly at
+    // mload(0x40) without advancing slot 0x40.  Before allocating `out` (and
+    // before the caller's `return out;` re-encodes it) advance slot 0x40 past
+    // the whole original buffer so the encoder cannot overwrite it.
+    Asm.Body =
+        "if or(lt(len, 64), iszero(eq(mload(buf), 32))) { return(buf, len) } "
+        "let n := mload(add(buf, 32)) "
+        "if or(gt(n, sub(len, 64)), gt(n, sub(not(0), 31))) { return(buf, len) } "
+        "let padded := and(add(n, 31), not(31)) "
+        "if gt(sub(len, 64), padded) { return(buf, len) } "
+        "let rawEnd := add(buf, len) "
+        "if lt(rawEnd, buf) { return(buf, len) } "
+        "let end := and(add(rawEnd, 31), not(31)) "
+        "if lt(end, rawEnd) { return(buf, len) } "
+        "if lt(mload(0x40), end) { mstore(0x40, end) } "
+        "out := mload(0x40) "
+        "mstore(0x40, add(add(out, 32), padded)) "
+        "mstore(out, n) "
+        "let src := add(buf, 64) "
+        "let dst := add(out, 32) "
+        "for { let i := 0 } lt(i, n) { i := add(i, 32) } "
+        "{ mstore(add(dst, i), mload(add(src, i))) } "
+        "let rem := and(n, 31) "
+        "if rem { "
+        "let last := add(dst, and(n, not(31))) "
+        "let mask := not(sub(shl(mul(8, sub(32, rem)), 1), 1)) "
+        "mstore(last, and(mload(last), mask)) "
+        "}";
+  } else if (Name == "__evm_decode_string") {
+    Fn.Name = Name.str();
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "buf", "", false});
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "len", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"string"}, "out", "memory", false});
+    ExprPtr DecodeCall = detail::makeExpr(CallExpr{
+        detail::makeExpr(IdentifierExpr{"__evm_decode_bytes"}),
+        {detail::makeExpr(IdentifierExpr{"buf"}),
+         detail::makeExpr(IdentifierExpr{"len"})},
+        {}});
+    ExprPtr StringCast = detail::makeExpr(CallExpr{
+        detail::makeExpr(TypeNameExpr{TypeRef{"string"}}),
+        {std::move(DecodeCall)},
+        {}});
+    Body.Statements.push_back(Statement{ReturnStatement{std::move(StringCast)}});
   } else if (Name == "__evm_revert") {
     Fn.Name = Name.str();
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
@@ -3515,7 +3568,9 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
   } else {
     return Fn;
   }
-  Body.Statements.push_back(Statement{Asm});
+  if (Body.Statements.empty()) {
+    Body.Statements.push_back(Statement{Asm});
+  }
   Fn.Body = std::move(Body);
   return Fn;
 }
@@ -5452,46 +5507,2005 @@ const llvm::Value *findReturnSlotSource(const llvm::CallBase &Call,
   return nullptr;
 }
 
-std::vector<Parameter> readReturnsWithContext(
-    const llvm::Function &F, const StorageSlotMap *StorageSlots,
-    const ParameterTypeMap *ParameterTypes,
-    const std::vector<std::string> *ArgumentNames) {
-  std::optional<std::uint64_t> StaticReturnBytes;
-  std::vector<const llvm::CallBase *> ReturnCalls;
-  for (const llvm::BasicBlock &BB : F) {
+namespace {
+
+using DynamicArgBindings =
+    std::unordered_map<const llvm::Argument *, const llvm::Value *>;
+
+const llvm::Value *resolveDynamicArg(const llvm::Value *V,
+                                     const DynamicArgBindings &Bindings,
+                                     unsigned Depth = 0) {
+  while (V != nullptr && Depth < 16) {
+    const auto *Arg = llvm::dyn_cast<llvm::Argument>(V);
+    if (Arg == nullptr) {
+      break;
+    }
+    auto It = Bindings.find(Arg);
+    if (It == Bindings.end()) {
+      break;
+    }
+    V = It->second;
+    ++Depth;
+  }
+  return V;
+}
+
+std::optional<llvm::APInt>
+resolvedDynamicConstant(const llvm::Value *V,
+                        const DynamicArgBindings &Bindings,
+                        unsigned Depth = 0) {
+  V = resolveDynamicArg(V, Bindings);
+  if (V == nullptr || !V->getType()->isIntegerTy()) {
+    return std::nullopt;
+  }
+  if (std::optional<llvm::APInt> C = constantIntValue(V)) {
+    return C;
+  }
+  return detail::evalConstantWord(V, Depth);
+}
+
+bool isDynamicFreeMemoryPointerLoad(const llvm::Value *V) {
+  if (const auto *Load = llvm::dyn_cast_or_null<llvm::LoadInst>(V)) {
+    if (std::optional<llvm::APInt> C =
+            constantIntToPtrValue(Load->getPointerOperand())) {
+      return C->getActiveBits() <= 64 && C->getZExtValue() == 64;
+    }
+  }
+  return false;
+}
+
+bool isDynamicBaseMemoryMarker(const llvm::Instruction &I) {
+  if (I.isDebugOrPseudoInst() || I.isLifetimeStartOrEnd()) {
+    return true;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee != nullptr &&
+        (Callee->getName().starts_with("notdec_") ||
+         Callee->getName().contains("notdec_"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isStoreToDynamicBasePointer(const llvm::Instruction &I) {
+  const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I);
+  if (Store == nullptr) {
+    return false;
+  }
+  if (std::optional<llvm::APInt> C =
+          constantIntToPtrValue(Store->getPointerOperand())) {
+    return C->getActiveBits() <= 64 && C->getZExtValue() == 64;
+  }
+  return false;
+}
+
+bool functionWritesDynamicBasePointer(
+    const llvm::Function &Fn, std::set<const llvm::Function *> &Active,
+    unsigned Depth);
+
+bool callWritesDynamicBasePointer(
+    const llvm::CallBase &Call, std::set<const llvm::Function *> &Active,
+    unsigned Depth) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr) {
+    return true;
+  }
+  if (Callee->isDeclaration()) {
+    llvm::StringRef Name = Callee->getName();
+    if (Name.starts_with("evm_")) {
+      // EVM opcode intrinsics that can write EVM memory (and therefore could
+      // clobber the free-memory-pointer slot at address 64).  Pure or
+      // read-only EVM opcodes cannot.
+      return Name.starts_with("evm_mcopy") ||
+             Name.starts_with("evm_calldatacopy") ||
+             Name.starts_with("evm_codecopy") ||
+             Name.starts_with("evm_extcodecopy") ||
+             Name.starts_with("evm_returndatacopy") ||
+             Name.starts_with("evm_call") ||
+             Name.starts_with("evm_delegatecall") ||
+             Name.starts_with("evm_staticcall") ||
+             Name.starts_with("evm_callcode") ||
+             Name.starts_with("evm_create");
+    }
+    return Call.mayWriteToMemory();
+  }
+  if (Depth > 10 || Active.size() > 32 || !Active.insert(Callee).second) {
+    return false;
+  }
+  const bool Writes =
+      functionWritesDynamicBasePointer(*Callee, Active, Depth + 1);
+  Active.erase(Callee);
+  return Writes;
+}
+
+bool functionWritesDynamicBasePointer(
+    const llvm::Function &Fn, std::set<const llvm::Function *> &Active,
+    unsigned Depth) {
+  if (Depth > 10) {
+    return true;
+  }
+  for (const llvm::BasicBlock &BB : Fn) {
     for (const llvm::Instruction &I : BB) {
+      if (isDynamicBaseMemoryMarker(I)) {
+        continue;
+      }
+      if (isStoreToDynamicBasePointer(I)) {
+        return true;
+      }
+      if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        if (callWritesDynamicBasePointer(*Call, Active, Depth + 1)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool isInterveningDynamicBaseWrite(const llvm::Instruction &I) {
+  if (isDynamicBaseMemoryMarker(I)) {
+    return false;
+  }
+  if (isStoreToDynamicBasePointer(I)) {
+    return true;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+    std::set<const llvm::Function *> Active;
+    return callWritesDynamicBasePointer(*Call, Active, 0);
+  }
+  return false;
+}
+
+bool dynamicBlockDominates(const llvm::BasicBlock *Dom,
+                           const llvm::BasicBlock *Node) {
+  if (Dom == Node) {
+    return true;
+  }
+  if (Dom == nullptr || Node == nullptr ||
+      Dom->getParent() != Node->getParent()) {
+    return false;
+  }
+  const llvm::BasicBlock *Entry = &Node->getParent()->getEntryBlock();
+  if (Node == Entry) {
+    return false;
+  }
+  if (Dom == Entry) {
+    return true;
+  }
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> Visited;
+  std::vector<const llvm::BasicBlock *> Worklist;
+  Visited.insert(Entry);
+  Worklist.push_back(Entry);
+  while (!Worklist.empty()) {
+    const llvm::BasicBlock *BB = Worklist.back();
+    Worklist.pop_back();
+    for (const llvm::BasicBlock *Succ : llvm::successors(BB)) {
+      if (Succ == Dom) {
+        continue;
+      }
+      if (Succ == Node) {
+        return false;
+      }
+      if (Visited.insert(Succ).second) {
+        Worklist.push_back(Succ);
+      }
+    }
+  }
+  return true;
+}
+
+bool hasSameBlockDynamicBaseWrite(const llvm::LoadInst *A,
+                                  const llvm::LoadInst *B) {
+  const llvm::Instruction *First = A;
+  const llvm::Instruction *Second = B;
+  if (!First->comesBefore(Second)) {
+    std::swap(First, Second);
+  }
+  for (auto It = std::next(First->getIterator());
+       It != First->getParent()->end() && &*It != Second; ++It) {
+    if (isInterveningDynamicBaseWrite(*It)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool sameFreeMemoryPointerLoadPhase(const llvm::LoadInst *A,
+                                    const llvm::LoadInst *B) {
+  if (A == B) {
+    return true;
+  }
+  const llvm::BasicBlock *BBA = A->getParent();
+  const llvm::BasicBlock *BBB = B->getParent();
+  if (BBA == nullptr || BBB == nullptr || BBA->getParent() != BBB->getParent()) {
+    return false;
+  }
+  if (BBA == BBB) {
+    return !hasSameBlockDynamicBaseWrite(A, B);
+  }
+  const llvm::LoadInst *Early = A;
+  const llvm::LoadInst *Late = B;
+  const llvm::BasicBlock *EarlyBB = BBA;
+  const llvm::BasicBlock *LateBB = BBB;
+  if (!dynamicBlockDominates(EarlyBB, LateBB)) {
+    if (!dynamicBlockDominates(LateBB, EarlyBB)) {
+      return false;
+    }
+    std::swap(Early, Late);
+    std::swap(EarlyBB, LateBB);
+  }
+  // Between two same-phase free-memory-pointer loads there must be no store
+  // to address 64 and no memory-writing call (ignoring debug / notdec_*
+  // marker instructions).
+  for (auto It = std::next(Early->getIterator()); It != EarlyBB->end(); ++It) {
+    if (isInterveningDynamicBaseWrite(*It)) {
+      return false;
+    }
+  }
+  for (auto It = LateBB->begin(); It != Late->getIterator(); ++It) {
+    if (isInterveningDynamicBaseWrite(*It)) {
+      return false;
+    }
+  }
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> CanReachLate;
+  std::vector<const llvm::BasicBlock *> ReverseWorklist;
+  CanReachLate.insert(LateBB);
+  ReverseWorklist.push_back(LateBB);
+  while (!ReverseWorklist.empty()) {
+    const llvm::BasicBlock *BB = ReverseWorklist.back();
+    ReverseWorklist.pop_back();
+    for (const llvm::BasicBlock *Pred : llvm::predecessors(BB)) {
+      if (CanReachLate.insert(Pred).second) {
+        ReverseWorklist.push_back(Pred);
+      }
+    }
+  }
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> Visited;
+  std::vector<const llvm::BasicBlock *> Worklist;
+  for (const llvm::BasicBlock *Succ : llvm::successors(EarlyBB)) {
+    if (Succ == nullptr || Succ == LateBB || !CanReachLate.contains(Succ)) {
+      continue;
+    }
+    if (Visited.insert(Succ).second) {
+      Worklist.push_back(Succ);
+    }
+  }
+  unsigned Steps = 0;
+  while (!Worklist.empty()) {
+    if (++Steps > 4096) {
+      return false;
+    }
+    const llvm::BasicBlock *BB = Worklist.back();
+    Worklist.pop_back();
+    for (const llvm::Instruction &I : *BB) {
+      if (isInterveningDynamicBaseWrite(I)) {
+        return false;
+      }
+    }
+    for (const llvm::BasicBlock *Succ : llvm::successors(BB)) {
+      if (Succ == nullptr || Succ == LateBB || !CanReachLate.contains(Succ)) {
+        continue;
+      }
+      if (Visited.insert(Succ).second) {
+        Worklist.push_back(Succ);
+      }
+    }
+  }
+  return true;
+}
+
+bool hasInterveningFreeMemoryPointerWrite(const llvm::Instruction *Earlier,
+                                          const llvm::Instruction *Later) {
+  const llvm::BasicBlock *EarlierBB = Earlier->getParent();
+  const llvm::BasicBlock *LaterBB = Later->getParent();
+  if (EarlierBB == nullptr || LaterBB == nullptr) {
+    return true;
+  }
+  if (EarlierBB == LaterBB) {
+    if (!Earlier->comesBefore(Later)) {
+      return true;
+    }
+    for (auto It = std::next(Earlier->getIterator());
+         It != EarlierBB->end() && &*It != Later; ++It) {
+      if (isInterveningDynamicBaseWrite(*It)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> CanReachLater;
+  std::vector<const llvm::BasicBlock *> ReverseWorklist;
+  CanReachLater.insert(LaterBB);
+  ReverseWorklist.push_back(LaterBB);
+  while (!ReverseWorklist.empty()) {
+    const llvm::BasicBlock *BB = ReverseWorklist.back();
+    ReverseWorklist.pop_back();
+    for (const llvm::BasicBlock *Pred : llvm::predecessors(BB)) {
+      if (CanReachLater.insert(Pred).second) {
+        ReverseWorklist.push_back(Pred);
+      }
+    }
+  }
+  if (!CanReachLater.contains(EarlierBB)) {
+    return true;
+  }
+  for (auto It = std::next(Earlier->getIterator()); It != EarlierBB->end();
+       ++It) {
+    if (isInterveningDynamicBaseWrite(*It)) {
+      return true;
+    }
+  }
+  for (auto It = LaterBB->begin(); It != Later->getIterator(); ++It) {
+    if (isInterveningDynamicBaseWrite(*It)) {
+      return true;
+    }
+  }
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> Visited;
+  std::vector<const llvm::BasicBlock *> Worklist;
+  for (const llvm::BasicBlock *Succ : llvm::successors(EarlierBB)) {
+    if (Succ == nullptr || Succ == LaterBB || !CanReachLater.contains(Succ)) {
+      continue;
+    }
+    if (Visited.insert(Succ).second) {
+      Worklist.push_back(Succ);
+    }
+  }
+  unsigned Steps = 0;
+  while (!Worklist.empty()) {
+    if (++Steps > 4096) {
+      return true;
+    }
+    const llvm::BasicBlock *BB = Worklist.back();
+    Worklist.pop_back();
+    for (const llvm::Instruction &I : *BB) {
+      if (isInterveningDynamicBaseWrite(I)) {
+        return true;
+      }
+    }
+    for (const llvm::BasicBlock *Succ : llvm::successors(BB)) {
+      if (Succ == nullptr || Succ == LaterBB || !CanReachLater.contains(Succ)) {
+        continue;
+      }
+      if (Visited.insert(Succ).second) {
+        Worklist.push_back(Succ);
+      }
+    }
+  }
+  return false;
+}
+
+const llvm::Value *stripDynamicBindings(
+    const llvm::Value *V, const DynamicArgBindings &Bindings);
+
+bool valueMatchesFreeMemoryPointerAtLoad(
+    const llvm::Value *V, const llvm::Function &Fn,
+    const llvm::LoadInst *PtrLoad, const DynamicArgBindings &Bindings,
+    unsigned Depth);
+
+bool allocaCopiesFreeMemoryPointer(const llvm::LoadInst *Load,
+                                   const llvm::LoadInst *PtrLoad,
+                                   const DynamicArgBindings &Bindings,
+                                   unsigned Depth) {
+  if (Load == nullptr || PtrLoad == nullptr || Depth > 8) {
+    return false;
+  }
+  const llvm::Value *Slot =
+      Load->getPointerOperand()->stripPointerCasts();
+  const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Slot);
+  if (Alloca == nullptr || Alloca->getFunction() != PtrLoad->getFunction()) {
+    return false;
+  }
+  bool SawStore = false;
+  for (const llvm::User *User : Alloca->users()) {
+    const auto *Store = llvm::dyn_cast<llvm::StoreInst>(User);
+    if (Store == nullptr ||
+        Store->getPointerOperand()->stripPointerCasts() != Alloca) {
+      continue;
+    }
+    SawStore = true;
+    if (!valueMatchesFreeMemoryPointerAtLoad(Store->getValueOperand(),
+                                             *Alloca->getFunction(), PtrLoad,
+                                             Bindings, Depth + 1)) {
+      return false;
+    }
+  }
+  return SawStore;
+}
+
+bool valueMatchesFreeMemoryPointerAtLoad(
+    const llvm::Value *V, const llvm::Function &Fn,
+    const llvm::LoadInst *PtrLoad, const DynamicArgBindings &Bindings,
+    unsigned Depth) {
+  if (V == nullptr || Depth > 8) {
+    return false;
+  }
+  V = stripDynamicBindings(V, Bindings);
+  if (V == PtrLoad) {
+    return true;
+  }
+  if (isDynamicFreeMemoryPointerLoad(V)) {
+    const auto *Load = llvm::cast<llvm::LoadInst>(V);
+    if (Load->getFunction() != PtrLoad->getFunction()) {
+      return false;
+    }
+    return !hasInterveningFreeMemoryPointerWrite(Load, PtrLoad);
+  }
+  if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(V)) {
+    if (allocaCopiesFreeMemoryPointer(Load, PtrLoad, Bindings, Depth + 1)) {
+      return true;
+    }
+  }
+  // A value explicitly stored to address 64 right before reaching PtrLoad is
+  // the current free-memory-pointer word as well.
+  for (const llvm::BasicBlock &BB : Fn) {
+    for (const llvm::Instruction &I : BB) {
+      const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I);
+      if (Store == nullptr || !isStoreToDynamicBasePointer(*Store)) {
+        continue;
+      }
+      const llvm::Value *Stored =
+          stripDynamicBindings(Store->getValueOperand(), Bindings);
+      if (Stored != V) {
+        continue;
+      }
+      if (!hasInterveningFreeMemoryPointerWrite(Store, PtrLoad)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool sameDynamicBufferBase(const llvm::Value *A, const llvm::Value *B,
+                           const DynamicArgBindings &Bindings,
+                           unsigned Depth = 0) {
+  A = resolveDynamicArg(A, Bindings);
+  B = resolveDynamicArg(B, Bindings);
+  if (A == nullptr || B == nullptr || Depth > 12) {
+    return false;
+  }
+  if (A == B) {
+    return true;
+  }
+  if (const auto *LA = llvm::dyn_cast<llvm::LoadInst>(A)) {
+    if (isDynamicFreeMemoryPointerLoad(B) &&
+        allocaCopiesFreeMemoryPointer(
+            LA, llvm::cast<llvm::LoadInst>(B), Bindings, Depth + 1)) {
+      return true;
+    }
+  }
+  if (const auto *LB = llvm::dyn_cast<llvm::LoadInst>(B)) {
+    if (isDynamicFreeMemoryPointerLoad(A) &&
+        allocaCopiesFreeMemoryPointer(
+            LB, llvm::cast<llvm::LoadInst>(A), Bindings, Depth + 1)) {
+      return true;
+    }
+  }
+  if (isDynamicFreeMemoryPointerLoad(A) &&
+      isDynamicFreeMemoryPointerLoad(B)) {
+    return sameFreeMemoryPointerLoadPhase(
+        llvm::cast<llvm::LoadInst>(A), llvm::cast<llvm::LoadInst>(B));
+  }
+  if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(A)) {
+    return sameDynamicBufferBase(ITP->getOperand(0), B, Bindings, Depth + 1);
+  }
+  if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(B)) {
+    return sameDynamicBufferBase(A, ITP->getOperand(0), Bindings, Depth + 1);
+  }
+  if (const auto *PTI = llvm::dyn_cast<llvm::PtrToIntInst>(A)) {
+    return sameDynamicBufferBase(PTI->getOperand(0), B, Bindings, Depth + 1);
+  }
+  if (const auto *PTI = llvm::dyn_cast<llvm::PtrToIntInst>(B)) {
+    return sameDynamicBufferBase(A, PTI->getOperand(0), Bindings, Depth + 1);
+  }
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(A)) {
+    if ((CE->getOpcode() == llvm::Instruction::IntToPtr ||
+         CE->getOpcode() == llvm::Instruction::PtrToInt) &&
+        CE->getNumOperands() == 1) {
+      return sameDynamicBufferBase(CE->getOperand(0), B, Bindings, Depth + 1);
+    }
+  }
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(B)) {
+    if ((CE->getOpcode() == llvm::Instruction::IntToPtr ||
+         CE->getOpcode() == llvm::Instruction::PtrToInt) &&
+        CE->getNumOperands() == 1) {
+      return sameDynamicBufferBase(A, CE->getOperand(0), Bindings, Depth + 1);
+    }
+  }
+  return false;
+}
+
+std::optional<std::int64_t>
+dynamicBufferOffsetFromBase(const llvm::Value *V, const llvm::Value *Base,
+                            const DynamicArgBindings &Bindings,
+                            unsigned Depth = 0) {
+  V = resolveDynamicArg(V, Bindings);
+  Base = resolveDynamicArg(Base, Bindings);
+  if (V == nullptr || Base == nullptr || Depth > 24) {
+    return std::nullopt;
+  }
+  if (V == Base || sameDynamicBufferBase(V, Base, Bindings)) {
+    return std::int64_t{0};
+  }
+  if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(V)) {
+    if (std::optional<std::int64_t> R = dynamicBufferOffsetFromBase(
+            ITP->getOperand(0), Base, Bindings, Depth + 1)) {
+      return R;
+    }
+  }
+  if (const auto *PTI = llvm::dyn_cast<llvm::PtrToIntInst>(V)) {
+    if (std::optional<std::int64_t> R = dynamicBufferOffsetFromBase(
+            PTI->getOperand(0), Base, Bindings, Depth + 1)) {
+      return R;
+    }
+  }
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V)) {
+    if ((CE->getOpcode() == llvm::Instruction::IntToPtr ||
+         CE->getOpcode() == llvm::Instruction::PtrToInt) &&
+        CE->getNumOperands() == 1) {
+      if (std::optional<std::int64_t> R = dynamicBufferOffsetFromBase(
+              CE->getOperand(0), Base, Bindings, Depth + 1)) {
+        return R;
+      }
+    }
+  }
+  if (const auto *PTI = llvm::dyn_cast<llvm::PtrToIntInst>(Base)) {
+    if (std::optional<std::int64_t> R = dynamicBufferOffsetFromBase(
+            V, PTI->getOperand(0), Bindings, Depth + 1)) {
+      return R;
+    }
+  }
+  if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(Base)) {
+    if (std::optional<std::int64_t> R = dynamicBufferOffsetFromBase(
+            V, ITP->getOperand(0), Bindings, Depth + 1)) {
+      return R;
+    }
+  }
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(Base)) {
+    if ((CE->getOpcode() == llvm::Instruction::IntToPtr ||
+         CE->getOpcode() == llvm::Instruction::PtrToInt) &&
+        CE->getNumOperands() == 1) {
+      if (std::optional<std::int64_t> R = dynamicBufferOffsetFromBase(
+              V, CE->getOperand(0), Bindings, Depth + 1)) {
+        return R;
+      }
+    }
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::Add ||
+        BO->getOpcode() == llvm::Instruction::Sub) {
+      for (unsigned I = 0; I < 2; ++I) {
+        std::optional<llvm::APInt> C =
+            resolvedDynamicConstant(BO->getOperand(I), Bindings);
+        if (!C.has_value() || C->getActiveBits() > 62) {
+          continue;
+        }
+        std::optional<std::int64_t> R = dynamicBufferOffsetFromBase(
+            BO->getOperand(1 - I), Base, Bindings, Depth + 1);
+        if (!R.has_value()) {
+          continue;
+        }
+        std::int64_t Delta = static_cast<std::int64_t>(C->getZExtValue());
+        if (BO->getOpcode() == llvm::Instruction::Add) {
+          std::int64_t Out = 0;
+          if (!__builtin_add_overflow(*R, Delta, &Out)) {
+            return Out;
+          }
+          return std::nullopt;
+        }
+        if (I == 1) {
+          std::int64_t Out = 0;
+          if (!__builtin_sub_overflow(*R, Delta, &Out)) {
+            return Out;
+          }
+          return std::nullopt;
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool dynamicValueDependsOn(
+    const llvm::Value *V, const llvm::Value *Base,
+    const DynamicArgBindings &Bindings,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &Visited, unsigned Depth = 0) {
+  V = resolveDynamicArg(V, Bindings);
+  if (V == nullptr || Depth > 24 || !Visited.insert(V).second) {
+    return false;
+  }
+  if (V == Base || sameDynamicBufferBase(V, Base, Bindings)) {
+    return true;
+  }
+  if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(V)) {
+    return dynamicValueDependsOn(ITP->getOperand(0), Base, Bindings, Visited,
+                                 Depth + 1);
+  }
+  if (const auto *PTI = llvm::dyn_cast<llvm::PtrToIntInst>(V)) {
+    return dynamicValueDependsOn(PTI->getOperand(0), Base, Bindings, Visited,
+                                 Depth + 1);
+  }
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V)) {
+    if ((CE->getOpcode() == llvm::Instruction::IntToPtr ||
+         CE->getOpcode() == llvm::Instruction::PtrToInt) &&
+        CE->getNumOperands() == 1) {
+      return dynamicValueDependsOn(CE->getOperand(0), Base, Bindings, Visited,
+                                   Depth + 1);
+    }
+  }
+  if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(V)) {
+    return dynamicValueDependsOn(Cast->getOperand(0), Base, Bindings, Visited,
+                                 Depth + 1);
+  }
+  if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(V)) {
+    return dynamicValueDependsOn(Freeze->getOperand(0), Base, Bindings, Visited,
+                                 Depth + 1);
+  }
+  if (const auto *Sel = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    return dynamicValueDependsOn(Sel->getTrueValue(), Base, Bindings, Visited,
+                                 Depth + 1) ||
+           dynamicValueDependsOn(Sel->getFalseValue(), Base, Bindings, Visited,
+                                 Depth + 1);
+  }
+  if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    for (const llvm::Value *Incoming : Phi->incoming_values()) {
+      if (Incoming != V &&
+          dynamicValueDependsOn(Incoming, Base, Bindings, Visited,
+                                Depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(V)) {
+    // demoteSSA lowers loop-carried pointers into stack slots before the
+    // Solidity reader runs; follow the stores to the slot so helper arguments
+    // and return end pointers derived from the buffer base stay visible.
+    const llvm::Value *Slot =
+        Load->getPointerOperand()->stripPointerCasts();
+    if (const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Slot)) {
+      for (const llvm::User *User : Alloca->users()) {
+        const auto *Store = llvm::dyn_cast<llvm::StoreInst>(User);
+        if (Store == nullptr ||
+            Store->getPointerOperand()->stripPointerCasts() != Alloca) {
+          continue;
+        }
+        if (dynamicValueDependsOn(Store->getValueOperand(), Base, Bindings,
+                                  Visited, Depth + 1)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::Add ||
+        BO->getOpcode() == llvm::Instruction::Sub ||
+        BO->getOpcode() == llvm::Instruction::Mul ||
+        BO->getOpcode() == llvm::Instruction::And ||
+        BO->getOpcode() == llvm::Instruction::Or ||
+        BO->getOpcode() == llvm::Instruction::Xor ||
+        BO->getOpcode() == llvm::Instruction::Shl ||
+        BO->getOpcode() == llvm::Instruction::LShr ||
+        BO->getOpcode() == llvm::Instruction::AShr) {
+      return dynamicValueDependsOn(BO->getOperand(0), Base, Bindings, Visited,
+                                   Depth + 1) ||
+             dynamicValueDependsOn(BO->getOperand(1), Base, Bindings, Visited,
+                                   Depth + 1);
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    for (unsigned A = 0; A < Call->arg_size(); ++A) {
+      if (dynamicValueDependsOn(Call->getArgOperand(A), Base, Bindings,
+                                Visited, Depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+DynamicArgBindings bindDynamicCallArgs(const llvm::Function &Callee,
+                                       const llvm::CallBase &Call,
+                                       const DynamicArgBindings &Caller) {
+  // Keep ancestor bindings so nested outlined helpers can resolve arguments
+  // that reference the caller's own formals (e.g. a helper forwards
+  // `base + 32` into a second helper that stores the length word).
+  DynamicArgBindings Result = Caller;
+  std::size_t Count = std::min<std::size_t>(
+      Callee.arg_size(), static_cast<std::size_t>(Call.arg_size()));
+  for (std::size_t I = 0; I < Count; ++I) {
+    Result[Callee.getArg(I)] =
+        resolveDynamicArg(Call.getArgOperand(static_cast<unsigned>(I)), Caller);
+  }
+  return Result;
+}
+
+void collectDynamicReachableBlocks(
+    const llvm::Function &Fn,
+    llvm::SmallPtrSetImpl<const llvm::BasicBlock *> &Out) {
+  if (Fn.empty()) {
+    return;
+  }
+  llvm::SmallVector<const llvm::BasicBlock *, 32> Worklist;
+  const llvm::BasicBlock *Entry = &Fn.getEntryBlock();
+  Out.insert(Entry);
+  Worklist.push_back(Entry);
+  while (!Worklist.empty()) {
+    const llvm::BasicBlock *BB = Worklist.pop_back_val();
+    const llvm::Instruction *Term = BB->getTerminator();
+    if (Term == nullptr) {
+      continue;
+    }
+    for (unsigned I = 0; I < Term->getNumSuccessors(); ++I) {
+      const llvm::BasicBlock *Succ = Term->getSuccessor(I);
+      if (Succ != nullptr && Out.insert(Succ).second) {
+        Worklist.push_back(Succ);
+      }
+    }
+  }
+}
+
+struct DynamicSiteEvidence {
+  bool BaseFound = false;
+  bool Header32 = false;
+  bool Offset0Non32 = false;
+  bool HasLengthStore = false;
+  bool HasBytePadding = false;
+  bool LengthMatchesPadding = false;
+  bool HasArrayStride = false;
+  bool HasStorageDecodeEvidence = false;
+  bool HasDynamicByteCopy = false;
+  bool HasFixedFieldWrites = false;
+  bool SawOffset64Store = false;
+  bool SawOffset96Store = false;
+  std::vector<const llvm::Value *> LengthStoreValues;
+  std::vector<const llvm::Value *> PaddingLengthValues;
+};
+
+constexpr unsigned DynamicEvidenceBudget = 2048;
+
+bool functionHasStorageDecodeIntrinsic(const llvm::Function &Fn) {
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> Reachable;
+  collectDynamicReachableBlocks(Fn, Reachable);
+  for (const llvm::BasicBlock *BB : Reachable) {
+    for (const llvm::Instruction &I : *BB) {
       const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
       if (Call == nullptr) {
         continue;
       }
       const llvm::Function *Callee = Call->getCalledFunction();
-      if (Callee == nullptr || Callee->getName() != "evm_return" ||
-          Call->arg_size() < 3) {
+      if (Callee == nullptr) {
+        continue;
+      }
+      llvm::StringRef Name = Callee->getName();
+      if (Name.starts_with("evm.storage.bytes") ||
+          Name.starts_with("evm.storage.string") ||
+          Name.contains("storage_bytes_encoding")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void walkDynamicBufferWrites(
+    const llvm::Function &Fn, const DynamicArgBindings &Bindings,
+    const llvm::Value *Base, DynamicSiteEvidence &Evidence, unsigned Depth,
+    std::set<const llvm::Function *> &Active, unsigned &Budget) {
+  if (Depth > 10 || !Active.insert(&Fn).second) {
+    return;
+  }
+  if (functionHasStorageDecodeIntrinsic(Fn)) {
+    Evidence.HasStorageDecodeEvidence = true;
+  }
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> Reachable;
+  collectDynamicReachableBlocks(Fn, Reachable);
+  bool Exhausted = false;
+  for (const llvm::BasicBlock *BB : Reachable) {
+    for (const llvm::Instruction &I : *BB) {
+      if (Budget == 0) {
+        Exhausted = true;
+        break;
+      }
+      --Budget;
+      if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        const llvm::Value *Ptr = Store->getPointerOperand();
+        std::optional<std::int64_t> Offset =
+            dynamicBufferOffsetFromBase(Ptr, Base, Bindings);
+        if (Offset.has_value()) {
+          if (*Offset == 0) {
+            std::optional<llvm::APInt> C =
+                resolvedDynamicConstant(Store->getValueOperand(), Bindings);
+            if (C.has_value() && C->getActiveBits() <= 64 &&
+                C->getZExtValue() == 32) {
+              Evidence.Header32 = true;
+            } else {
+              Evidence.Offset0Non32 = true;
+            }
+          } else if (*Offset == 32) {
+            Evidence.HasLengthStore = true;
+            Evidence.LengthStoreValues.push_back(
+                resolveDynamicArg(Store->getValueOperand(), Bindings));
+          } else if (*Offset == 64) {
+            // Single dynamic string/bytes data body: a constant word or a
+            // zeroed tail word at offset 64 is legitimate data, not a fixed
+            // struct field.
+            Evidence.SawOffset64Store = true;
+          } else if (*Offset >= 96) {
+            Evidence.SawOffset96Store = true;
+            Evidence.HasFixedFieldWrites = true;
+          } else if (*Offset > 32) {
+            Evidence.HasFixedFieldWrites = true;
+          }
+        } else {
+          llvm::SmallPtrSet<const llvm::Value *, 16> Visited;
+          if (dynamicValueDependsOn(Ptr, Base, Bindings, Visited)) {
+            Evidence.HasDynamicByteCopy = true;
+          }
+        }
+        continue;
+      }
+      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+      if (Call == nullptr) {
+        continue;
+      }
+      const llvm::Function *Callee = Call->getCalledFunction();
+      if (Callee == nullptr) {
+        continue;
+      }
+      llvm::StringRef Name = Callee->getName();
+      if (Name == "evm_mcopy" || Name.starts_with("llvm.memcpy") ||
+          Name.starts_with("llvm.memmove")) {
+        for (unsigned A = 0; A < Call->arg_size(); ++A) {
+          llvm::SmallPtrSet<const llvm::Value *, 16> Visited;
+          if (dynamicValueDependsOn(Call->getArgOperand(A), Base, Bindings,
+                                    Visited)) {
+            Evidence.HasDynamicByteCopy = true;
+            break;
+          }
+        }
+        continue;
+      }
+      if (Callee->isDeclaration() || Name.starts_with("notdec_") ||
+          Name.starts_with("llvm.") || Name == "calloc" ||
+          Name == "calloc_unbounded" || Name.starts_with("evm_") ||
+          Name.contains("evm.storage")) {
+        continue;
+      }
+      bool BaseRelated = false;
+      for (unsigned A = 0; A < Call->arg_size(); ++A) {
+        const llvm::Value *Arg = Call->getArgOperand(A);
+        if (dynamicBufferOffsetFromBase(Arg, Base, Bindings).has_value() ||
+            sameDynamicBufferBase(Arg, Base, Bindings)) {
+          BaseRelated = true;
+          break;
+        }
+      }
+      if (!BaseRelated) {
+        continue;
+      }
+      DynamicArgBindings CalleeBindings =
+          bindDynamicCallArgs(*Callee, *Call, Bindings);
+      walkDynamicBufferWrites(*Callee, CalleeBindings, Base, Evidence,
+                              Depth + 1, Active, Budget);
+      if (Budget == 0) {
+        Exhausted = true;
+        break;
+      }
+    }
+    if (Exhausted) {
+      break;
+    }
+  }
+  Active.erase(&Fn);
+}
+
+const llvm::Value *stripDynamicBindings(
+    const llvm::Value *V, const DynamicArgBindings &Bindings) {
+  V = resolveDynamicArg(V, Bindings);
+  for (unsigned Depth = 0; V != nullptr && Depth < 8; ++Depth) {
+    if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(V)) {
+      V = resolveDynamicArg(Cast->getOperand(0), Bindings);
+      continue;
+    }
+    if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(V)) {
+      V = resolveDynamicArg(Freeze->getOperand(0), Bindings);
+      continue;
+    }
+    break;
+  }
+  return V;
+}
+
+bool resolvedDynamicIsConstant(const llvm::Value *V,
+                               const DynamicArgBindings &Bindings,
+                               std::uint64_t Expected) {
+  std::optional<llvm::APInt> C = resolvedDynamicConstant(V, Bindings);
+  return C.has_value() && C->getActiveBits() <= 64 &&
+         C->getZExtValue() == Expected;
+}
+
+const llvm::Value *asStorageSloadValue(const llvm::Value *V,
+                                       const DynamicArgBindings &Bindings) {
+  V = stripDynamicBindings(V, Bindings);
+  const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(V);
+  if (Call == nullptr) {
+    return nullptr;
+  }
+  const llvm::Function *Callee = Call->getCalledFunction();
+  if (Callee != nullptr && Callee->getName() == "evm_sload") {
+    return V;
+  }
+  return nullptr;
+}
+
+bool valueFeedsBranchCondition(const llvm::Value *V, unsigned Depth = 0) {
+  if (V == nullptr || Depth > 4) {
+    return false;
+  }
+  for (const llvm::User *User : V->users()) {
+    if (const auto *Br = llvm::dyn_cast<llvm::BranchInst>(User)) {
+      if (Br->isConditional() && Br->getCondition() == V) {
+        return true;
+      }
+      continue;
+    }
+    if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(User)) {
+      if (valueFeedsBranchCondition(Cmp, Depth + 1)) {
+        return true;
+      }
+      continue;
+    }
+    if (llvm::isa<llvm::CastInst>(User) ||
+        llvm::isa<llvm::BinaryOperator>(User)) {
+      if (valueFeedsBranchCondition(llvm::cast<llvm::Value>(User), Depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool hasSloadAndOneBranch(const llvm::Function &Fn,
+                          const DynamicArgBindings &Bindings,
+                          const llvm::Value *SloadVal) {
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> Reachable;
+  collectDynamicReachableBlocks(Fn, Reachable);
+  auto SameSload = [&](const llvm::Value *V) {
+    return stripDynamicBindings(V, Bindings) == SloadVal;
+  };
+  for (const llvm::BasicBlock *BB : Reachable) {
+    for (const llvm::Instruction &I : *BB) {
+      const llvm::Value *AndResult = nullptr;
+      if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I);
+          BO != nullptr && BO->getOpcode() == llvm::Instruction::And) {
+        if (resolvedDynamicIsConstant(BO->getOperand(0), Bindings, 1) &&
+            SameSload(BO->getOperand(1))) {
+          AndResult = BO;
+        } else if (resolvedDynamicIsConstant(BO->getOperand(1), Bindings, 1) &&
+                   SameSload(BO->getOperand(0))) {
+          AndResult = BO;
+        }
+      } else if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        const llvm::Function *Callee = Call->getCalledFunction();
+        if (Callee != nullptr && Callee->getName() == "evm_and" &&
+            Call->arg_size() >= 2) {
+          if (resolvedDynamicIsConstant(Call->getArgOperand(0), Bindings, 1) &&
+              SameSload(Call->getArgOperand(1))) {
+            AndResult = Call;
+          } else if (resolvedDynamicIsConstant(Call->getArgOperand(1), Bindings,
+                                               1) &&
+                     SameSload(Call->getArgOperand(0))) {
+            AndResult = Call;
+          }
+        }
+      }
+      if (AndResult != nullptr && valueFeedsBranchCondition(AndResult)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const llvm::Value *matchRightShiftByOne(
+    const llvm::Value *V, const DynamicArgBindings &Bindings) {
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if ((BO->getOpcode() == llvm::Instruction::LShr ||
+         BO->getOpcode() == llvm::Instruction::AShr) &&
+        resolvedDynamicIsConstant(BO->getOperand(1), Bindings, 1)) {
+      return BO->getOperand(0);
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee != nullptr && Call->arg_size() >= 2 &&
+        (Callee->getName() == "evm_shr" ||
+         Callee->getName() == "evm_sar")) {
+      for (unsigned I = 0; I < 2; ++I) {
+        if (resolvedDynamicIsConstant(Call->getArgOperand(I), Bindings, 1)) {
+          return Call->getArgOperand(1 - I);
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+const llvm::Value *storageSloadDecodedData(
+    const llvm::Value *V, const DynamicArgBindings &Bindings) {
+  const llvm::Value *Data = matchRightShiftByOne(V, Bindings);
+  if (Data == nullptr) {
+    return nullptr;
+  }
+  if (asStorageSloadValue(Data, Bindings) == nullptr) {
+    return nullptr;
+  }
+  return Data;
+}
+
+bool isStorageDecodedValue(const llvm::Value *V, const llvm::Function &Fn,
+                           const DynamicArgBindings &Bindings,
+                           llvm::SmallPtrSetImpl<const llvm::Value *> &Visited,
+                           unsigned Depth) {
+  V = stripDynamicBindings(V, Bindings);
+  if (V == nullptr || Depth > 12 || !Visited.insert(V).second) {
+    return false;
+  }
+  if (const llvm::Value *Data = storageSloadDecodedData(V, Bindings)) {
+    if (hasSloadAndOneBranch(Fn, Bindings,
+                             asStorageSloadValue(Data, Bindings))) {
+      return true;
+    }
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    return isStorageDecodedValue(BO->getOperand(0), Fn, Bindings, Visited,
+                                 Depth + 1) ||
+           isStorageDecodedValue(BO->getOperand(1), Fn, Bindings, Visited,
+                                 Depth + 1);
+  }
+  if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    for (const llvm::Value *Incoming : Phi->incoming_values()) {
+      if (isStorageDecodedValue(Incoming, Fn, Bindings, Visited, Depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (const auto *Sel = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    return isStorageDecodedValue(Sel->getTrueValue(), Fn, Bindings, Visited,
+                                 Depth + 1) ||
+           isStorageDecodedValue(Sel->getFalseValue(), Fn, Bindings, Visited,
+                                 Depth + 1);
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee == nullptr || Callee->isDeclaration() ||
+        Callee->getName().starts_with("notdec_") ||
+        Callee->getName().starts_with("llvm.") ||
+        Callee->getName().starts_with("evm_")) {
+      return false;
+    }
+    DynamicArgBindings CalleeBindings =
+        bindDynamicCallArgs(*Callee, *Call, Bindings);
+    llvm::SmallPtrSet<const llvm::BasicBlock *, 32> Reachable;
+    collectDynamicReachableBlocks(*Callee, Reachable);
+    for (const llvm::BasicBlock *BB : Reachable) {
+      for (const llvm::Instruction &I : *BB) {
+        const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(&I);
+        if (Ret == nullptr || Ret->getReturnValue() == nullptr) {
+          continue;
+        }
+        if (isStorageDecodedValue(Ret->getReturnValue(), *Callee,
+                                  CalleeBindings, Visited, Depth + 1)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const llvm::Value *storagePointerBaseInt(const llvm::Value *V) {
+  V = stripDynamicBindings(V, DynamicArgBindings{});
+  for (unsigned Depth = 0; V != nullptr && Depth < 8; ++Depth) {
+    if (const auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(V)) {
+      return ITP->getOperand(0);
+    }
+    if (llvm::isa<llvm::CastInst>(V)) {
+      V = llvm::cast<llvm::CastInst>(V)->getOperand(0);
+      continue;
+    }
+    if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V);
+        CE != nullptr && CE->getOpcode() == llvm::Instruction::IntToPtr &&
+        CE->getNumOperands() == 1) {
+      return CE->getOperand(0);
+    }
+    break;
+  }
+  return V;
+}
+
+bool sameStoragePointer(const llvm::Value *A, const llvm::Value *B) {
+  if (A == B) {
+    return true;
+  }
+  const llvm::Value *BA = storagePointerBaseInt(A);
+  const llvm::Value *BB = storagePointerBaseInt(B);
+  return BA != nullptr && BA == BB;
+}
+
+bool valueDerivesFromStorageDecode(
+    const llvm::Value *V, const llvm::Function &Fn,
+    const DynamicArgBindings &Bindings,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &Visited, unsigned Depth) {
+  V = stripDynamicBindings(V, Bindings);
+  if (V == nullptr || Depth > 12) {
+    return false;
+  }
+  {
+    llvm::SmallPtrSet<const llvm::Value *, 32> DecodeVisited;
+    if (isStorageDecodedValue(V, Fn, Bindings, DecodeVisited, Depth)) {
+      return true;
+    }
+  }
+  if (!Visited.insert(V).second) {
+    return false;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    return valueDerivesFromStorageDecode(BO->getOperand(0), Fn, Bindings,
+                                         Visited, Depth + 1) ||
+           valueDerivesFromStorageDecode(BO->getOperand(1), Fn, Bindings,
+                                         Visited, Depth + 1);
+  }
+  if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    for (const llvm::Value *Incoming : Phi->incoming_values()) {
+      if (valueDerivesFromStorageDecode(Incoming, Fn, Bindings, Visited,
+                                        Depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (const auto *Sel = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    return valueDerivesFromStorageDecode(Sel->getTrueValue(), Fn, Bindings,
+                                         Visited, Depth + 1) ||
+           valueDerivesFromStorageDecode(Sel->getFalseValue(), Fn, Bindings,
+                                         Visited, Depth + 1);
+  }
+  if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(V)) {
+    const llvm::Value *Ptr = Load->getPointerOperand();
+    llvm::SmallPtrSet<const llvm::BasicBlock *, 32> Reachable;
+    collectDynamicReachableBlocks(Fn, Reachable);
+    for (const llvm::BasicBlock *BB : Reachable) {
+      for (const llvm::Instruction &I : *BB) {
+        const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I);
+        if (Store == nullptr ||
+            !sameStoragePointer(Store->getPointerOperand(), Ptr)) {
+          continue;
+        }
+        if (valueDerivesFromStorageDecode(Store->getValueOperand(), Fn,
+                                          Bindings, Visited, Depth + 1)) {
+          return true;
+        }
+      }
+    }
+    // Follow a pointer returned from a helper (the helper may have written
+    // the decoded length through the returned cursor).
+    const llvm::Value *BaseInt = storagePointerBaseInt(Ptr);
+    const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(BaseInt);
+    if (Call != nullptr) {
+      const llvm::Function *Callee = Call->getCalledFunction();
+      if (Callee != nullptr && !Callee->isDeclaration() && Callee != &Fn) {
+        DynamicArgBindings CalleeBindings =
+            bindDynamicCallArgs(*Callee, *Call, Bindings);
+        llvm::SmallPtrSet<const llvm::BasicBlock *, 32> CalleeReachable;
+        collectDynamicReachableBlocks(*Callee, CalleeReachable);
+        for (const llvm::BasicBlock *BB : CalleeReachable) {
+          for (const llvm::Instruction &I : *BB) {
+            const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(&I);
+            if (Ret == nullptr || Ret->getReturnValue() == nullptr) {
+              continue;
+            }
+            const llvm::Value *RV =
+                stripDynamicBindings(Ret->getReturnValue(), CalleeBindings);
+            for (const llvm::BasicBlock *StoreBB : CalleeReachable) {
+              for (const llvm::Instruction &SI : *StoreBB) {
+                const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&SI);
+                if (Store == nullptr) {
+                  continue;
+                }
+                const llvm::Value *StoreBase =
+                    storagePointerBaseInt(Store->getPointerOperand());
+                if (stripDynamicBindings(StoreBase, CalleeBindings) != RV) {
+                  continue;
+                }
+                if (valueDerivesFromStorageDecode(Store->getValueOperand(),
+                                                  *Callee, CalleeBindings,
+                                                  Visited, Depth + 1)) {
+                  return true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee == nullptr || Callee->isDeclaration() ||
+        Callee->getName().starts_with("notdec_") ||
+        Callee->getName().starts_with("llvm.") ||
+        Callee->getName().starts_with("evm_")) {
+      return false;
+    }
+    DynamicArgBindings CalleeBindings =
+        bindDynamicCallArgs(*Callee, *Call, Bindings);
+    llvm::SmallPtrSet<const llvm::BasicBlock *, 32> Reachable;
+    collectDynamicReachableBlocks(*Callee, Reachable);
+    for (const llvm::BasicBlock *BB : Reachable) {
+      for (const llvm::Instruction &I : *BB) {
+        const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(&I);
+        if (Ret == nullptr || Ret->getReturnValue() == nullptr) {
+          continue;
+        }
+        if (valueDerivesFromStorageDecode(Ret->getReturnValue(), *Callee,
+                                          CalleeBindings, Visited,
+                                          Depth + 1)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+struct DynamicEndFacts {
+  bool HasBytePadding = false;
+  bool HasArrayStride = false;
+  std::vector<const llvm::Value *> PaddingLengthValues;
+};
+
+std::optional<const llvm::Value *>
+matchDynamicAdd31(const llvm::Value *V, const DynamicArgBindings &Bindings,
+                  unsigned Depth = 0) {
+  V = resolveDynamicArg(V, Bindings);
+  if (V == nullptr || Depth > 8) {
+    return std::nullopt;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::Add) {
+      for (unsigned I = 0; I < 2; ++I) {
+        std::optional<llvm::APInt> C =
+            resolvedDynamicConstant(BO->getOperand(I), Bindings);
+        if (C.has_value() && C->getActiveBits() <= 64 &&
+            C->getZExtValue() == 31) {
+          return resolveDynamicArg(BO->getOperand(1 - I), Bindings);
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool isDynamicRoundUp32Mask(const llvm::APInt &Mask) {
+  if (Mask.getBitWidth() < 5) {
+    return false;
+  }
+  llvm::APInt Expected = llvm::APInt::getHighBitsSet(Mask.getBitWidth(),
+                                                    Mask.getBitWidth() - 5);
+  return Mask == Expected;
+}
+
+std::optional<const llvm::Value *>
+matchDynamicDiv32(const llvm::Value *V, const DynamicArgBindings &Bindings,
+                  unsigned Depth = 0) {
+  V = resolveDynamicArg(V, Bindings);
+  if (V == nullptr || Depth > 8) {
+    return std::nullopt;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::UDiv ||
+        BO->getOpcode() == llvm::Instruction::SDiv) {
+      std::optional<llvm::APInt> C =
+          resolvedDynamicConstant(BO->getOperand(1), Bindings);
+      if (C.has_value() && C->getActiveBits() <= 64 &&
+          C->getZExtValue() == 32) {
+        return matchDynamicAdd31(BO->getOperand(0), Bindings, Depth + 1);
+      }
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee != nullptr && Callee->getName() == "evm_div") {
+      for (unsigned A = 0; A < Call->arg_size(); ++A) {
+        std::optional<llvm::APInt> C =
+            resolvedDynamicConstant(Call->getArgOperand(A), Bindings);
+        if (!C.has_value() || C->getActiveBits() > 64 ||
+            C->getZExtValue() != 32) {
+          continue;
+        }
+        for (unsigned B = 0; B < Call->arg_size(); ++B) {
+          if (B == A || !Call->getArgOperand(B)->getType()->isIntegerTy()) {
+            continue;
+          }
+          if (auto X = matchDynamicAdd31(Call->getArgOperand(B), Bindings,
+                                         Depth + 1)) {
+            return X;
+          }
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<const llvm::Value *>
+matchDynamicRoundUp32(const llvm::Value *V,
+                      const DynamicArgBindings &Bindings,
+                      unsigned Depth = 0) {
+  V = resolveDynamicArg(V, Bindings);
+  if (V == nullptr || Depth > 12) {
+    return std::nullopt;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::And) {
+      for (unsigned I = 0; I < 2; ++I) {
+        std::optional<llvm::APInt> C =
+            resolvedDynamicConstant(BO->getOperand(I), Bindings);
+        if (C.has_value() && isDynamicRoundUp32Mask(*C)) {
+          if (auto X = matchDynamicAdd31(BO->getOperand(1 - I), Bindings,
+                                         Depth + 1)) {
+            return X;
+          }
+        }
+      }
+    }
+    if (BO->getOpcode() == llvm::Instruction::Mul) {
+      for (unsigned I = 0; I < 2; ++I) {
+        std::optional<llvm::APInt> C =
+            resolvedDynamicConstant(BO->getOperand(I), Bindings);
+        if (!C.has_value() || C->getActiveBits() > 64 ||
+            C->getZExtValue() != 32) {
+          continue;
+        }
+        if (auto D = matchDynamicDiv32(BO->getOperand(1 - I), Bindings,
+                                       Depth + 1)) {
+          return *D;
+        }
+      }
+    }
+    if (BO->getOpcode() == llvm::Instruction::Shl) {
+      std::optional<llvm::APInt> Shift =
+          resolvedDynamicConstant(BO->getOperand(1), Bindings);
+      if (Shift.has_value() && Shift->getActiveBits() <= 64 &&
+          Shift->getZExtValue() == 5) {
+        if (auto D = matchDynamicDiv32(BO->getOperand(0), Bindings,
+                                       Depth + 1)) {
+          return *D;
+        }
+      }
+    }
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee == nullptr) {
+      return std::nullopt;
+    }
+    if (Callee->getName() == "evm_mul") {
+      for (unsigned A = 0; A < Call->arg_size(); ++A) {
+        std::optional<llvm::APInt> C =
+            resolvedDynamicConstant(Call->getArgOperand(A), Bindings);
+        if (!C.has_value() || C->getActiveBits() > 64 ||
+            C->getZExtValue() != 32) {
+          continue;
+        }
+        for (unsigned B = 0; B < Call->arg_size(); ++B) {
+          if (B == A || !Call->getArgOperand(B)->getType()->isIntegerTy()) {
+            continue;
+          }
+          if (auto D = matchDynamicDiv32(Call->getArgOperand(B), Bindings,
+                                         Depth + 1)) {
+            return *D;
+          }
+        }
+      }
+    }
+    if (Callee->getName() == "evm_shl" && Call->arg_size() >= 2) {
+      std::optional<llvm::APInt> Shift =
+          resolvedDynamicConstant(Call->getArgOperand(0), Bindings);
+      if (Shift.has_value() && Shift->getActiveBits() <= 64 &&
+          Shift->getZExtValue() == 5) {
+        if (auto D = matchDynamicDiv32(Call->getArgOperand(1), Bindings,
+                                       Depth + 1)) {
+          return *D;
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<const llvm::Value *>
+matchZeroTailPaddingPair(const llvm::Value *NoPad, const llvm::Value *Padded,
+                         const DynamicArgBindings &Bindings) {
+  {
+    NoPad = resolveDynamicArg(NoPad, Bindings);
+    Padded = resolveDynamicArg(Padded, Bindings);
+    if (NoPad == nullptr || Padded == nullptr) {
+      return std::nullopt;
+    }
+    // Padded = Add(Sub(NoPad, And(L, 31)), 32) (Add operands commuted).
+    const auto *PaddedAdd = llvm::dyn_cast<llvm::BinaryOperator>(Padded);
+    if (PaddedAdd == nullptr ||
+        PaddedAdd->getOpcode() != llvm::Instruction::Add) {
+      return std::nullopt;
+    }
+    const llvm::Value *SubExpr = nullptr;
+    for (unsigned K = 0; K < 2; ++K) {
+      if (resolvedDynamicIsConstant(PaddedAdd->getOperand(K), Bindings, 32)) {
+        SubExpr =
+            resolveDynamicArg(PaddedAdd->getOperand(1 - K), Bindings);
+        break;
+      }
+    }
+    if (SubExpr == nullptr) {
+      return std::nullopt;
+    }
+    const auto *SubBO = llvm::dyn_cast<llvm::BinaryOperator>(SubExpr);
+    if (SubBO == nullptr ||
+        SubBO->getOpcode() != llvm::Instruction::Sub) {
+      return std::nullopt;
+    }
+    if (resolveDynamicArg(SubBO->getOperand(0), Bindings) != NoPad) {
+      return std::nullopt;
+    }
+    const llvm::Value *MaskExpr =
+        resolveDynamicArg(SubBO->getOperand(1), Bindings);
+    const auto *MaskAnd = llvm::dyn_cast<llvm::BinaryOperator>(MaskExpr);
+    if (MaskAnd == nullptr ||
+        MaskAnd->getOpcode() != llvm::Instruction::And) {
+      return std::nullopt;
+    }
+    const llvm::Value *Len = nullptr;
+    for (unsigned K = 0; K < 2; ++K) {
+      if (resolvedDynamicIsConstant(MaskAnd->getOperand(K), Bindings, 31)) {
+        Len = resolveDynamicArg(MaskAnd->getOperand(1 - K), Bindings);
+        break;
+      }
+    }
+    if (Len == nullptr) {
+      return std::nullopt;
+    }
+    const auto *NoPadAdd = llvm::dyn_cast<llvm::BinaryOperator>(NoPad);
+    if (NoPadAdd == nullptr ||
+        NoPadAdd->getOpcode() != llvm::Instruction::Add) {
+      return std::nullopt;
+    }
+    bool ContainsLen = false;
+    for (unsigned K = 0; K < 2; ++K) {
+      if (resolveDynamicArg(NoPadAdd->getOperand(K), Bindings) == Len) {
+        ContainsLen = true;
+        break;
+      }
+    }
+    if (ContainsLen) {
+      return Len;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<const llvm::Value *>
+matchZeroTailPaddingPhi(const llvm::PHINode *Phi,
+                        const DynamicArgBindings &Bindings) {
+  if (Phi == nullptr || Phi->getNumIncomingValues() != 2) {
+    return std::nullopt;
+  }
+  for (unsigned I = 0; I < 2; ++I) {
+    if (auto Len = matchZeroTailPaddingPair(
+            Phi->getIncomingValue(I), Phi->getIncomingValue(1 - I), Bindings)) {
+      return Len;
+    }
+  }
+  return std::nullopt;
+}
+
+void collectDynamicEndFacts(
+    const llvm::Value *V, const DynamicArgBindings &Bindings,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &Visited,
+    DynamicEndFacts &Facts, unsigned Depth,
+    std::set<const llvm::Function *> &Active, unsigned &Budget) {
+  if (Budget == 0) {
+    return;
+  }
+  --Budget;
+  V = resolveDynamicArg(V, Bindings);
+  if (V == nullptr || Depth > 12 || !Visited.insert(V).second) {
+    return;
+  }
+  if (std::optional<const llvm::Value *> Len =
+          matchDynamicRoundUp32(V, Bindings)) {
+    Facts.HasBytePadding = true;
+    Facts.PaddingLengthValues.push_back(
+        resolveDynamicArg(*Len, Bindings));
+    return;
+  }
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    if (BO->getOpcode() == llvm::Instruction::Shl) {
+      std::optional<llvm::APInt> Shift =
+          resolvedDynamicConstant(BO->getOperand(1), Bindings);
+      if (Shift.has_value() && Shift->getActiveBits() <= 64 &&
+          Shift->getZExtValue() == 5) {
+        Facts.HasArrayStride = true;
+      }
+    }
+    if (BO->getOpcode() == llvm::Instruction::Mul) {
+      for (unsigned I = 0; I < 2; ++I) {
+        std::optional<llvm::APInt> C =
+            resolvedDynamicConstant(BO->getOperand(I), Bindings);
+        if (C.has_value() && C->getActiveBits() <= 64 &&
+            C->getZExtValue() == 32) {
+          if (!resolvedDynamicConstant(BO->getOperand(1 - I), Bindings)) {
+            Facts.HasArrayStride = true;
+          }
+        }
+      }
+    }
+    if (BO->getOpcode() == llvm::Instruction::Add) {
+      for (unsigned I = 0; I < 2; ++I) {
+        std::optional<llvm::APInt> C =
+            resolvedDynamicConstant(BO->getOperand(I), Bindings);
+        if (C.has_value() && C->getActiveBits() <= 64 &&
+            C->getZExtValue() == 32 &&
+            llvm::isa<llvm::PHINode>(BO->getOperand(1 - I))) {
+          Facts.HasArrayStride = true;
+        }
+      }
+    }
+    collectDynamicEndFacts(BO->getOperand(0), Bindings, Visited, Facts,
+                           Depth + 1, Active, Budget);
+    collectDynamicEndFacts(BO->getOperand(1), Bindings, Visited, Facts,
+                           Depth + 1, Active, Budget);
+    return;
+  }
+  if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(V)) {
+    collectDynamicEndFacts(Cast->getOperand(0), Bindings, Visited, Facts,
+                           Depth + 1, Active, Budget);
+    return;
+  }
+  if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(V)) {
+    collectDynamicEndFacts(Freeze->getOperand(0), Bindings, Visited, Facts,
+                           Depth + 1, Active, Budget);
+    return;
+  }
+  if (const auto *Sel = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    collectDynamicEndFacts(Sel->getCondition(), Bindings, Visited, Facts,
+                           Depth + 1, Active, Budget);
+    collectDynamicEndFacts(Sel->getTrueValue(), Bindings, Visited, Facts,
+                           Depth + 1, Active, Budget);
+    collectDynamicEndFacts(Sel->getFalseValue(), Bindings, Visited, Facts,
+                           Depth + 1, Active, Budget);
+    return;
+  }
+  if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    if (auto Len = matchZeroTailPaddingPhi(Phi, Bindings)) {
+      Facts.HasBytePadding = true;
+      Facts.PaddingLengthValues.push_back(
+          resolveDynamicArg(*Len, Bindings));
+      return;
+    }
+    for (const llvm::Value *Incoming : Phi->incoming_values()) {
+      collectDynamicEndFacts(Incoming, Bindings, Visited, Facts, Depth + 1,
+                             Active, Budget);
+    }
+    return;
+  }
+  if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(V)) {
+    // demoteSSA lowers loop-carried return pointers into a stack slot, so the
+    // helper's return value is a load from an alloca.  Follow the stores to
+    // that slot to see the initial end pointer and any per-element stride.
+    const llvm::Value *Slot =
+        Load->getPointerOperand()->stripPointerCasts();
+    if (const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Slot)) {
+      std::vector<const llvm::Value *> StoredValues;
+      for (const llvm::User *User : Alloca->users()) {
+        const auto *Store = llvm::dyn_cast<llvm::StoreInst>(User);
+        if (Store == nullptr ||
+            Store->getPointerOperand()->stripPointerCasts() != Alloca) {
+          continue;
+        }
+        StoredValues.push_back(
+            resolveDynamicArg(Store->getValueOperand(), Bindings));
+        const llvm::Value *Stored =
+            resolveDynamicArg(Store->getValueOperand(), Bindings);
+        if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(Stored)) {
+          if (BO->getOpcode() == llvm::Instruction::Add) {
+            for (unsigned I = 0; I < 2; ++I) {
+              std::optional<llvm::APInt> C =
+                  resolvedDynamicConstant(BO->getOperand(I), Bindings);
+              if (!C.has_value() || C->getActiveBits() > 64 ||
+                  C->getZExtValue() == 0 || C->getZExtValue() % 32 != 0) {
+                continue;
+              }
+              if (const auto *OL =
+                      llvm::dyn_cast<llvm::LoadInst>(BO->getOperand(1 - I));
+                  OL != nullptr &&
+                  OL->getPointerOperand()->stripPointerCasts() == Alloca) {
+                Facts.HasArrayStride = true;
+              }
+            }
+          }
+        }
+        collectDynamicEndFacts(Store->getValueOperand(), Bindings, Visited,
+                               Facts, Depth + 1, Active, Budget);
+      }
+      if (StoredValues.size() == 2) {
+        for (unsigned I = 0; I < 2; ++I) {
+          if (auto Len = matchZeroTailPaddingPair(
+                  StoredValues[I], StoredValues[1 - I], Bindings)) {
+            Facts.HasBytePadding = true;
+            Facts.PaddingLengthValues.push_back(
+                resolveDynamicArg(*Len, Bindings));
+            break;
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    const llvm::Function *Callee = Call->getCalledFunction();
+    if (Callee == nullptr) {
+      return;
+    }
+    llvm::StringRef Name = Callee->getName();
+    if (Name == "evm_shl" && Call->arg_size() >= 2) {
+      std::optional<llvm::APInt> Shift =
+          resolvedDynamicConstant(Call->getArgOperand(0), Bindings);
+      if (Shift.has_value() && Shift->getActiveBits() <= 64 &&
+          Shift->getZExtValue() == 5) {
+        Facts.HasArrayStride = true;
+      }
+      return;
+    }
+    if (Name == "evm_mul") {
+      for (unsigned A = 0; A < Call->arg_size(); ++A) {
+        std::optional<llvm::APInt> C =
+            resolvedDynamicConstant(Call->getArgOperand(A), Bindings);
+        if (C.has_value() && C->getActiveBits() <= 64 &&
+            C->getZExtValue() == 32) {
+          Facts.HasArrayStride = true;
+          break;
+        }
+      }
+      return;
+    }
+    if (Name == "evm_add" || Name == "evm_sub" || Name == "evm_div") {
+      for (unsigned A = 0; A < Call->arg_size(); ++A) {
+        collectDynamicEndFacts(Call->getArgOperand(A), Bindings, Visited, Facts,
+                               Depth + 1, Active, Budget);
+      }
+      return;
+    }
+    if (Callee->isDeclaration() || Name.starts_with("notdec_") ||
+        Name.starts_with("llvm.") || Name.starts_with("evm_")) {
+      return;
+    }
+    if (Depth <= 8 && Active.insert(Callee).second) {
+      DynamicArgBindings CalleeBindings =
+          bindDynamicCallArgs(*Callee, *Call, Bindings);
+      llvm::SmallPtrSet<const llvm::BasicBlock *, 32> Reachable;
+      collectDynamicReachableBlocks(*Callee, Reachable);
+      for (const llvm::BasicBlock *BB : Reachable) {
+        for (const llvm::Instruction &I : *BB) {
+          if (const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
+            if (const llvm::Value *RV = Ret->getReturnValue()) {
+              llvm::SmallPtrSet<const llvm::Value *, 32> FrameVisited;
+              collectDynamicEndFacts(RV, CalleeBindings, FrameVisited, Facts,
+                                     Depth + 1, Active, Budget);
+            }
+          }
+        }
+      }
+      Active.erase(Callee);
+    }
+  }
+}
+
+const llvm::Value *
+stripDynamicLengthCasts(const llvm::Value *V,
+                        const DynamicArgBindings &Bindings) {
+  V = resolveDynamicArg(V, Bindings);
+  for (unsigned Depth = 0; V != nullptr && Depth < 8; ++Depth) {
+    if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(V)) {
+      V = resolveDynamicArg(Cast->getOperand(0), Bindings);
+      continue;
+    }
+    if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(V)) {
+      V = resolveDynamicArg(Freeze->getOperand(0), Bindings);
+      continue;
+    }
+    break;
+  }
+  return resolveDynamicArg(V, Bindings);
+}
+
+bool sameDynamicLengthLoadValue(const llvm::Value *A, const llvm::Value *B) {
+  const auto *LA = llvm::dyn_cast<llvm::LoadInst>(A);
+  const auto *LB = llvm::dyn_cast<llvm::LoadInst>(B);
+  if (LA == nullptr || LB == nullptr || LA->getParent() != LB->getParent()) {
+    return false;
+  }
+  if (!sameStoragePointer(LA->getPointerOperand(), LB->getPointerOperand())) {
+    return false;
+  }
+  const llvm::LoadInst *Early = LA;
+  const llvm::LoadInst *Late = LB;
+  if (!Early->comesBefore(Late)) {
+    std::swap(Early, Late);
+  }
+  for (auto It = std::next(Early->getIterator());
+       It != Early->getParent()->end() && &*It != Late; ++It) {
+    if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&*It)) {
+      if (sameStoragePointer(Store->getPointerOperand(),
+                             Early->getPointerOperand())) {
+        return false;
+      }
+    }
+    if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&*It)) {
+      std::set<const llvm::Function *> Active;
+      if (callWritesDynamicBasePointer(*Call, Active, 0)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool sameDynamicLengthValue(const llvm::Value *A, const llvm::Value *B,
+                            const DynamicArgBindings &Bindings) {
+  A = stripDynamicLengthCasts(A, Bindings);
+  B = stripDynamicLengthCasts(B, Bindings);
+  if (A == nullptr || B == nullptr) {
+    return false;
+  }
+  if (A == B) {
+    return true;
+  }
+  if (sameDynamicLengthLoadValue(A, B)) {
+    return true;
+  }
+  std::optional<llvm::APInt> CA = resolvedDynamicConstant(A, Bindings);
+  std::optional<llvm::APInt> CB = resolvedDynamicConstant(B, Bindings);
+  return CA.has_value() && CB.has_value() && *CA == *CB;
+}
+
+void analyzeDynamicReturnSite(const llvm::CallBase &Call,
+                              const llvm::Function &F,
+                              DynamicSiteEvidence &Evidence) {
+  if (Call.arg_size() < 3) {
+    return;
+  }
+  const llvm::Value *Buf = Call.getArgOperand(1);
+  const llvm::Value *Len = Call.getArgOperand(2);
+  if (Buf == nullptr || Len == nullptr || llvm::isa<llvm::Constant>(Buf)) {
+    return;
+  }
+  const auto *Sub = llvm::dyn_cast<llvm::BinaryOperator>(Len);
+  if (Sub == nullptr || Sub->getOpcode() != llvm::Instruction::Sub) {
+    return;
+  }
+  const DynamicArgBindings Empty;
+  if (!sameDynamicBufferBase(Sub->getOperand(1), Buf, Empty)) {
+    return;
+  }
+  const llvm::Value *End = Sub->getOperand(0);
+  if (End == nullptr || llvm::isa<llvm::Constant>(End)) {
+    return;
+  }
+  llvm::SmallPtrSet<const llvm::Value *, 16> DependsVisited;
+  if (!dynamicValueDependsOn(End, Buf, Empty, DependsVisited)) {
+    return;
+  }
+  Evidence.BaseFound = true;
+  unsigned Budget = DynamicEvidenceBudget;
+  std::set<const llvm::Function *> Active;
+  walkDynamicBufferWrites(F, Empty, Buf, Evidence, 0, Active, Budget);
+  DynamicEndFacts Facts;
+  llvm::SmallPtrSet<const llvm::Value *, 32> EndVisited;
+  std::set<const llvm::Function *> EndActive;
+  collectDynamicEndFacts(End, Empty, EndVisited, Facts, 0, EndActive, Budget);
+  Evidence.HasBytePadding = Facts.HasBytePadding;
+  Evidence.HasArrayStride = Facts.HasArrayStride;
+  Evidence.PaddingLengthValues = Facts.PaddingLengthValues;
+  for (const llvm::Value *PadLen : Evidence.PaddingLengthValues) {
+    for (const llvm::Value *Stored : Evidence.LengthStoreValues) {
+      if (sameDynamicLengthValue(PadLen, Stored, Empty)) {
+        Evidence.LengthMatchesPadding = true;
+        break;
+      }
+    }
+    if (Evidence.LengthMatchesPadding) {
+      break;
+    }
+  }
+  if (Evidence.SawOffset64Store && Evidence.SawOffset96Store) {
+    Evidence.HasFixedFieldWrites = true;
+  }
+  if (!Evidence.HasStorageDecodeEvidence) {
+    for (const llvm::Value *Stored : Evidence.LengthStoreValues) {
+      llvm::SmallPtrSet<const llvm::Value *, 32> DecodeVisited;
+      if (valueDerivesFromStorageDecode(Stored, F, Empty, DecodeVisited, 0)) {
+        Evidence.HasStorageDecodeEvidence = true;
+        break;
+      }
+    }
+  }
+}
+
+bool isStandardStringReturnName(llvm::StringRef Name) {
+  return Name == "name" || Name == "symbol" || Name == "tokenURI" ||
+         Name == "baseURI" || Name == "contractURI" || Name == "version" ||
+         Name == "uri" || Name == "CLOCK_MODE";
+}
+
+} // namespace
+
+std::vector<Parameter> readReturnsWithContext(
+    const llvm::Function &F, const StorageSlotMap *StorageSlots,
+    const ParameterTypeMap *ParameterTypes,
+    const std::vector<std::string> *ArgumentNames,
+    const std::string *FunctionName = nullptr, bool AllowDynamic = false) {
+  std::vector<const llvm::CallBase *> AllReturnCalls;
+  std::vector<std::optional<std::string>> AllReturnKinds;
+  std::vector<std::optional<llvm::APInt>> AllReturnLengths;
+  bool HasReturndataForward = false;
+  bool HasDynamicNonConstSite = false;
+  bool AllSitesDynamicNonConst = true;
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+      if (Call == nullptr || Call->arg_size() < 3) {
+        continue;
+      }
+      const llvm::Function *Callee = Call->getCalledFunction();
+      if (Callee == nullptr || Callee->getName() != "evm_return") {
         continue;
       }
       std::optional<std::string> ReturnKind =
           BodyBuilder::getStringMetadata(I, "notdec.solidity.abi_return");
+      std::optional<llvm::APInt> Len =
+          constantIntValue(Call->getArgOperand(2));
+      bool NonConstLen = !Len.has_value() || Len->ugt(UINT64_MAX);
+      if (ReturnKind.has_value() && *ReturnKind == "returndata_forward") {
+        HasReturndataForward = true;
+      }
+      bool DynamicNonConst = ReturnKind.has_value() &&
+                             *ReturnKind == "dynamic_candidate" &&
+                             NonConstLen;
+      if (DynamicNonConst) {
+        HasDynamicNonConstSite = true;
+      } else {
+        AllSitesDynamicNonConst = false;
+      }
+      AllReturnCalls.push_back(Call);
+      AllReturnKinds.push_back(std::move(ReturnKind));
+      AllReturnLengths.push_back(Len);
+    }
+  }
+  if (HasReturndataForward) {
+    return {};
+  }
+  if (HasDynamicNonConstSite) {
+    bool Eligible =
+        AllowDynamic && FunctionName != nullptr && !FunctionName->empty();
+    if (Eligible) {
+      llvm::StringRef IRName = F.getName();
+      if (IRName.starts_with("private_") ||
+          IRName.starts_with("public_fallback") ||
+          IRName.starts_with("public_receive") ||
+          *FunctionName == "fallback" || *FunctionName == "receive") {
+        Eligible = false;
+      }
+    }
+    if (Eligible) {
+      // The decode helper's runtime fallback executes `return(buf, len)`,
+      // which must never terminate an enclosing transaction when the entry is
+      // called from a non-dispatcher internal caller.
+      for (const llvm::Use &Use : F.uses()) {
+        const auto *Call = llvm::dyn_cast<llvm::CallBase>(Use.getUser());
+        if (Call == nullptr || Call->getCalledFunction() != &F) {
+          continue;
+        }
+        const llvm::Function *Caller = Call->getFunction();
+        if (Caller == nullptr) {
+          continue;
+        }
+        llvm::StringRef CallerName = Caller->getName();
+        const bool IsDispatcher =
+            CallerName == "main" || CallerName == "public_dispatcher" ||
+            CallerName.empty() || CallerName.contains("function_selector");
+        if (!IsDispatcher) {
+          Eligible = false;
+          break;
+        }
+      }
+    }
+    if (Eligible && AllSitesDynamicNonConst && !AllReturnCalls.empty()) {
+      const bool Whitelist = isStandardStringReturnName(*FunctionName);
+      bool AllPositive = true;
+      for (const llvm::CallBase *Call : AllReturnCalls) {
+        DynamicSiteEvidence Evidence;
+        analyzeDynamicReturnSite(*Call, F, Evidence);
+        if (std::getenv("NOTDEC_DYNAMIC_RETURN_DEBUG") != nullptr) {
+          llvm::errs() << "[dynamic-return] " << F.getName() << " name="
+                       << *FunctionName << " wl=" << Whitelist
+                       << " base=" << Evidence.BaseFound
+                       << " h32=" << Evidence.Header32
+                       << " off0bad=" << Evidence.Offset0Non32
+                       << " len=" << Evidence.HasLengthStore
+                       << " pad=" << Evidence.HasBytePadding
+                       << " padmatch=" << Evidence.LengthMatchesPadding
+                       << " stride=" << Evidence.HasArrayStride
+                       << " storage=" << Evidence.HasStorageDecodeEvidence
+                       << " copy=" << Evidence.HasDynamicByteCopy
+                       << " fixed=" << Evidence.HasFixedFieldWrites << "\n";
+        }
+        const bool Negative =
+            Evidence.Offset0Non32 || Evidence.HasArrayStride ||
+            Evidence.HasFixedFieldWrites;
+        const bool PositiveA =
+            Evidence.BaseFound && Evidence.Header32 &&
+            Evidence.HasLengthStore && Evidence.HasBytePadding &&
+            Evidence.LengthMatchesPadding && !Negative;
+        const bool PositiveB =
+            Evidence.BaseFound && Evidence.HasStorageDecodeEvidence &&
+            Evidence.Header32 && Evidence.HasLengthStore &&
+            !Negative;
+        if (!(PositiveA || PositiveB)) {
+          AllPositive = false;
+        }
+      }
+      if (AllPositive) {
+        if (Whitelist) {
+          return {Parameter{TypeRef{"string"}, "ret0", "memory", false}};
+        }
+        return {Parameter{TypeRef{"bytes"}, "ret0", "memory", false}};
+      }
+    }
+    return {};
+  }
+
+  std::optional<std::uint64_t> StaticReturnBytes;
+  std::vector<const llvm::CallBase *> ReturnCalls;
+  for (std::size_t Idx = 0; Idx < AllReturnCalls.size(); ++Idx) {
+    const llvm::CallBase *Call = AllReturnCalls[Idx];
+    const std::optional<std::string> &ReturnKind = AllReturnKinds[Idx];
+    std::optional<llvm::APInt> Len = AllReturnLengths[Idx];
       if (ReturnKind.has_value() && *ReturnKind == "returndata_forward") {
         return {};
       }
-      const auto *Len =
-          llvm::dyn_cast<llvm::ConstantInt>(Call->getArgOperand(2));
-      if (Len == nullptr || Len->getValue().ugt(UINT64_MAX)) {
-        return {};
-      }
-      std::uint64_t Bytes = Len->getZExtValue();
-      if (Bytes == 0 || Bytes % 32 != 0) {
-        if (ReturnKind.has_value() && *ReturnKind == "dynamic_candidate") {
-          return {};
-        }
-        continue;
-      }
-      if (StaticReturnBytes.has_value() && *StaticReturnBytes != Bytes) {
-        return {};
-      }
-      StaticReturnBytes = Bytes;
-      ReturnCalls.push_back(Call);
+    if (!Len.has_value() || Len->ugt(UINT64_MAX)) {
+      return {};
     }
+    std::uint64_t Bytes = Len->getZExtValue();
+    if (Bytes == 0 || Bytes % 32 != 0) {
+      if (ReturnKind.has_value() && *ReturnKind == "dynamic_candidate") {
+        return {};
+      }
+      continue;
+    }
+    if (StaticReturnBytes.has_value() && *StaticReturnBytes != Bytes) {
+      return {};
+    }
+    StaticReturnBytes = Bytes;
+    ReturnCalls.push_back(Call);
   }
   if (!StaticReturnBytes.has_value()) {
     return {};
@@ -6520,7 +8534,11 @@ Contract Reader::readContract(const llvm::Module &M,
     Result.Functions.push_back(std::move(Fallback));
   }
 
-  for (const std::string &Intrinsic : BodyBuilder::usedIntrinsics()) {
+  std::set<std::string> Intrinsics = BodyBuilder::usedIntrinsics();
+  if (Intrinsics.count("__evm_decode_string") != 0) {
+    Intrinsics.insert("__evm_decode_bytes");
+  }
+  for (const std::string &Intrinsic : Intrinsics) {
     Function Prelude = makeIntrinsicFunction(Intrinsic);
     if (!Prelude.Name.empty()) {
       Result.Functions.push_back(std::move(Prelude));
@@ -6825,7 +8843,8 @@ Function Reader::readFunction(const llvm::Function &F,
 
   Result.Visibility = "public";
   Result.Returns = readReturnsWithContext(F, StorageSlots, &ParameterTypes,
-                                          &ArgumentNames);
+                                          &ArgumentNames, &Result.Name,
+                                          /*AllowDynamic=*/true);
   const bool IsPayable = functionIsPayable(F, HasSiblingNonpayable);
   if (IsPayable) {
     Result.StateMutability = "payable";
@@ -6934,7 +8953,8 @@ Function Reader::readOutlinedFunction(
     }
     AssignEntryExtraArgNames();
     Result.Returns = readReturnsWithContext(F, StorageSlots, &ParameterTypes,
-                                            &ArgumentNames);
+                                            &ArgumentNames, &Result.Name,
+                                            /*AllowDynamic=*/true);
   }
   const bool BodyIsPayable =
       Mode == OutlinedEntryMode::Fallback

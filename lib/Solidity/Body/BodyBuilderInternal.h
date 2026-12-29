@@ -341,6 +341,8 @@ formatMultiWordReturn(const llvm::CallBase &Call,
                       std::set<const llvm::StoreInst *> *ConsumedStores =
                           nullptr);
 std::optional<Statement> formatRawReturnEscape(const llvm::CallBase &Call);
+std::optional<Statement>
+formatDynamicStringBytesReturn(const llvm::CallBase &Call);
 std::optional<ExprPtr>
 renderOutlinedArgumentValue(const llvm::Value *Value,
                             const StorageSlotMap *StorageSlots,

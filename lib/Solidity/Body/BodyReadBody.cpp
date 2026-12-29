@@ -3526,6 +3526,11 @@ Block readBody(const llvm::Function &F,
             continue;
           }
           if (std::optional<Statement> Return =
+                  formatDynamicStringBytesReturn(*Call)) {
+            Out.push_back(addPayload(Payloads, std::move(*Return)));
+            continue;
+          }
+          if (std::optional<Statement> Return =
                   formatRawReturnEscape(*Call)) {
             Out.push_back(addPayload(Payloads, std::move(*Return)));
             continue;
