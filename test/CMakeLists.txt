@@ -182,6 +182,17 @@ add_test(NAME pointer-diff-codegen
   COMMAND pointer-diff-codegen-test
 )
 
+add_executable(cast-cmp-intmin-test
+  cast_cmp_intmin_test.cpp
+)
+target_link_libraries(cast-cmp-intmin-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME cast-cmp-intmin
+  COMMAND cast-cmp-intmin-test
+)
+
 add_test(NAME cgen-syntax-regressions
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/cgen_syntax_regressions.py
           --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>

@@ -19,17 +19,129 @@ bool isPointerLikeQualType(clang::QualType QT) {
                           QT->isFunctionType());
 }
 
-clang::QualType getPointerWidthUnsignedIntTy(clang::ASTContext &Ctx,
-                                             TypeBuilder &TB) {
-  clang::QualType Ty =
-      Ctx.getIntTypeForBitwidth(TB.getPointerSizeInBits(), 0);
+clang::QualType getPointerWidthIntTy(clang::ASTContext &Ctx, TypeBuilder &TB,
+                                     bool Signed) {
+  clang::QualType Ty = Signed ? Ctx.getIntPtrType() : Ctx.getUIntPtrType();
   if (Ty.isNull()) {
-    Ty = Ctx.getIntTypeForBitwidth(64, 0);
+    Ty = Ctx.getIntTypeForBitwidth(TB.getPointerSizeInBits(),
+                                   Signed ? 1 : 0);
   }
   if (Ty.isNull()) {
-    Ty = Ctx.UnsignedLongTy;
+    Ty = Signed ? Ctx.LongTy : Ctx.UnsignedLongTy;
   }
   return Ty;
+}
+
+clang::QualType getPointerWidthUnsignedIntTy(clang::ASTContext &Ctx,
+                                             TypeBuilder &TB) {
+  return getPointerWidthIntTy(Ctx, TB, false);
+}
+
+// Like createCStyleCastExpr, but never strips an existing outer cast from the
+// operand.  Two-step casts depend on both CStyleCastExpr nodes surviving in
+// the AST.
+clang::Expr *createCStyleCastNoStrip(clang::ASTContext &Ctx,
+                                     clang::QualType QT,
+                                     clang::ExprValueKind VK,
+                                     clang::CastKind CK, clang::Expr *Sub) {
+  assert(!QT.isNull());
+  if (QT->canDecayToPointerType()) {
+    QT = Ctx.getDecayedType(QT);
+  }
+  return clang::CStyleCastExpr::Create(
+      Ctx, QT, VK, CK,
+      addParenthesis<clang::CStyleCastExpr>(Ctx, Sub, true), nullptr,
+      clang::FPOptionsOverride(), Ctx.getTrivialTypeSourceInfo(QT),
+      clang::SourceLocation(), clang::SourceLocation());
+}
+
+clang::Expr *decayArrayOrFunctionExpr(clang::ASTContext &Ctx,
+                                      clang::Expr *E) {
+  if (E == nullptr) {
+    return nullptr;
+  }
+  clang::QualType QT = E->getType();
+  if (QT.isNull() ||
+      (!QT->isArrayType() && !QT->isFunctionType())) {
+    return E;
+  }
+  clang::CastKind DecayKind = QT->isArrayType()
+                                  ? clang::CK_ArrayToPointerDecay
+                                  : clang::CK_FunctionToPointerDecay;
+  clang::QualType DecayedTy = Ctx.getDecayedType(QT);
+  return clang::ImplicitCastExpr::Create(
+      Ctx, DecayedTy, DecayKind, E, nullptr, clang::VK_PRValue,
+      clang::FPOptionsOverride());
+}
+
+clang::QualType getDecayedPointerLikeTy(clang::ASTContext &Ctx,
+                                        const clang::Expr *E) {
+  if (E == nullptr) {
+    return clang::QualType();
+  }
+  clang::QualType QT = E->getType();
+  if (QT.isNull()) {
+    return QT;
+  }
+  if (QT->isArrayType() || QT->isFunctionType()) {
+    QT = Ctx.getDecayedType(QT);
+  }
+  return QT;
+}
+
+bool isPointerLikeExpr(clang::ASTContext &Ctx, const clang::Expr *E) {
+  clang::QualType QT = getDecayedPointerLikeTy(Ctx, E);
+  return !QT.isNull() &&
+         (QT->isAnyPointerType() || QT->isPointerType());
+}
+
+bool isFunctionPointerTy(clang::QualType Decayed) {
+  return !Decayed.isNull() &&
+         (Decayed->isFunctionPointerType() ||
+          (Decayed->isPointerType() &&
+           Decayed->getPointeeType()->isFunctionType()));
+}
+
+clang::Expr *coerceExprToIntegerNoStrip(clang::ASTContext &Ctx,
+                                        clang::Expr *E,
+                                        clang::QualType IntTy) {
+  if (E == nullptr) {
+    return nullptr;
+  }
+  if (IntTy.isNull()) {
+    IntTy = Ctx.getIntPtrType();
+    if (IntTy.isNull()) {
+      IntTy = Ctx.LongTy;
+    }
+  }
+  clang::QualType SrcTy = E->getType();
+  if (SrcTy.isNull()) {
+    return E;
+  }
+  if (SrcTy->isIntegerType()) {
+    if (Ctx.hasSameType(Ctx.getCanonicalType(SrcTy),
+                        Ctx.getCanonicalType(IntTy))) {
+      return E;
+    }
+    return createCStyleCastNoStrip(Ctx, IntTy, clang::VK_PRValue,
+                                   clang::CK_IntegralCast, E);
+  }
+  clang::Expr *Src = decayArrayOrFunctionExpr(Ctx, E);
+  SrcTy = Src->getType();
+  if (SrcTy->isAnyPointerType() || SrcTy->isNullPtrType()) {
+    return createCStyleCastNoStrip(Ctx, IntTy, clang::VK_PRValue,
+                                   clang::CK_PointerToIntegral, Src);
+  }
+  if (SrcTy->isFloatingType()) {
+    return createCStyleCastNoStrip(Ctx, IntTy, clang::VK_PRValue,
+                                   clang::CK_FloatingToIntegral, Src);
+  }
+  if (SrcTy->isEnumeralType() || SrcTy->isBooleanType()) {
+    return createCStyleCastNoStrip(Ctx, IntTy, clang::VK_PRValue,
+                                   clang::CK_IntegralCast, Src);
+  }
+  return createCStyleCastNoStrip(Ctx, IntTy, clang::VK_PRValue,
+                                 clang::CK_BitCast, Src);
 }
 
 clang::QualType getUnsignedIntTypeForBitwidth(clang::ASTContext &Ctx,
@@ -185,9 +297,81 @@ clang::Expr *createCCast(clang::ASTContext &Ctx, ExprBuilder &EB,
     ck = clang::CK_BitCast;
   }
 
-  clang::Expr *expr =
-      createCStyleCastExpr(Ctx, destTy, clang::VK_PRValue, ck, Val);
-  return expr;
+  if (srcTy->isPointerType() && destTy->isIntegerType() &&
+      !destTy->isBooleanType()) {
+    const unsigned SrcSize = Ctx.getTypeSize(srcTy);
+    const unsigned DestSize = Ctx.getTypeSize(destTy);
+    if (SrcSize != DestSize) {
+      // LLVM ptrtoint widening is a zero extension, so use an unsigned
+      // pointer-width intermediate in that direction.
+      const bool WantSigned =
+          (DestSize < SrcSize) && destTy->isSignedIntegerType();
+      clang::QualType PtrIntTy = getPointerWidthIntTy(Ctx, TB, WantSigned);
+      clang::Expr *Inner = createCStyleCastNoStrip(
+          Ctx, PtrIntTy, clang::VK_PRValue, clang::CK_PointerToIntegral, Val);
+      return createCStyleCastNoStrip(
+          Ctx, destTy, clang::VK_PRValue, clang::CK_IntegralCast, Inner);
+    }
+  } else if (srcTy->isIntegerType() && !srcTy->isBooleanType() &&
+             destTy->isPointerType()) {
+    const unsigned SrcSize = Ctx.getTypeSize(srcTy);
+    const unsigned DestSize = Ctx.getTypeSize(destTy);
+    if (SrcSize != DestSize) {
+      bool IsZeroLiteral = false;
+      if (auto *IL = llvm::dyn_cast<clang::IntegerLiteral>(Val)) {
+        IsZeroLiteral = IL->getValue().isZero();
+      }
+      if (!IsZeroLiteral) {
+        clang::Expr *Inner = nullptr;
+        const bool ZeroExtend = OpCode == llvm::Instruction::ZExt ||
+                                OpCode == llvm::Instruction::IntToPtr;
+        if (ZeroExtend) {
+          clang::QualType UPtrTy = getPointerWidthIntTy(Ctx, TB, false);
+          if (srcTy->isSignedIntegerType()) {
+            clang::QualType USrcTy = Ctx.getCorrespondingUnsignedType(srcTy);
+            if (USrcTy.isNull()) {
+              USrcTy = Ctx.getIntTypeForBitwidth(SrcSize, 0);
+            }
+            Inner = USrcTy.isNull()
+                        ? Val
+                        : createCStyleCastNoStrip(
+                              Ctx, USrcTy, clang::VK_PRValue,
+                              clang::CK_IntegralCast, Val);
+          } else {
+            Inner = Val;
+          }
+          Inner = createCStyleCastNoStrip(
+              Ctx, UPtrTy, clang::VK_PRValue, clang::CK_IntegralCast, Inner);
+        } else if (OpCode == llvm::Instruction::SExt) {
+          clang::QualType SPtrTy = getPointerWidthIntTy(Ctx, TB, true);
+          if (srcTy->isUnsignedIntegerType()) {
+            clang::QualType SSrcTy = Ctx.getCorrespondingSignedType(srcTy);
+            if (SSrcTy.isNull()) {
+              SSrcTy = Ctx.getIntTypeForBitwidth(SrcSize, 1);
+            }
+            Inner = SSrcTy.isNull()
+                        ? Val
+                        : createCStyleCastNoStrip(
+                              Ctx, SSrcTy, clang::VK_PRValue,
+                              clang::CK_IntegralCast, Val);
+          } else {
+            Inner = Val;
+          }
+          Inner = createCStyleCastNoStrip(
+              Ctx, SPtrTy, clang::VK_PRValue, clang::CK_IntegralCast, Inner);
+        } else {
+          clang::QualType MidTy =
+              getPointerWidthIntTy(Ctx, TB, srcTy->isSignedIntegerType());
+          Inner = createCStyleCastNoStrip(
+              Ctx, MidTy, clang::VK_PRValue, clang::CK_IntegralCast, Val);
+        }
+        return createCStyleCastNoStrip(
+            Ctx, destTy, clang::VK_PRValue, clang::CK_IntegralToPointer,
+            Inner);
+      }
+    }
+  }
+  return createCStyleCastExpr(Ctx, destTy, clang::VK_PRValue, ck, Val);
 }
 Conversion getSignedness(llvm::Instruction::BinaryOps op) {
   switch (op) {
@@ -530,14 +714,53 @@ clang::Expr *handleCmp(clang::ASTContext &Ctx, TypeBuilder &TB, ExprBuilder &EB,
       return nullptr;
     }
     if (op == clang::BO_EQ || op == clang::BO_NE) {
-      // ensure both pointer type or integer type, for eq and ne.
-      if (lhs->getType()->isAnyPointerType() &&
-          !rhs->getType()->isAnyPointerType()) {
-        rhs = TB.checkCast(rhs, lhs->getType());
-      }
-      if (!lhs->getType()->isAnyPointerType() &&
-          rhs->getType()->isAnyPointerType()) {
-        lhs = TB.checkCast(lhs, rhs->getType());
+      const bool LhsPtrLike = isPointerLikeExpr(Ctx, lhs);
+      const bool RhsPtrLike = isPointerLikeExpr(Ctx, rhs);
+      if (LhsPtrLike && RhsPtrLike) {
+        clang::QualType LhsDecayed = getDecayedPointerLikeTy(Ctx, lhs);
+        clang::QualType RhsDecayed = getDecayedPointerLikeTy(Ctx, rhs);
+        const bool HasFuncPtr =
+            isFunctionPointerTy(LhsDecayed) ||
+            isFunctionPointerTy(RhsDecayed);
+        if (HasFuncPtr) {
+          clang::QualType UPtrTy = getPointerWidthIntTy(Ctx, TB, false);
+          lhs = coerceExprToIntegerNoStrip(Ctx, lhs, UPtrTy);
+          rhs = coerceExprToIntegerNoStrip(Ctx, rhs, UPtrTy);
+        } else {
+          clang::QualType LhsPointee = LhsDecayed->getPointeeType();
+          clang::QualType RhsPointee = RhsDecayed->getPointeeType();
+          const bool HasVoid =
+              LhsPointee->isVoidType() || RhsPointee->isVoidType();
+          const bool SamePointee = Ctx.hasSameType(
+              Ctx.getCanonicalType(LhsPointee),
+              Ctx.getCanonicalType(RhsPointee));
+          if (!HasVoid && !SamePointee) {
+            const bool HasVolatile =
+                LhsPointee.isVolatileQualified() ||
+                RhsPointee.isVolatileQualified();
+            clang::QualType TargetPointee = Ctx.VoidTy.withConst();
+            if (HasVolatile) {
+              TargetPointee = TargetPointee.withVolatile();
+            }
+            clang::QualType TargetTy = Ctx.getPointerType(TargetPointee);
+            lhs = createCStyleCastNoStrip(
+                Ctx, TargetTy, clang::VK_PRValue, clang::CK_BitCast,
+                decayArrayOrFunctionExpr(Ctx, lhs));
+            rhs = createCStyleCastNoStrip(
+                Ctx, TargetTy, clang::VK_PRValue, clang::CK_BitCast,
+                decayArrayOrFunctionExpr(Ctx, rhs));
+          }
+        }
+      } else {
+        // ensure both pointer type or integer type, for eq and ne.
+        if (lhs->getType()->isAnyPointerType() &&
+            !rhs->getType()->isAnyPointerType()) {
+          rhs = TB.checkCast(rhs, lhs->getType());
+        }
+        if (!lhs->getType()->isAnyPointerType() &&
+            rhs->getType()->isAnyPointerType()) {
+          lhs = TB.checkCast(lhs, rhs->getType());
+        }
       }
     } else {
       auto IsPointerLike = [](const clang::Expr *E) {
@@ -554,7 +777,42 @@ clang::Expr *handleCmp(clang::ASTContext &Ctx, TypeBuilder &TB, ExprBuilder &EB,
       const bool LhsPointerLike = IsPointerLike(lhs);
       const bool RhsPointerLike = IsPointerLike(rhs);
       if (LhsPointerLike && RhsPointerLike) {
-        // 双侧都是指针/数组：保留原指针比较（数组参数自然衰变）。
+        clang::QualType LhsDecayed = getDecayedPointerLikeTy(Ctx, lhs);
+        clang::QualType RhsDecayed = getDecayedPointerLikeTy(Ctx, rhs);
+        const bool HasFuncPtr =
+            isFunctionPointerTy(LhsDecayed) ||
+            isFunctionPointerTy(RhsDecayed);
+        if (HasFuncPtr) {
+          lhs = coerceExprToIntegerNoStrip(Ctx, lhs, IntTy);
+          rhs = coerceExprToIntegerNoStrip(Ctx, rhs, IntTy);
+        } else {
+          clang::QualType LhsPointee = LhsDecayed->getPointeeType();
+          clang::QualType RhsPointee = RhsDecayed->getPointeeType();
+          const bool HasVoid =
+              LhsPointee->isVoidType() || RhsPointee->isVoidType();
+          const bool HasIncomplete =
+              LhsPointee->isIncompleteType() ||
+              RhsPointee->isIncompleteType();
+          const bool HasVolatile =
+              LhsPointee.isVolatileQualified() ||
+              RhsPointee.isVolatileQualified();
+          const bool SameCanon = Ctx.hasSameType(
+              LhsDecayed.getUnqualifiedType(),
+              RhsDecayed.getUnqualifiedType());
+          if (!(SameCanon && !HasVoid && !HasIncomplete)) {
+            clang::QualType TargetPointee = Ctx.CharTy.withConst();
+            if (HasVolatile) {
+              TargetPointee = TargetPointee.withVolatile();
+            }
+            clang::QualType TargetTy = Ctx.getPointerType(TargetPointee);
+            lhs = createCStyleCastNoStrip(
+                Ctx, TargetTy, clang::VK_PRValue, clang::CK_BitCast,
+                decayArrayOrFunctionExpr(Ctx, lhs));
+            rhs = createCStyleCastNoStrip(
+                Ctx, TargetTy, clang::VK_PRValue, clang::CK_BitCast,
+                decayArrayOrFunctionExpr(Ctx, rhs));
+          }
+        }
       } else if (LhsPointerLike || RhsPointerLike ||
                  !IsArithmeticComparable(lhs) ||
                  !IsArithmeticComparable(rhs)) {

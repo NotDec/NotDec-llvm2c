@@ -1121,11 +1121,38 @@ void StmtPrinter::VisitIntegerLiteral(IntegerLiteral *Node) {
     OS << Expr;
     return;
   }
+  const auto *BT = Node->getType()->getAs<BuiltinType>();
+  if (isSigned && Val.getBitWidth() <= 64 && Val.isMinSignedValue() &&
+      BT != nullptr) {
+    const char *Suffix = nullptr;
+    switch (BT->getKind()) {
+    case BuiltinType::Int:
+      Suffix = "";
+      break;
+    case BuiltinType::Long:
+      Suffix = "L";
+      break;
+    case BuiltinType::LongLong:
+      Suffix = "LL";
+      break;
+    default:
+      break;
+    }
+    if (Suffix != nullptr) {
+      // Avoid printing a bare minimum signed value whose positive part is
+      // implicitly unsigned (e.g. -9223372036854775808L).  Emit a standard C
+      // expression that keeps the exact signed minimum value and type.
+      OS << "(-"
+         << llvm::toString(
+                llvm::APInt::getSignedMaxValue(Val.getBitWidth()), 10, true)
+         << Suffix << " - 1" << Suffix << ")";
+      return;
+    }
+  }
   OS << llvm::toString(Node->getValue(), 10, isSigned);
 
   // Decompiler-generated wide integer literals may use _BitInt(N), which has no
   // C integer suffix to print here.
-  const auto *BT = Node->getType()->getAs<BuiltinType>();
   if (BT == nullptr) {
     return;
   }
@@ -1625,6 +1652,66 @@ void StmtPrinter::VisitCStyleCastExpr(CStyleCastExpr *Node) {
       OS << "long";
     }
     OS << ')';
+  } else if (Context != nullptr) {
+    // Printing-time fallback for single-step pointer<->integer casts emitted
+    // outside createCCast (deref, TB.checkCast, GEPLowering, etc.).  Insert
+    // an explicit pointer-width integer intermediate so clang does not warn
+    // about width-mismatched pointer/integer casts.
+    clang::QualType DstQ = Node->getType();
+    clang::QualType SrcQ = Node->getSubExpr()->getType();
+    if (!DstQ.isNull() && !SrcQ.isNull() && DstTy != nullptr &&
+        SrcTy != nullptr) {
+      const bool SrcPointerLike =
+          SrcTy->isPointerType() || SrcTy->canDecayToPointerType();
+      const bool DstPointer = DstTy->isPointerType();
+      const bool SrcIntNonBool =
+          SrcTy->isIntegerType() && !SrcTy->isBooleanType();
+      const bool DstIntNonBool =
+          DstTy->isIntegerType() && !DstTy->isBooleanType();
+      auto PrintMidCast = [&](bool UseUnsigned) {
+        OS << '(';
+        clang::QualType Mid = UseUnsigned ? Context->getUIntPtrType()
+                                          : Context->getIntPtrType();
+        if (Mid.isNull()) {
+          OS << (UseUnsigned ? "unsigned long" : "long");
+        } else {
+          Mid.print(OS, Policy);
+        }
+        OS << ')';
+      };
+      if (DstIntNonBool && SrcPointerLike) {
+        // Pointer -> narrower/wider non-bool integer.  Decayable operands
+        // (arrays/functions) carry pointer width for the cast.
+        clang::QualType SrcWidthQ = SrcQ;
+        if (!SrcTy->isPointerType() && SrcTy->canDecayToPointerType()) {
+          SrcWidthQ = Context->getDecayedType(SrcQ);
+        }
+        const unsigned DstSize = Context->getTypeSize(DstQ);
+        const unsigned SrcSize = Context->getTypeSize(SrcWidthQ);
+        if (DstSize != SrcSize) {
+          // Widening beyond pointer width is a zero extension (LLVM ptrtoint
+          // semantics), so use the unsigned pointer-width intermediate there.
+          const bool UseUnsigned =
+              DstSize > SrcSize || !DstTy->isSignedIntegerType();
+          PrintMidCast(UseUnsigned);
+        }
+      } else if (DstPointer && SrcIntNonBool) {
+        const unsigned DstSize = Context->getTypeSize(DstQ);
+        const unsigned SrcSize = Context->getTypeSize(SrcQ);
+        if (DstSize != SrcSize) {
+          const clang::Expr *Sub =
+              Node->getSubExpr()->IgnoreParenImpCasts();
+          const auto *IL = llvm::dyn_cast<clang::IntegerLiteral>(Sub);
+          const bool IsZeroLiteral =
+              IL != nullptr && IL->getValue().isZero();
+          if (!IsZeroLiteral) {
+            // Preserve the single-step C cast's sign semantics: signed
+            // sources extend through long, unsigned through unsigned long.
+            PrintMidCast(!SrcTy->isSignedIntegerType());
+          }
+        }
+      }
+    }
   }
   PrintExpr(Node->getSubExpr());
 }
