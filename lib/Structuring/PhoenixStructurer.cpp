@@ -616,6 +616,52 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
               (Block->Terminator == TerminatorKind::Fallthrough &&
                Block->Successors.empty()));
     };
+    // A terminal guard's other arm (the follow node) may have any number of
+    // successors as long as neither the follow node itself nor one of its
+    // immediate successors loops back into the guard header.
+    auto FollowAllowsReduction = [&](GraphNodeId CandidateFollowId) {
+      if (CandidateFollowId == InvalidGraphNodeId ||
+          CandidateFollowId == HeaderId ||
+          Graph.hasEdge(CandidateFollowId, HeaderId)) {
+        return false;
+      }
+      const MutableRegionNode *Candidate = Graph.getNode(CandidateFollowId);
+      if (Candidate == nullptr) {
+        return false;
+      }
+      for (GraphNodeId Succ : Candidate->Succs) {
+        if (Succ == HeaderId || Graph.hasEdge(Succ, HeaderId)) {
+          return false;
+        }
+      }
+      // A multi-successor follow may still be inside a cycle that only
+      // reaches the guard header through several steps.  Collapsing the
+      // guard there would hide a loop edge from the cyclic schemas (and
+      // break their terminal-exit inlining), so require the whole follow
+      // continuation to be unable to reach the header.
+      if (Candidate->Succs.size() > 1) {
+        std::vector<GraphNodeId> Worklist = Candidate->Succs;
+        std::set<GraphNodeId> Seen;
+        while (!Worklist.empty()) {
+          GraphNodeId Current = Worklist.back();
+          Worklist.pop_back();
+          if (Current == HeaderId) {
+            return false;
+          }
+          if (!Seen.insert(Current).second) {
+            continue;
+          }
+          const MutableRegionNode *CurrentNode = Graph.getNode(Current);
+          if (CurrentNode == nullptr) {
+            continue;
+          }
+          for (GraphNodeId Next : CurrentNode->Succs) {
+            Worklist.push_back(Next);
+          }
+        }
+      }
+      return true;
+    };
 
     if (TrueNode->Preds.size() == 1 && TrueNode->Succs.size() == 1 &&
         TrueNode->Succs[0] == FalseId) {
@@ -643,19 +689,13 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
       Pattern = 6;
     } else if (TrueNode->Preds.size() == 1 &&
                IsTerminalNode(TrueNode) &&
-               (FalseNode->Succs.empty() ||
-                (FalseNode->Succs.size() == 1 &&
-                 FalseNode->Succs[0] != HeaderId &&
-                 !Graph.hasEdge(FalseNode->Succs[0], HeaderId)))) {
+               FollowAllowsReduction(FalseId)) {
       ThenId = TrueId;
       FollowId = FalseId;
       Pattern = 4;
     } else if (FalseNode->Preds.size() == 1 &&
                IsTerminalNode(FalseNode) &&
-               (TrueNode->Succs.empty() ||
-                (TrueNode->Succs.size() == 1 &&
-                 TrueNode->Succs[0] != HeaderId &&
-                 !Graph.hasEdge(TrueNode->Succs[0], HeaderId)))) {
+               FollowAllowsReduction(TrueId)) {
       ThenId = FalseId;
       FollowId = TrueId;
       NegateCondition = true;
@@ -3960,8 +4000,33 @@ bool foldGuardedForwardSkipIntoSequence(const StructuredCFG &Cfg,
     }
 
     BlockId SkipTarget = InvalidBlockId;
-    if (!gotoTargetDeep(Tree, GuardSnapshot.Then, SkipTarget)) {
-      continue;
+    bool ThenIsPureGoto = false;
+    std::vector<NodeId> ThenBodyChildren;
+    BlockId OtherArmEntry = InvalidBlockId;
+    if (gotoTargetDeep(Tree, GuardSnapshot.Then, SkipTarget)) {
+      ThenIsPureGoto = true;
+      OtherArmEntry = SkipTarget;
+    } else {
+      // Also fold a non-empty guard arm that ends in an unconditional jump to
+      // the same forward skip target:
+      // "if (c) { Body1...; goto L; } Body2...; L:"
+      //   -> "if (c) { Body1...; } else { Body2...; } L:".
+      const StructuredNode *ThenNode = Tree.getNode(GuardSnapshot.Then);
+      if (ThenNode == nullptr ||
+          ThenNode->Kind != StructuredNodeKind::Sequence ||
+          ThenNode->Children.size() < 2) {
+        continue;
+      }
+      if (!gotoTargetDeep(Tree, ThenNode->Children.back(), SkipTarget) ||
+          SkipTarget == InvalidBlockId) {
+        continue;
+      }
+      ThenBodyChildren.assign(ThenNode->Children.begin(),
+                              ThenNode->Children.end() - 1);
+      OtherArmEntry = followingEntryBlock(Tree, GuardSnapshot.Then);
+      if (OtherArmEntry == InvalidBlockId) {
+        continue;
+      }
     }
 
     unsigned TargetIndex = Children.size();
@@ -3983,6 +4048,25 @@ bool foldGuardedForwardSkipIntoSequence(const StructuredCFG &Cfg,
     for (unsigned I = GuardIndex + 1; I < TargetIndex; ++I) {
       collectSubtreeBlocks(Tree, Children[I], WrappedBlocks,
                            WrappedVisited);
+    }
+
+    // The guard arm's own blocks must stay disjoint from the wrapped segment
+    // and must not contain the skip target label.
+    std::set<BlockId> ThenBlocks;
+    std::set<NodeId> ThenVisited;
+    collectSubtreeBlocks(Tree, GuardSnapshot.Then, ThenBlocks, ThenVisited);
+    if (ThenBlocks.count(SkipTarget) != 0) {
+      continue;
+    }
+    bool ThenOverlapsWrapped = false;
+    for (BlockId Block : ThenBlocks) {
+      if (WrappedBlocks.count(Block) != 0) {
+        ThenOverlapsWrapped = true;
+        break;
+      }
+    }
+    if (ThenOverlapsWrapped) {
+      continue;
     }
 
     // (b) Reject when an already rendered transfer outside the wrapped range
@@ -4009,15 +4093,23 @@ bool foldGuardedForwardSkipIntoSequence(const StructuredCFG &Cfg,
     // under the guard.
     if (hasExternalEntryIntoWrappedSegment(Cfg, WrappedBlocks,
                                            GuardSnapshot.Block,
-                                           SkipTarget)) {
+                                           OtherArmEntry)) {
       continue;
     }
 
     // (d) Keep Children[TargetIndex] (the label for SkipTarget) in place.
     StructuredNode FoldedIf = GuardSnapshot;
-    FoldedIf.ConditionNegated = !FoldedIf.ConditionNegated;
-    FoldedIf.Then = buildSequenceFromRange(Tree, Children,
-                                           GuardIndex + 1, TargetIndex);
+    if (ThenIsPureGoto) {
+      FoldedIf.ConditionNegated = !FoldedIf.ConditionNegated;
+      FoldedIf.Then = buildSequenceFromRange(Tree, Children,
+                                             GuardIndex + 1, TargetIndex);
+    } else {
+      FoldedIf.Then =
+          buildSequenceFromRange(Tree, ThenBodyChildren, 0,
+                                 ThenBodyChildren.size());
+      FoldedIf.Else = buildSequenceFromRange(Tree, Children,
+                                             GuardIndex + 1, TargetIndex);
+    }
     NodeId ReplacementId = Tree.addNode(std::move(FoldedIf));
 
     std::vector<NodeId> NewChildren;

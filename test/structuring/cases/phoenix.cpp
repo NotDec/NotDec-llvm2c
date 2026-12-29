@@ -939,6 +939,12 @@ NodeId addFoldReturn(StructuredTree &Tree) {
   return Tree.addNode(std::move(Node));
 }
 
+NodeId addFoldUnreachable(StructuredTree &Tree) {
+  StructuredNode Node;
+  Node.Kind = StructuredNodeKind::Unreachable;
+  return Tree.addNode(std::move(Node));
+}
+
 NodeId addFoldBreak(StructuredTree &Tree) {
   StructuredNode Node;
   Node.Kind = StructuredNodeKind::Break;
@@ -1588,4 +1594,183 @@ void testPhoenixFoldForwardGotoEmptyIfBecomesEmptySequence() {
   assert(FoldedIf->Children.empty());
   assert(treeBlockCount(Tree, RootId, 4) == 1);
   assert(phoenixCountKindBlock(Tree, RootId, StructuredNodeKind::If, 1) == 0);
+}
+
+void testPhoenixFoldNonEmptyGuardArmIntoIfElse() {
+  // A guard whose non-empty Then arm ends in an unconditional goto to the
+  // following skip label:
+  //   if (c) { Label20, BB20, if (g) revert, goto 30; }
+  //   Label11, BB11, Label12, BB12, Label30 ...
+  // folds into an if/else and removes the goto to 30.
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {}));
+  Cfg.addBlock(branchBlock(10, {20, 11}));
+  Cfg.addBlock(branchBlock(20, {21, 30}));
+  CFGBlock Revert = block(21, {});
+  Revert.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert));
+  Cfg.addBlock(block(11, {12}));
+  Cfg.addBlock(block(12, {30}));
+  CFGBlock Exit = block(30, {});
+  Exit.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit));
+
+  StructuredTree Tree;
+  NodeId InnerRevertIf = addFoldIf(
+      Tree, 20,
+      addFoldSequence(Tree, {addFoldLabel(Tree, 21), addFoldBlock(Tree, 21),
+                             addFoldUnreachable(Tree)}),
+      InvalidNodeId, 7);
+  NodeId GuardThen = addFoldSequence(
+      Tree, {addFoldLabel(Tree, 20), addFoldBlock(Tree, 20), InnerRevertIf,
+             addFoldGoto(Tree, 30)});
+  NodeId Guard = addFoldIf(Tree, 10, GuardThen, InvalidNodeId, 7);
+  NodeId Root = addFoldSequence(
+      Tree, {Guard, addFoldLabel(Tree, 11), addFoldBlock(Tree, 11),
+             addFoldLabel(Tree, 12), addFoldBlock(Tree, 12),
+             addFoldLabel(Tree, 30), addFoldBlock(Tree, 30),
+             addFoldReturn(Tree)});
+
+  NodeId RootId = finalizeInjectedTree(Cfg, Tree, Root);
+  assert(RootId != InvalidNodeId);
+  assert(treeKindCount(Tree, RootId, StructuredNodeKind::Goto) == 0);
+  const StructuredNode *Folded =
+      findFirstNodeKind(Tree, RootId, StructuredNodeKind::If);
+  assert(Folded != nullptr && Folded->Block == 10);
+  assert(Folded->Then != InvalidNodeId && Folded->Else != InvalidNodeId);
+  assert(!Folded->ConditionNegated);
+  assert(treeBlockCount(Tree, Folded->Then, 20) == 1);
+  assert(treeBlockCount(Tree, Folded->Then, 21) == 1);
+  assert(treeBlockCount(Tree, Folded->Else, 11) == 1);
+  assert(treeBlockCount(Tree, Folded->Else, 12) == 1);
+  assert(treeBlockCount(Tree, Folded->Else, 20) == 0);
+  assert(treeBlockCount(Tree, RootId, 30) == 1);
+  assert(treeContainsBlockKind(Tree, RootId, StructuredNodeKind::Label, 30));
+}
+
+void testPhoenixFoldNonEmptyGuardArmRejectsExternalPredecessor() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {}));
+  Cfg.addBlock(branchBlock(10, {20, 11}));
+  Cfg.addBlock(branchBlock(20, {21, 30}));
+  CFGBlock Revert = block(21, {});
+  Revert.Terminator = TerminatorKind::Unreachable;
+  Cfg.addBlock(std::move(Revert));
+  Cfg.addBlock(block(11, {12}));
+  Cfg.addBlock(block(12, {30}));
+  Cfg.addBlock(block(40, {12}));
+  CFGBlock Exit = block(30, {});
+  Exit.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit));
+
+  StructuredTree Tree;
+  NodeId InnerRevertIf = addFoldIf(
+      Tree, 20,
+      addFoldSequence(Tree, {addFoldLabel(Tree, 21), addFoldBlock(Tree, 21),
+                             addFoldUnreachable(Tree)}),
+      InvalidNodeId, 7);
+  NodeId GuardThen = addFoldSequence(
+      Tree, {addFoldLabel(Tree, 20), addFoldBlock(Tree, 20), InnerRevertIf,
+             addFoldGoto(Tree, 30)});
+  NodeId Guard = addFoldIf(Tree, 10, GuardThen, InvalidNodeId, 7);
+  NodeId Root = addFoldSequence(
+      Tree, {Guard, addFoldLabel(Tree, 11), addFoldBlock(Tree, 11),
+             addFoldLabel(Tree, 12), addFoldBlock(Tree, 12),
+             addFoldLabel(Tree, 30), addFoldBlock(Tree, 30),
+             addFoldReturn(Tree)});
+
+  NodeId RootId = finalizeInjectedTree(Cfg, Tree, Root);
+  assert(RootId != InvalidNodeId);
+  // Block 40 enters the wrapped segment from outside the guard, so the guard
+  // must not be folded.
+  assert(treeContainsGotoTarget(Tree, RootId, 30));
+  const StructuredNode *GuardIf =
+      findFirstNodeKind(Tree, RootId, StructuredNodeKind::If);
+  assert(GuardIf != nullptr && GuardIf->Block == 10);
+  assert(GuardIf->Then != InvalidNodeId);
+  assert(GuardIf->Else == InvalidNodeId);
+  assert(!GuardIf->ConditionNegated);
+  assert(treeContainsBlockKind(Tree, RootId, StructuredNodeKind::Label, 11));
+  assert(treeContainsBlockKind(Tree, RootId, StructuredNodeKind::Label, 12));
+}
+
+void testPhoenixFoldNonEmptyGuardArmRejectsThenGotoIntoWrapped() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {}));
+  Cfg.addBlock(branchBlock(10, {20, 11}));
+  Cfg.addBlock(branchBlock(20, {21, 30}));
+  Cfg.addBlock(block(21, {30}));
+  Cfg.addBlock(block(11, {12}));
+  Cfg.addBlock(block(12, {30}));
+  CFGBlock Exit = block(30, {});
+  Exit.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit));
+
+  StructuredTree Tree;
+  NodeId InnerGotoIntoWrapped =
+      addFoldSequence(Tree, {addFoldLabel(Tree, 21), addFoldBlock(Tree, 21),
+                             addFoldGoto(Tree, 12)});
+  NodeId InnerIf =
+      addFoldIf(Tree, 20, InnerGotoIntoWrapped, InvalidNodeId, 7);
+  NodeId GuardThen = addFoldSequence(
+      Tree, {addFoldLabel(Tree, 20), addFoldBlock(Tree, 20), InnerIf,
+             addFoldGoto(Tree, 30)});
+  NodeId Guard = addFoldIf(Tree, 10, GuardThen, InvalidNodeId, 7);
+  NodeId Root = addFoldSequence(
+      Tree, {Guard, addFoldLabel(Tree, 11), addFoldBlock(Tree, 11),
+             addFoldLabel(Tree, 12), addFoldBlock(Tree, 12),
+             addFoldLabel(Tree, 30), addFoldBlock(Tree, 30),
+             addFoldReturn(Tree)});
+
+  NodeId RootId = finalizeInjectedTree(Cfg, Tree, Root);
+  assert(RootId != InvalidNodeId);
+  // The rendered goto inside the guard's Then arm targets wrapped block 12,
+  // so the guard must not be folded even though the CFG has no external
+  // predecessor into the wrapped segment.
+  assert(treeContainsGotoTarget(Tree, RootId, 12));
+  assert(treeContainsGotoTarget(Tree, RootId, 30));
+  const StructuredNode *GuardIf =
+      findFirstNodeKind(Tree, RootId, StructuredNodeKind::If);
+  assert(GuardIf != nullptr && GuardIf->Block == 10);
+  assert(GuardIf->Then != InvalidNodeId);
+  assert(GuardIf->Else == InvalidNodeId);
+  assert(!GuardIf->ConditionNegated);
+  assert(treeContainsBlockKind(Tree, RootId, StructuredNodeKind::Label, 11));
+}
+
+void testPhoenixReduceIfMultiSuccessorFollowDiamond() {
+  // Terminal-guard diamond whose follow block (2) has two successors.
+  // reduceIfOnce must still reduce the guard into an if without any goto.
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+  CFGBlock Exit1 = block(1, {});
+  Exit1.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit1));
+  Cfg.addBlock(branchBlock(2, {3, 4}));
+  CFGBlock Exit3 = block(3, {});
+  Exit3.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit3));
+  CFGBlock Exit4 = block(4, {});
+  Exit4.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Exit4));
+
+  Region RootRegion;
+  RootRegion.Kind = RegionKind::Root;
+  RootRegion.Head = 0;
+  RootRegion.Blocks = {0, 1, 2, 3, 4};
+  StructuredTree Tree;
+  NodeId RootId =
+      PhoenixStructurer().structureRegion(Cfg, RootRegion, Tree);
+  assert(RootId != InvalidNodeId);
+  assert(treeKindCount(Tree, RootId, StructuredNodeKind::Goto) == 0);
+  for (BlockId Id : {0, 1, 2, 3, 4}) {
+    assert(treeBlockCount(Tree, RootId, Id) == 1);
+  }
+  const StructuredNode *GuardIf =
+      findFirstNodeKind(Tree, RootId, StructuredNodeKind::If);
+  assert(GuardIf != nullptr && GuardIf->Block == 0);
+  assert(GuardIf->Then != InvalidNodeId);
+  assert(GuardIf->Else == InvalidNodeId);
+  assert(!GuardIf->ConditionNegated);
+  assert(treeBlockCount(Tree, GuardIf->Then, 1) == 1);
 }
