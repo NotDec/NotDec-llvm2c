@@ -565,6 +565,11 @@ void DeclPrinter::VisitFunctionDecl(FunctionDecl *D) {
       // ISO C (`(...)` alone); print an unprototyped `()` instead.
       if (FT->isVariadic() && D->getNumParams()) {
         POut << ", ...";
+      } else if (FT->getNumParams() == 0 && D->getNumParams() == 0 &&
+                 !FT->isVariadic() && Policy.UseVoidForZeroParams) {
+        // Match TypePrinter's `(void)` spelling for prototyped C functions
+        // with zero parameters (ISO C: `()` is an unprototyped declaration).
+        POut << "void";
       }
     } else if (D->doesThisDeclarationHaveABody() && !D->hasPrototype()) {
       for (unsigned i = 0, e = D->getNumParams(); i != e; ++i) {

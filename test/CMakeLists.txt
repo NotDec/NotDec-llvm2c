@@ -50,6 +50,17 @@ add_test(NAME diagnostics-noise
   COMMAND diagnostics-noise-test
 )
 
+add_executable(decl-printer-zero-param-test
+  decl_printer_zero_param_test.cpp
+)
+target_link_libraries(decl-printer-zero-param-test
+  PRIVATE
+  notdec-backend-c
+)
+add_test(NAME decl-printer-zero-param
+  COMMAND decl-printer-zero-param-test
+)
+
 add_executable(external-decl-prototype-test
   external_decl_prototype_test.cpp
 )
@@ -207,6 +218,25 @@ add_test(NAME cast-cmp-intmin
 add_test(NAME cgen-syntax-regressions
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/cgen_syntax_regressions.py
           --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
+)
+
+set(CGEN_ZERO_PARAM_VOID_CLANG "")
+if (NOTDEC_TEST_CLANG)
+  set(CGEN_ZERO_PARAM_VOID_CLANG "${NOTDEC_TEST_CLANG}")
+elseif (EXISTS "${NOTDEC_LLVM_INSTALL_DIR}/bin/clang")
+  set(CGEN_ZERO_PARAM_VOID_CLANG "${NOTDEC_LLVM_INSTALL_DIR}/bin/clang")
+endif()
+if (NOT CGEN_ZERO_PARAM_VOID_CLANG OR
+    NOT EXISTS "${CGEN_ZERO_PARAM_VOID_CLANG}")
+  message(FATAL_ERROR
+    "cgen-zero-param-void requires the local LLVM 22 clang; set "
+    "-DNOTDEC_TEST_CLANG=/path/to/llvm-22.1.0.obj/bin/clang or "
+    "-DNOTDEC_LLVM_INSTALL_DIR=/path/to/llvm-22.1.0.obj")
+endif()
+add_test(NAME cgen-zero-param-void
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/cgen_zero_param_void_test.py
+          --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
+          --clang "${CGEN_ZERO_PARAM_VOID_CLANG}"
 )
 
 add_test(NAME s16-lowering-regressions
