@@ -156,6 +156,7 @@ ExprPtr conditionExpr(const std::vector<BodyBuilder::Payload> &Payloads,
                       const StructuredNode &Node);
 const Statement *payloadStatement(const std::vector<BodyBuilder::Payload> &Payloads,
                                   PayloadRef Ref);
+bool isUnconditionalExitStatement(const Statement &Stmt);
 bool isTerminalStatement(const Statement &Stmt);
 BodyCompletion analyzeBodyCompletion(const StructuredCFG &Cfg,
                                      const StructuredTree &Tree,
@@ -381,6 +382,7 @@ Block readBody(const llvm::Function &F,
                             const EventParamTypeMap *EventParamTypes,
                             const HelperRenderMap *Helpers,
                             bool IsPayable = false);
+void stripTrailingVoidReturn(Block &Body);
 bool blockIsFullyRecovered(const Block &Body);
 BodyBuilder::Payload rewriteCopiedDephicationVVars(
     const Payload &Payload,

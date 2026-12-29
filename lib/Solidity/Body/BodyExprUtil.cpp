@@ -548,18 +548,45 @@ const Statement *payloadStatement(const std::vector<BodyBuilder::Payload> &Paylo
 }
 
 
-bool isTerminalStatement(const Statement &Stmt) {
-  return std::visit([](const auto &Node) -> bool {
+bool isUnconditionalExitStatement(const Statement &Stmt) {
+  auto BlockExits = [&](const BlockPtr &Body) -> bool {
+    if (Body == nullptr) {
+      return false;
+    }
+    for (auto It = Body->Statements.rbegin(); It != Body->Statements.rend();
+         ++It) {
+      if (!std::holds_alternative<CommentStatement>(It->Node)) {
+        return isUnconditionalExitStatement(*It);
+      }
+    }
+    return false;
+  };
+  return std::visit([&](const auto &Node) -> bool {
     using T = std::decay_t<decltype(Node)>;
     if constexpr (std::is_same_v<T, ReturnStatement> ||
-                  std::is_same_v<T, RevertStatement> ||
-                  std::is_same_v<T, RequireStatement>) {
+                  std::is_same_v<T, RevertStatement>) {
       return true;
+    } else if constexpr (std::is_same_v<T, RequireStatement>) {
+      if (Node.Condition == nullptr) {
+        return false;
+      }
+      if (const auto *Literal =
+              std::get_if<LiteralExpr>(&Node.Condition->Node)) {
+        return Literal->Text == "false";
+      }
+      if (const auto *Unary =
+              std::get_if<UnaryExpr>(&Node.Condition->Node)) {
+        if (Unary->Operator == "!" && Unary->Operand != nullptr) {
+          const auto *Operand =
+              std::get_if<LiteralExpr>(&Unary->Operand->Node);
+          return Operand != nullptr && Operand->Text == "true";
+        }
+      }
+      return false;
     } else if constexpr (std::is_same_v<T, ExpressionStatement>) {
-      // __evm_return(offset, length) and __evm_revert(offset, length) execute
-      // the EVM RETURN / REVERT opcodes inside their assembly bodies, so a
-      // function ending in either escape is terminal and must not get a bogus
-      // "recover remaining body" marker.
+      // __evm_return(offset, length), __evm_revert(offset, length) and
+      // selfdestruct(...) all halt execution unconditionally, so a block
+      // ending in any of them exits.
       if (Node.Value != nullptr) {
         if (const auto *Call = std::get_if<CallExpr>(&Node.Value->Node);
             Call != nullptr && Call->Callee != nullptr) {
@@ -567,24 +594,25 @@ bool isTerminalStatement(const Statement &Stmt) {
                   std::get_if<IdentifierExpr>(&Call->Callee->Node);
               Callee != nullptr) {
             return Callee->Name == "__evm_return" ||
-                   Callee->Name == "__evm_revert";
+                   Callee->Name == "__evm_revert" ||
+                   Callee->Name == "selfdestruct";
           }
         }
       }
       return false;
     } else if constexpr (std::is_same_v<T, BlockStatement> ||
                          std::is_same_v<T, UncheckedBlockStatement>) {
-      return Node.Body != nullptr && !Node.Body->Statements.empty() &&
-             isTerminalStatement(Node.Body->Statements.back());
+      return BlockExits(Node.Body);
     } else if constexpr (std::is_same_v<T, IfStatement>) {
-      return Node.Then != nullptr && Node.Else != nullptr &&
-             !Node.Then->Statements.empty() && !Node.Else->Statements.empty() &&
-             isTerminalStatement(Node.Then->Statements.back()) &&
-             isTerminalStatement(Node.Else->Statements.back());
+      return BlockExits(Node.Then) && BlockExits(Node.Else);
     } else {
       return false;
     }
   }, Stmt.Node);
+}
+
+bool isTerminalStatement(const Statement &Stmt) {
+  return isUnconditionalExitStatement(Stmt);
 }
 
 namespace {

@@ -2,6 +2,13 @@
 
 namespace notdec::backend::solidity::detail {
 
+// Only Solidity void functions may emit a bare `return;`; every `returns (...)`
+// signature (named or unnamed) rejects it with a solc TypeError.
+static bool
+isVoidSolidityFunction(const std::vector<std::string> *ReturnTypes) {
+  return ReturnTypes == nullptr || ReturnTypes->empty();
+}
+
 
 
 BodyCompletion analyzeBodyCompletion(const StructuredCFG &Cfg,
@@ -1771,8 +1778,25 @@ void renderStructuredNode(const StructuredTree &Tree,
     Out.Statements.push_back(commentStmt("// goto block_" +
                                          std::to_string(Node->Target)));
     break;
-  case StructuredNodeKind::Return:
+  case StructuredNodeKind::Return: {
+    // A non-void function must never receive a synthesized bare `return;`
+    // (empty ret void blocks, SAILR synthetic Return nodes, ...).
+    if (!isVoidSolidityFunction(currentContext().ReturnTypes)) {
+      break;
+    }
+    const Statement *Last = nullptr;
+    for (auto It = Out.Statements.rbegin(); It != Out.Statements.rend();
+         ++It) {
+      if (!std::holds_alternative<CommentStatement>(It->Node)) {
+        Last = &*It;
+        break;
+      }
+    }
+    if (Last == nullptr || !isUnconditionalExitStatement(*Last)) {
+      Out.Statements.push_back(makeStmt(ReturnStatement{nullptr}));
+    }
     break;
+  }
   case StructuredNodeKind::Unreachable:
     break;
   case StructuredNodeKind::Break:

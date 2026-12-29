@@ -2317,6 +2317,64 @@ static bool isAbiEntryFunction(const llvm::Function &F) {
   return Name.starts_with("public_");
 }
 
+// Solidity 0.8.25 rejects any bare `return;` in a function with a returns
+// list, even when the return parameter is named.  ReturnTypes is the full
+// returns list readBody receives (nullptr means no list, i.e. void).
+static bool
+isVoidSolidityFunction(const std::vector<std::string> *ReturnTypes) {
+  return ReturnTypes == nullptr || ReturnTypes->empty();
+}
+
+// A void function's implicit return at the very end of the body needs no
+// explicit `return;`.  Strip bare returns only while they remain at the
+// function tail (or the tail of a tail-position nested block / if branch), so
+// early returns that guard later statements or sibling reverts are preserved.
+void stripTrailingVoidReturn(Block &Body) {
+  while (true) {
+    std::size_t LastIndex = Body.Statements.size();
+    for (std::size_t I = Body.Statements.size(); I-- > 0;) {
+      if (!std::holds_alternative<CommentStatement>(
+              Body.Statements[I].Node)) {
+        LastIndex = I;
+        break;
+      }
+    }
+    if (LastIndex == Body.Statements.size()) {
+      return;
+    }
+    Statement &Last = Body.Statements[LastIndex];
+    if (auto *Ret = std::get_if<ReturnStatement>(&Last.Node)) {
+      if (Ret->Value == nullptr) {
+        Body.Statements.erase(Body.Statements.begin() + LastIndex);
+        continue;
+      }
+      return;
+    }
+    if (auto *BlockStmt = std::get_if<BlockStatement>(&Last.Node)) {
+      if (BlockStmt->Body != nullptr) {
+        stripTrailingVoidReturn(*BlockStmt->Body);
+      }
+      return;
+    }
+    if (auto *Unchecked = std::get_if<UncheckedBlockStatement>(&Last.Node)) {
+      if (Unchecked->Body != nullptr) {
+        stripTrailingVoidReturn(*Unchecked->Body);
+      }
+      return;
+    }
+    if (auto *If = std::get_if<IfStatement>(&Last.Node)) {
+      if (If->Then != nullptr) {
+        stripTrailingVoidReturn(*If->Then);
+      }
+      if (If->Else != nullptr) {
+        stripTrailingVoidReturn(*If->Else);
+      }
+      return;
+    }
+    return;
+  }
+}
+
 Block readBody(const llvm::Function &F,
                             const StorageSlotMap *StorageSlots,
                             const std::vector<std::string> *ArgumentNames,
@@ -3113,6 +3171,14 @@ Block readBody(const llvm::Function &F,
       if (V == nullptr) {
         return;
       }
+      // A synthesized bare `return;` for `ret void` must not inherit a
+      // structural key: StructuralKeyCache has no ReturnInst branch, so a
+      // void return key would collide with void StoreInst payloads.  Leave it
+      // untagged so consumers fall back to payload-origin equality.
+      if (const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(V);
+          Ret != nullptr && Ret->getReturnValue() == nullptr) {
+        return;
+      }
       for (std::size_t I = Start; I < Out.size(); ++I) {
         Keys.emplace(Out[I].Id, Cache.key(V));
       }
@@ -3365,6 +3431,22 @@ Block readBody(const llvm::Function &F,
                   Payloads,
                   makeStmt(ReturnStatement{
                       wordReturnExpr(valueExpr(*Value, "ret"), *Value)})));
+            }
+          } else if (isVoidSolidityFunction(currentContext().ReturnTypes)) {
+            const Statement *LastStatement = nullptr;
+            for (auto It = Out.rbegin(); It != Out.rend(); ++It) {
+              const Statement *Candidate = payloadStatement(Payloads, *It);
+              if (Candidate != nullptr &&
+                  !std::holds_alternative<CommentStatement>(
+                      Candidate->Node)) {
+                LastStatement = Candidate;
+                break;
+              }
+            }
+            if (LastStatement == nullptr ||
+                !isUnconditionalExitStatement(*LastStatement)) {
+              Out.push_back(addPayload(
+                  Payloads, makeStmt(ReturnStatement{nullptr})));
             }
           }
           continue;
@@ -3866,25 +3948,33 @@ Block readBody(const llvm::Function &F,
   hoistEscapingBlockDecls(Result);
   simplifyLocalScopes(Result);
 
-  if (Payloads.empty()) {
-    return Result;
-  }
-  const Statement *Last = nullptr;
-  for (auto It = Result.Statements.rbegin();
-       It != Result.Statements.rend(); ++It) {
-    if (!std::holds_alternative<CommentStatement>(It->Node)) {
-      Last = &*It;
-      break;
+  // Decide the recovery marker against the pre-strip body: stripping a
+  // redundant trailing `return;` must never manufacture a recovery gap.
+  bool NeedsRecoveryMarker = false;
+  if (!Payloads.empty()) {
+    const Statement *Last = nullptr;
+    for (auto It = Result.Statements.rbegin();
+         It != Result.Statements.rend(); ++It) {
+      if (!std::holds_alternative<CommentStatement>(It->Node)) {
+        Last = &*It;
+        break;
+      }
+    }
+    if (!Result.Statements.empty() &&
+        (Last == nullptr || !isTerminalStatement(*Last))) {
+      BodyCompletion Completion =
+          analyzeBodyCompletion(Cfg, Tree, Tree.root());
+      if (Completion.HasGoto || !Completion.ReachesExit) {
+        NeedsRecoveryMarker = true;
+      }
     }
   }
-  if (!Result.Statements.empty() &&
-      (Last == nullptr || !isTerminalStatement(*Last))) {
-    BodyCompletion Completion =
-        analyzeBodyCompletion(Cfg, Tree, Tree.root());
-    if (Completion.HasGoto || !Completion.ReachesExit) {
-      Result.Statements.push_back(
-          commentStmt("// TODO: recover remaining body"));
-    }
+  if (isVoidSolidityFunction(ReturnTypes)) {
+    stripTrailingVoidReturn(Result);
+  }
+  if (NeedsRecoveryMarker) {
+    Result.Statements.push_back(
+        commentStmt("// TODO: recover remaining body"));
   }
   return Result;
 }
