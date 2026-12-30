@@ -126,3 +126,128 @@ void testSolidityBodyBuilderRewritesCopiedDephicationVVars() {
           solAssignment("panic", "p_copy0"), Copies)),
       "panic = p_copy0;"));
 }
+
+void testSolidityBodyRenderSwitchBreakInsideLoop() {
+  using namespace notdec::backend::solidity;
+
+  auto MakeBreak = [](StructuredNodeKind Kind, BlockId Target = InvalidBlockId) {
+    StructuredNode Node;
+    Node.Kind = Kind;
+    Node.Target = Target;
+    return Node;
+  };
+  auto MakePayloadBlock = [](BlockId Block, PayloadId Payload) {
+    StructuredNode Node;
+    Node.Kind = StructuredNodeKind::BasicBlock;
+    Node.Block = Block;
+    Node.Statements.push_back(PayloadRef{Payload});
+    return Node;
+  };
+
+  {
+    std::vector<BodyBuilder::Payload> Payloads = {
+        Expression{LiteralExpr{"true", ""}},
+        Expression{IdentifierExpr{"selector"}},
+        Expression{LiteralExpr{"1", ""}},
+        Expression{LiteralExpr{"2", ""}},
+        Statement{CommentStatement{"case-one"}},
+        Statement{CommentStatement{"case-two"}},
+        Statement{CommentStatement{"default"}},
+    };
+    StructuredTree Tree;
+    StructuredNode Case1Body;
+    Case1Body.Kind = StructuredNodeKind::Sequence;
+    Case1Body.Children.push_back(Tree.addNode(MakePayloadBlock(101, 4)));
+    Case1Body.Children.push_back(Tree.addNode(MakeBreak(
+        StructuredNodeKind::Break)));
+    NodeId Case1Id = Tree.addNode(std::move(Case1Body));
+
+    StructuredNode Case2Body;
+    Case2Body.Kind = StructuredNodeKind::Sequence;
+    Case2Body.Children.push_back(Tree.addNode(MakePayloadBlock(102, 5)));
+    Case2Body.Children.push_back(Tree.addNode(MakeBreak(
+        StructuredNodeKind::Break, 7)));
+    NodeId Case2Id = Tree.addNode(std::move(Case2Body));
+
+    StructuredNode DefaultBody;
+    DefaultBody.Kind = StructuredNodeKind::Sequence;
+    DefaultBody.Children.push_back(Tree.addNode(MakePayloadBlock(103, 6)));
+    DefaultBody.Children.push_back(Tree.addNode(MakeBreak(
+        StructuredNodeKind::Break)));
+    NodeId DefaultId = Tree.addNode(std::move(DefaultBody));
+
+    StructuredNode SwitchNode;
+    SwitchNode.Kind = StructuredNodeKind::Switch;
+    SwitchNode.Block = 2;
+    SwitchNode.Condition = PayloadRef{1};
+    SwitchNode.DefaultTarget = 20;
+    SwitchNode.Default = DefaultId;
+    SwitchNode.StructuredCases.push_back(
+        {PayloadRef{2}, 10, Case1Id});
+    SwitchNode.StructuredCases.push_back(
+        {PayloadRef{3}, 11, Case2Id});
+    NodeId SwitchId = Tree.addNode(std::move(SwitchNode));
+
+    StructuredNode LoopBody;
+    LoopBody.Kind = StructuredNodeKind::Sequence;
+    LoopBody.Children.push_back(SwitchId);
+    NodeId LoopBodyId = Tree.addNode(std::move(LoopBody));
+
+    StructuredNode WhileNode;
+    WhileNode.Kind = StructuredNodeKind::While;
+    WhileNode.Block = 1;
+    WhileNode.Condition = PayloadRef{0};
+    WhileNode.BreakTarget = 9;
+    WhileNode.Body = LoopBodyId;
+    NodeId WhileId = Tree.addNode(std::move(WhileNode));
+
+    StructuredNode Root;
+    Root.Kind = StructuredNodeKind::Sequence;
+    Root.Children.push_back(WhileId);
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+
+    std::vector<std::string> Out = renderSolidityBodyLines(
+        BodyBuilder::renderStructuredBody(Tree, Payloads));
+    assert(containsLineSubstring(Out, "while (true)"));
+    assert(containsLineSubstring(Out, "selector) == (1"));
+    assert(containsLineSubstring(Out, "selector) == (2"));
+    // A plain switch-arm Break must vanish in the if/else chain instead of
+    // breaking the enclosing loop; a distinct targeted Break stays explicit.
+    assert(!containsLineSubstring(Out, "break;"));
+    assert(containsLineSubstring(Out, "// goto block_7"));
+  }
+
+  {
+    std::vector<BodyBuilder::Payload> Payloads = {
+        Expression{LiteralExpr{"true", ""}},
+    };
+    StructuredTree Tree;
+    StructuredNode Body;
+    Body.Kind = StructuredNodeKind::Sequence;
+    Body.Children.push_back(Tree.addNode(MakeBreak(
+        StructuredNodeKind::Break, 3)));
+    Body.Children.push_back(Tree.addNode(MakeBreak(
+        StructuredNodeKind::Break, 9)));
+    NodeId BodyId = Tree.addNode(std::move(Body));
+
+    StructuredNode WhileNode;
+    WhileNode.Kind = StructuredNodeKind::While;
+    WhileNode.Block = 1;
+    WhileNode.Condition = PayloadRef{0};
+    WhileNode.BreakTarget = 9;
+    WhileNode.Body = BodyId;
+    NodeId WhileId = Tree.addNode(std::move(WhileNode));
+
+    StructuredNode Root;
+    Root.Kind = StructuredNodeKind::Sequence;
+    Root.Children.push_back(WhileId);
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+
+    std::vector<std::string> Out = renderSolidityBodyLines(
+        BodyBuilder::renderStructuredBody(Tree, Payloads));
+    // Distinct loop break target is not a plain break; matching BreakTarget is.
+    assert(containsLineSubstring(Out, "// goto block_3"));
+    assert(containsLineSubstring(Out, "break;"));
+    assert(!containsLineSubstring(Out, "// goto block_9"));
+  }
+}

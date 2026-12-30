@@ -436,6 +436,79 @@ void testOverlayManagerQuotientKeepsBlockSelfLoop() {
   assert(HasSelfLoop);
   assert(HasExternalFollow);
 }
+void testOverlayGraphBuildKeepsQuotientSelfLoop() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(branchBlock(0, {1, 2}));
+  Cfg.addBlock(block(1, {}));
+  Cfg.addBlock(block(2, {}));
+
+  Region Root;
+  Root.Kind = RegionKind::Root;
+  Root.Head = 0;
+  Root.Blocks = {0, 1};
+
+  RegionTree Regions;
+  RegionId RootId = Regions.addRegion(Root);
+  Regions.setRoot(RootId);
+  OverlayManager Manager(std::move(Regions), Cfg);
+  RegionOverlay *RootOverlay = Manager.root();
+  assert(RootOverlay != nullptr);
+  RootOverlay->addExtraFullEdge(
+      OverlayEdgeEndpoint::member(OverlayMember::block(0)),
+      OverlayEdgeEndpoint::external(OverlayNodeKey::block(0)));
+
+  MutableRegionGraph Graph = MutableRegionGraph::build(Cfg, *RootOverlay);
+  GraphNodeId Node0 = Graph.getNodeForBlock(0);
+  assert(Node0 != InvalidGraphNodeId);
+  // A quotient edge from a member back to its own representative block is a
+  // real self-loop cycle and must not be dropped just because From == To.
+  assert(Graph.hasEdge(Node0, Node0));
+}
+void testFinalizedChildSnapshotResolvesStructuredSibling() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(block(0, {1, 2}));
+  Cfg.addBlock(block(1, {}));
+  Cfg.addBlock(block(2, {}));
+
+  Region ChildA;
+  ChildA.Kind = RegionKind::Root;
+  ChildA.Head = 1;
+  ChildA.Blocks = {1};
+  Region ChildB;
+  ChildB.Kind = RegionKind::Root;
+  ChildB.Head = 2;
+  ChildB.Blocks = {2};
+  RegionTree Regions;
+  RegionId ChildAId = Regions.addRegion(ChildA);
+  RegionId ChildBId = Regions.addRegion(ChildB);
+  Region Root;
+  Root.Kind = RegionKind::Root;
+  Root.Head = 0;
+  Root.Blocks = {0, 1, 2};
+  Root.Children = {ChildAId, ChildBId};
+  RegionId RootId = Regions.addRegion(Root);
+  Regions.setRoot(RootId);
+
+  OverlayManager Manager(std::move(Regions), Cfg);
+  SuccessorSnapshot SnapA;
+  SnapA.Successors = {0};
+  SnapA.NodeSuccessors = {OverlayNodeKey::block(0)};
+  Manager.getRegion(ChildAId)->finalize(42, SnapA);
+  SuccessorSnapshot SnapB;
+  SnapB.NodeSuccessors = {OverlayNodeKey::structured(42, ChildAId)};
+  Manager.getRegion(ChildBId)->finalize(77, SnapB);
+
+  MutableRegionGraph Graph = MutableRegionGraph::build(Cfg, *Manager.root());
+  GraphNodeId ChildANode = Graph.getNodeForBlock(1);
+  GraphNodeId ChildBNode = Graph.getNodeForBlock(2);
+  assert(ChildANode != InvalidGraphNodeId && ChildBNode != InvalidGraphNodeId);
+  const MutableRegionNode *ChildBRegion = Graph.getNode(ChildBNode);
+  assert(ChildBRegion != nullptr);
+  // The structured successor key resolves to the sibling structured member,
+  // so it becomes an internal edge rather than an ExternalSuccs entry.
+  assert(!ChildBRegion->hasExternalSuccessor(1));
+  assert(Graph.hasEdge(ChildBNode, ChildANode));
+}
 void testOverlayAcyclicViewsFilterBackEdgesByOrder() {
   StructuredCFG Cfg;
   Cfg.addBlock(block(0, {1}));
@@ -1391,7 +1464,10 @@ void testFinalizedChildSnapshotAddsParentVisibleSuccessor() {
   assert(ChildNode != nullptr);
   assert(FollowNode != nullptr);
   assert(!FollowNode->ExternalPlaceholder);
-  assert(ChildNode->hasExternalSuccessor(1));
+  // Block 1 is an internal sibling member of the parent overlay, so it must
+  // be reachable through the graph edge rather than duplicated into
+  // ExternalSuccs.
+  assert(!ChildNode->hasExternalSuccessor(1));
   assert(Graph.hasEdge(ChildNodeId, FollowNodeId));
 }
 void testOverlayGraphUsesStructuredMemberSourceRegion() {
@@ -1463,7 +1539,12 @@ void testOverlayGraphUsesStructuredMemberSourceRegion() {
   assert(ChildNode->StructuredRoot == 42);
   assert(ChildNode->Blocks == std::vector<BlockId>({1}));
   assert(ChildNode->SourceNodes == std::vector<OverlayNodeKey>({ChildKey}));
-  assert(ChildNode->hasExternalSuccessor(2));
+  // Block 2 is a sibling parent member, so it is an internal graph edge, not
+  // an ExternalSuccs entry.
+  assert(!ChildNode->hasExternalSuccessor(2));
+  GraphNodeId FollowNodeId = Graph.getNodeForBlock(2);
+  assert(FollowNodeId != InvalidGraphNodeId);
+  assert(Graph.hasEdge(ChildNodeId, FollowNodeId));
 }
 void testFinalizedChildSnapshotSkipsParentLoopHead() {
   StructuredCFG Cfg;
@@ -1503,7 +1584,9 @@ void testFinalizedChildSnapshotSkipsParentLoopHead() {
   const MutableRegionNode *ChildNode = Graph.getNode(ChildNodeId);
   assert(ChildNode != nullptr);
   assert(!ChildNode->hasExternalSuccessor(0));
-  assert(ChildNode->hasExternalSuccessor(2));
+  // Block 2 is a parent overlay sibling member; the snapshot exposes it as an
+  // internal edge instead of an ExternalSuccs entry.
+  assert(!ChildNode->hasExternalSuccessor(2));
   assert(!Graph.hasEdge(ChildNodeId, ParentHeadId));
   assert(Graph.hasEdge(ChildNodeId, FollowNodeId));
 }

@@ -476,9 +476,49 @@ MutableRegionGraph MutableRegionGraph::build(const StructuredCFG &Cfg,
     PlaceholderToNode[Block] = Id;
     return Id;
   };
+  OverlayManager *Manager = Overlay.manager();
+  auto resolveNodeKeyBlock = [&](const OverlayNodeKey &Key) -> BlockId {
+    if (Key.isBlock()) {
+      return Key.Block;
+    }
+    if (Manager == nullptr) {
+      return InvalidBlockId;
+    }
+    // Prefer the exact current-overlay member for structured/region keys.
+    // Its representative block is not necessarily the owning region's head
+    // once replaceNodes/collapseNodes produced a structured subset node.
+    for (const OverlayMember &Member : Manager->members(Overlay.id())) {
+      if (!(Manager->nodeKey(Member) == Key)) {
+        continue;
+      }
+      BlockId MemberBlock = Manager->representativeBlock(Member);
+      if (MemberBlock != InvalidBlockId) {
+        return MemberBlock;
+      }
+      if (const Region *MemberRegion =
+              Manager->getRegionData(Member.Region)) {
+        if (!MemberRegion->Blocks.empty()) {
+          return MemberRegion->Blocks.front();
+        }
+      }
+    }
+    // Stale structured keys for a collapsed region may no longer match a
+    // current member; fall back to that region's head when it still exists.
+    if (Key.Region != InvalidRegionId) {
+      if (const Region *TargetRegion =
+              Manager->getRegionData(Key.Region)) {
+        return TargetRegion->Head;
+      }
+    }
+    return InvalidBlockId;
+  };
 
-  for (const OverlayMember &Member :
-       Overlay.manager()->members(Overlay.id())) {
+  struct StructuredSnapshotMember {
+    GraphNodeId NodeId = InvalidGraphNodeId;
+    const Region *ChildRegion = nullptr;
+  };
+  std::vector<StructuredSnapshotMember> StructuredSnapshots;
+  for (const OverlayMember &Member : Manager->members(Overlay.id())) {
     if (Member.Kind == OverlayMemberKind::Block) {
       if (containsBlock(R->Blocks, Member.Block)) {
         BlockToNode[Member.Block] = Graph.addNode(Member.Block);
@@ -491,7 +531,7 @@ MutableRegionGraph MutableRegionGraph::build(const StructuredCFG &Cfg,
       continue;
     }
 
-    const Region *ChildRegion = Overlay.manager()->getRegionData(Member.Region);
+    const Region *ChildRegion = Manager->getRegionData(Member.Region);
     if (ChildRegion == nullptr) {
       continue;
     }
@@ -499,38 +539,59 @@ MutableRegionGraph MutableRegionGraph::build(const StructuredCFG &Cfg,
     // Parent overlay views see child regions as single members. If the child
     // was finalized, the same grouped node also carries its structured root.
     GraphNodeId NodeId = Graph.addNode(
-        Overlay.manager()->representativeBlock(Member),
+        Manager->representativeBlock(Member),
         Member.Kind == OverlayMemberKind::Structured ? Member.StructuredRoot
                                                      : InvalidNodeId);
     MutableRegionNode *Node = Graph.getNode(NodeId);
     if (Node != nullptr) {
       Node->Blocks = ChildRegion->Blocks;
-      Node->SourceNodes = {Overlay.manager()->nodeKey(Member)};
+      Node->SourceNodes = {Manager->nodeKey(Member)};
       if (Member.Kind == OverlayMemberKind::Structured) {
-        auto SnapshotIt = Overlay.manager()->finalizedChildren(Overlay.id());
-        for (const FinalizedChildRegion &Child : SnapshotIt) {
-          if (Child.RegionData == nullptr ||
-              Child.RegionData->Id != ChildRegion->Id) {
-            continue;
-          }
-          for (BlockId Succ : Child.Snapshot.Successors) {
-            if (containsBlock(ChildRegion->Blocks, Succ)) {
-              continue;
-            }
-            // Angr's finalize() does not reconnect a child continue edge to the
-            // enclosing loop head; exposing it here would add a fake parent edge.
-            if (R->Kind == RegionKind::NaturalLoop && Succ == R->Head) {
-              continue;
-            }
-            appendUniqueBlock(Node->ExternalSuccs, Succ);
-            PendingSnapshotSuccs.push_back({NodeId, Succ});
-          }
-        }
+        StructuredSnapshots.push_back({NodeId, ChildRegion});
       }
     }
     for (BlockId Block : ChildRegion->Blocks) {
       if (containsBlock(R->Blocks, Block)) {
         BlockToNode[Block] = NodeId;
+      }
+    }
+  }
+
+  // Snapshot successors are resolved only after every overlay member has been
+  // mapped in BlockToNode, so sibling members are recognized as internal
+  // targets regardless of member order.
+  for (const StructuredSnapshotMember &SnapshotMember : StructuredSnapshots) {
+    MutableRegionNode *Node = Graph.getNode(SnapshotMember.NodeId);
+    if (Node == nullptr) {
+      continue;
+    }
+    const Region *ChildRegion = SnapshotMember.ChildRegion;
+    auto SnapshotIt = Manager->finalizedChildren(Overlay.id());
+    for (const FinalizedChildRegion &Child : SnapshotIt) {
+      if (Child.RegionData == nullptr ||
+          Child.RegionData->Id != ChildRegion->Id) {
+        continue;
+      }
+      std::vector<BlockId> SnapshotSuccs = Child.Snapshot.Successors;
+      for (const OverlayNodeKey &SuccKey : Child.Snapshot.NodeSuccessors) {
+        BlockId Resolved = resolveNodeKeyBlock(SuccKey);
+        if (Resolved != InvalidBlockId) {
+          appendUniqueBlock(SnapshotSuccs, Resolved);
+        }
+      }
+      for (BlockId Succ : SnapshotSuccs) {
+        if (containsBlock(ChildRegion->Blocks, Succ)) {
+          continue;
+        }
+        // Angr's finalize() does not reconnect a child continue edge to the
+        // enclosing loop head; exposing it here would add a fake parent edge.
+        if (R->Kind == RegionKind::NaturalLoop && Succ == R->Head) {
+          continue;
+        }
+        if (BlockToNode.find(Succ) == BlockToNode.end()) {
+          appendUniqueBlock(Node->ExternalSuccs, Succ);
+        }
+        PendingSnapshotSuccs.push_back({SnapshotMember.NodeId, Succ});
       }
     }
   }
@@ -564,16 +625,23 @@ MutableRegionGraph MutableRegionGraph::build(const StructuredCFG &Cfg,
 
     if (!Edge.targetsMember()) {
       OverlayNodeKey TargetNode = Edge.targetNode();
-      if (!TargetNode.isBlock()) {
+      BlockId TargetBlock = resolveNodeKeyBlock(TargetNode);
+      if (TargetBlock == InvalidBlockId) {
         continue;
       }
-      if (Edge.sourcesMember()) {
+      auto ToIt = BlockToNode.find(TargetBlock);
+      GraphNodeId To = ToIt == BlockToNode.end()
+                           ? getOrCreateExternalPlaceholder(TargetBlock)
+                           : ToIt->second;
+      if (Edge.sourcesMember() && ToIt == BlockToNode.end()) {
         MutableRegionNode *FromNode = Graph.getNode(From);
         if (FromNode != nullptr) {
-          appendUniqueBlock(FromNode->ExternalSuccs, TargetNode.Block);
+          appendUniqueBlock(FromNode->ExternalSuccs, TargetBlock);
         }
       }
-      Graph.addEdge(From, getOrCreateExternalPlaceholder(TargetNode.Block));
+      if (From != To || TargetBlock == FromBlock) {
+        Graph.addEdge(From, To);
+      }
       continue;
     }
 

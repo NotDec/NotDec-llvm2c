@@ -2,6 +2,7 @@
 // 以及 GotoStructurer overlay 路径补齐终结符发射。
 
 #include "structuring_analysis_test_helpers.h"
+#include "notdec-backends/Structuring/CFGKATVerifier.h"
 
 #include <set>
 
@@ -2269,6 +2270,33 @@ void testNaturalLoopExternalBranchConditionsStayRendered() {
   assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::If, 6));
 }
 
+bool treeContainsBreakTarget(const StructuredTree &Tree, NodeId Id,
+                            BlockId Target) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  if ((Node->Kind == StructuredNodeKind::Break ||
+       Node->Kind == StructuredNodeKind::Continue) &&
+      Node->Target == Target) {
+    return true;
+  }
+  for (NodeId Child : Node->Children) {
+    if (treeContainsBreakTarget(Tree, Child, Target)) {
+      return true;
+    }
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    if (treeContainsBreakTarget(Tree, Case.Body, Target)) {
+      return true;
+    }
+  }
+  return treeContainsBreakTarget(Tree, Node->Then, Target) ||
+         treeContainsBreakTarget(Tree, Node->Else, Target) ||
+         treeContainsBreakTarget(Tree, Node->Body, Target) ||
+         treeContainsBreakTarget(Tree, Node->Default, Target);
+}
+
 void testNaturalLoopFallbackKeepsPrivateTerminalMembersReachable() {
   // Natural loop with a getopt-like head branch, a range-check branch and a
   // switch, plus two loop-private Unreachable terminal members absorbed by
@@ -2279,11 +2307,19 @@ void testNaturalLoopFallbackKeepsPrivateTerminalMembersReachable() {
   StructuredCFG Cfg;
   Cfg.addBlock(block(0, {1}));
   CFGBlock Head1 = branchBlock(1, {18, 2});
+  Head1.Condition = PayloadRef{1001};
   Head1.Statements.push_back({1});
   Cfg.addBlock(std::move(Head1));
-  Cfg.addBlock(branchBlock(2, {17, 3}));
-  Cfg.addBlock(switchBlock(3, {17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6,
-                               5, 4}));
+  CFGBlock Range2 = branchBlock(2, {17, 3});
+  Range2.Condition = PayloadRef{1002};
+  Cfg.addBlock(std::move(Range2));
+  CFGBlock Switch3 = switchBlock(
+      3, {17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4});
+  Switch3.Condition = PayloadRef{1003};
+  for (std::size_t I = 0; I < Switch3.Cases.size(); ++I) {
+    Switch3.Cases[I].Value = PayloadRef{1100 + I};
+  }
+  Cfg.addBlock(std::move(Switch3));
   Cfg.addBlock(block(4, {1}));
   CFGBlock Terminal5 = block(5, {});
   Terminal5.Terminator = TerminatorKind::Unreachable;
@@ -2296,7 +2332,9 @@ void testNaturalLoopFallbackKeepsPrivateTerminalMembersReachable() {
   Terminal17.Terminator = TerminatorKind::Unreachable;
   Terminal17.Statements.push_back({3});
   Cfg.addBlock(std::move(Terminal17));
-  Cfg.addBlock(branchBlock(18, {19, 20}));
+  CFGBlock Follow18 = branchBlock(18, {19, 20});
+  Follow18.Condition = PayloadRef{1018};
+  Cfg.addBlock(std::move(Follow18));
   // Use a multi-block follow region so block 18 is represented as a separate
   // acyclic follow region (as in fortune's main path) while the loop region
   // still contains the switch and H1-a-absorbed private terminals.
@@ -2311,7 +2349,10 @@ void testNaturalLoopFallbackKeepsPrivateTerminalMembersReachable() {
   Return40.Terminator = TerminatorKind::Return;
   Cfg.addBlock(std::move(Return40));
 
-  StructuredTree Tree = PhoenixStructurer().structure(Cfg);
+  PhoenixStructurer StructurerImpl;
+  Structurer &StructurerBase = StructurerImpl;
+  StructuredCFG PostCfg;
+  StructuredTree Tree = StructurerBase.structure(Cfg, &PostCfg);
   assert(Tree.root() != InvalidNodeId);
   // The loop-exit guard on block 1 and the range-check guard on block 2 must
   // both keep their condition, and the switch must remain structured.
@@ -2320,9 +2361,15 @@ void testNaturalLoopFallbackKeepsPrivateTerminalMembersReachable() {
   assert(treeContainsBlockKind(Tree, Tree.root(), StructuredNodeKind::Switch,
                                3));
   // The external follow block must be rendered and the loop exit must target
-  // it rather than dropping the conditional branch.
+  // it through an actual control-transfer node rather than dropping the
+  // conditional branch; the verifier then checks whole-function equivalence.
   assert(treeBlockCount(Tree, Tree.root(), 18) == 1);
-  assert(treeContainsGotoTarget(Tree, Tree.root(), 18));
+  assert(treeContainsGotoTarget(Tree, Tree.root(), 18) ||
+         treeContainsBreakTarget(Tree, Tree.root(), 18));
+  cfgkat::VerifyResult Verify = cfgkat::verifyStructuredTreeEquivalence(
+      Cfg, 0, PostCfg, Tree, cfgkat::VerifyMode::WholeFunction);
+  assert(Verify.Error.empty());
+  assert(Verify.Equivalent);
   // Loop-private terminal members absorbed by H1-a must be rendered exactly
   // once (inside the loop's labelled terminal sections), not duplicated or
   // hoisted unconditionally between the loop and the external follow block.

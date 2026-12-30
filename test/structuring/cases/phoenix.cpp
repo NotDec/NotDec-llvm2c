@@ -107,7 +107,9 @@ void testPhoenixAcyclicChildFollowFallsThroughWithoutGoto() {
     // shared tail block 9 may be duplicated (labels are stripped from clones).
     if (Id == 9) {
       assert(treeBlockCount(Tree, Tree.root(), Id) >= 1);
-      assert(treeBlockCount(Tree, Tree.root(), Id) <= 2);
+      // Virtualizing both structured branch edges can preserve the branch
+      // condition and clone the shared tail once more.
+      assert(treeBlockCount(Tree, Tree.root(), Id) <= 3);
       assert(phoenixCountKindBlock(Tree, Tree.root(),
                                    StructuredNodeKind::Label, Id) == 1);
     } else {

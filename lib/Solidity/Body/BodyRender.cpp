@@ -1574,11 +1574,17 @@ bool isTautologicalAbiParamGuard(const RequireStatement &Req) {
 } // namespace
 
 
+struct RenderControlContext {
+  bool InLoop = false;
+  bool InSwitch = false;
+  structuring::BlockId LoopBreakTarget = structuring::InvalidBlockId;
+};
+
 void renderStructuredNode(const StructuredTree &Tree,
                           const std::vector<BodyBuilder::Payload> &Payloads,
                           structuring::NodeId Id,
                           Block &Out,
-                          bool InLoop) {
+                          RenderControlContext Ctx) {
   const StructuredNode *Node = Tree.getNode(Id);
   if (Node == nullptr) {
     return;
@@ -1587,7 +1593,7 @@ void renderStructuredNode(const StructuredTree &Tree,
   switch (Node->Kind) {
   case StructuredNodeKind::Sequence:
     for (structuring::NodeId Child : Node->Children) {
-      renderStructuredNode(Tree, Payloads, Child, Out, InLoop);
+      renderStructuredNode(Tree, Payloads, Child, Out, Ctx);
     }
     break;
   case StructuredNodeKind::Label:
@@ -1608,14 +1614,14 @@ void renderStructuredNode(const StructuredTree &Tree,
     If.Then = makeBlock(Block{});
     if (Node->Children.empty() &&
         (Node->Then != InvalidNodeId || Node->Else != InvalidNodeId)) {
-      renderStructuredNode(Tree, Payloads, Node->Then, *If.Then, InLoop);
+      renderStructuredNode(Tree, Payloads, Node->Then, *If.Then, Ctx);
       if (Node->Else != InvalidNodeId) {
         If.Else = makeBlock(Block{});
-        renderStructuredNode(Tree, Payloads, Node->Else, *If.Else, InLoop);
+        renderStructuredNode(Tree, Payloads, Node->Else, *If.Else, Ctx);
       }
     } else {
       for (structuring::NodeId Child : Node->Children) {
-        renderStructuredNode(Tree, Payloads, Child, *If.Then, InLoop);
+        renderStructuredNode(Tree, Payloads, Child, *If.Then, Ctx);
       }
     }
 
@@ -1655,6 +1661,8 @@ void renderStructuredNode(const StructuredTree &Tree,
   }
   case StructuredNodeKind::Switch:
   {
+    RenderControlContext SwitchCtx = Ctx;
+    SwitchCtx.InSwitch = true;
     bool isBoolValuedExpr(const ExprPtr &Expr);
     auto ClonePayloadExpr = [](const Expression &Source, PayloadRef Ref) {
       ExprPtr Result = std::make_shared<Expression>(Source);
@@ -1681,7 +1689,8 @@ void renderStructuredNode(const StructuredTree &Tree,
           !std::holds_alternative<TodoConditionExpr>(CondExpr->Node) &&
           !containsUnresolvedValue(CondBase)) {
         if (Node->StructuredCases.empty()) {
-          renderStructuredNode(Tree, Payloads, Node->Default, Out, InLoop);
+          renderStructuredNode(Tree, Payloads, Node->Default, Out,
+                               SwitchCtx);
           break;
         }
         const bool CondIsBool = isBoolValuedExpr(CondBase);
@@ -1728,12 +1737,12 @@ void renderStructuredNode(const StructuredTree &Tree,
                 CondBase, "==", CaseExpr, 100});
             If.Then = makeBlock(Block{});
             renderStructuredNode(Tree, Payloads, Case.Body, *If.Then,
-                                 InLoop);
+                                 SwitchCtx);
             if (I + 1 == Node->StructuredCases.size()) {
               if (Node->Default != InvalidNodeId) {
                 If.Else = makeBlock(Block{});
                 renderStructuredNode(Tree, Payloads, Node->Default,
-                                     *If.Else, InLoop);
+                                     *If.Else, SwitchCtx);
               }
             } else {
               If.Else = makeBlock(Block{});
@@ -1760,15 +1769,17 @@ void renderStructuredNode(const StructuredTree &Tree,
         Inner.Statements.push_back(commentStmt("/* case " +
                                                payloadDebugText(Payloads, Case.Value) +
                                                " */"));
-        renderStructuredNode(Tree, Payloads, Case.Body, Inner, InLoop);
+        renderStructuredNode(Tree, Payloads, Case.Body, Inner,
+                             SwitchCtx);
       }
       if (Node->Default != InvalidNodeId) {
         Inner.Statements.push_back(commentStmt("/* default */"));
-        renderStructuredNode(Tree, Payloads, Node->Default, Inner, InLoop);
+        renderStructuredNode(Tree, Payloads, Node->Default, Inner,
+                             SwitchCtx);
       }
     } else {
       for (structuring::NodeId Child : Node->Children) {
-        renderStructuredNode(Tree, Payloads, Child, Inner, InLoop);
+        renderStructuredNode(Tree, Payloads, Child, Inner, SwitchCtx);
       }
     }
     Out.Statements.push_back(makeStmt(BlockStatement{makeBlock(std::move(Inner))}));
@@ -1799,28 +1810,50 @@ void renderStructuredNode(const StructuredTree &Tree,
   }
   case StructuredNodeKind::Unreachable:
     break;
-  case StructuredNodeKind::Break:
-    if (InLoop) {
+  case StructuredNodeKind::Break: {
+    if (Ctx.InSwitch) {
+      // Solidity renders switches as if/else chains (or plain blocks): a
+      // plain break that exits the switch is a natural arm exit, and emitting
+      // `break;` here would break an enclosing loop instead.
+      if (Node->Target != structuring::InvalidBlockId) {
+        Out.Statements.push_back(commentStmt(
+            "// goto block_" + std::to_string(Node->Target)));
+      }
+      break;
+    }
+    if (Ctx.InLoop &&
+        (Node->Target == structuring::InvalidBlockId ||
+         Ctx.LoopBreakTarget == structuring::InvalidBlockId ||
+         Node->Target == Ctx.LoopBreakTarget)) {
       Out.Statements.push_back(makeStmt(BreakStatement{}));
+    } else if (Node->Target != structuring::InvalidBlockId) {
+      // A distinct targeted break is a goto in C/Wasm/CF-GKAT.  Solidity has
+      // no goto, so keep the target explicit instead of folding it into a
+      // plain break (which would target the wrong exit).
+      Out.Statements.push_back(commentStmt(
+          "// goto block_" + std::to_string(Node->Target)));
     }
     break;
+  }
   case StructuredNodeKind::Continue:
-    if (InLoop) {
+    if (Ctx.InLoop) {
       Out.Statements.push_back(makeStmt(ContinueStatement{}));
     }
     break;
   case StructuredNodeKind::While:
   {
+    RenderControlContext LoopCtx = Ctx;
+    LoopCtx.InLoop = true;
+    LoopCtx.InSwitch = false;
+    LoopCtx.LoopBreakTarget = Node->BreakTarget;
     WhileStatement While;
     While.Condition = conditionExpr(Payloads, *Node);
     While.Body = makeBlock(Block{});
     if (Node->Body != InvalidNodeId) {
-      renderStructuredNode(Tree, Payloads, Node->Body, *While.Body,
-                           /*InLoop=*/true);
+      renderStructuredNode(Tree, Payloads, Node->Body, *While.Body, LoopCtx);
     } else {
       for (structuring::NodeId Child : Node->Children) {
-        renderStructuredNode(Tree, Payloads, Child, *While.Body,
-                             /*InLoop=*/true);
+        renderStructuredNode(Tree, Payloads, Child, *While.Body, LoopCtx);
       }
     }
     Out.Statements.push_back(makeStmt(std::move(While)));
@@ -1828,15 +1861,17 @@ void renderStructuredNode(const StructuredTree &Tree,
   }
   case StructuredNodeKind::DoWhile:
   {
+    RenderControlContext LoopCtx = Ctx;
+    LoopCtx.InLoop = true;
+    LoopCtx.InSwitch = false;
+    LoopCtx.LoopBreakTarget = Node->BreakTarget;
     DoWhileStatement DoWhile;
     Block Body;
     if (Node->Body != InvalidNodeId) {
-      renderStructuredNode(Tree, Payloads, Node->Body, Body,
-                           /*InLoop=*/true);
+      renderStructuredNode(Tree, Payloads, Node->Body, Body, LoopCtx);
     } else {
       for (structuring::NodeId Child : Node->Children) {
-        renderStructuredNode(Tree, Payloads, Child, Body,
-                             /*InLoop=*/true);
+        renderStructuredNode(Tree, Payloads, Child, Body, LoopCtx);
       }
     }
     DoWhile.Body = std::make_shared<Statement>(
@@ -1847,22 +1882,34 @@ void renderStructuredNode(const StructuredTree &Tree,
   }
   case StructuredNodeKind::InfiniteLoop:
   {
+    RenderControlContext LoopCtx = Ctx;
+    LoopCtx.InLoop = true;
+    LoopCtx.InSwitch = false;
+    LoopCtx.LoopBreakTarget = Node->BreakTarget;
     WhileStatement While;
     While.Condition = makeExpr(LiteralExpr{"true", ""});
     While.Body = makeBlock(Block{});
     if (Node->Body != InvalidNodeId) {
-      renderStructuredNode(Tree, Payloads, Node->Body, *While.Body,
-                           /*InLoop=*/true);
+      renderStructuredNode(Tree, Payloads, Node->Body, *While.Body, LoopCtx);
     } else {
       for (structuring::NodeId Child : Node->Children) {
-        renderStructuredNode(Tree, Payloads, Child, *While.Body,
-                             /*InLoop=*/true);
+        renderStructuredNode(Tree, Payloads, Child, *While.Body, LoopCtx);
       }
     }
     Out.Statements.push_back(makeStmt(std::move(While)));
     break;
   }
   }
+}
+
+void renderStructuredNode(const StructuredTree &Tree,
+                          const std::vector<BodyBuilder::Payload> &Payloads,
+                          structuring::NodeId Id,
+                          Block &Out,
+                          bool InLoop) {
+  RenderControlContext Ctx;
+  Ctx.InLoop = InLoop;
+  renderStructuredNode(Tree, Payloads, Id, Out, Ctx);
 }
 
 } // namespace notdec::backend::solidity::detail

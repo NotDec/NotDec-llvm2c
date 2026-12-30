@@ -32,7 +32,7 @@ protected:
                               MutableRegionGraph &Graph,
                               StructuredTree &Tree,
                               RegionOverlay *Overlay = nullptr) const;
-  virtual bool analyzeCyclic(const StructuredCFG &Cfg,
+  virtual bool analyzeCyclic(const StructuredCFG &Cfg, const Region &R,
                              MutableRegionGraph &Graph,
                              StructuredTree &Tree,
                              RegionOverlay *Overlay = nullptr) const;

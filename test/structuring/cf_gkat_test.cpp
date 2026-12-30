@@ -56,6 +56,81 @@ CFGBlock makeBranchBlock(BlockId Id, std::vector<BlockId> Successors,
   return Block;
 }
 
+class VirtualizationHintFixtureStructurer : public PhoenixStructurer {
+public:
+  using PhoenixStructurer::virtualizeOneEdge;
+
+  VirtualizationHintFixtureStructurer(GraphNodeId From, GraphNodeId To)
+      : From(From), To(To) {}
+
+protected:
+  std::vector<VirtualEdge> edgeVirtualizationHints(
+      const StructuredCFG &Cfg, const MutableRegionGraph &Graph,
+      const MutableRegionGraphAnalysis &Analysis) const override {
+    (void)Cfg;
+    (void)Analysis;
+    const MutableRegionNode *FromNode = Graph.getNode(From);
+    const MutableRegionNode *ToNode = Graph.getNode(To);
+    check(FromNode != nullptr && ToNode != nullptr,
+          "virtualization hint fixture: missing graph node");
+    if (FromNode == nullptr || ToNode == nullptr) {
+      return {};
+    }
+    return {{From, To, FromNode->TailBlock, ToNode->Blocks.front(),
+             VirtualEdgeKind::Goto}};
+  }
+
+private:
+  GraphNodeId From;
+  GraphNodeId To;
+};
+
+class SeededFallbackFixtureStructurer : public PhoenixStructurer {
+public:
+  BlockId SeedBlock = InvalidBlockId;
+  NodeId SeedRoot = InvalidNodeId;
+
+protected:
+  bool preprocessRegionGraph(const StructuredCFG &Cfg, const Region &R,
+                             MutableRegionGraph &Graph) const override {
+    (void)Cfg;
+    (void)R;
+    if (!Seeded && SeedRoot != InvalidNodeId) {
+      Seeded = true;
+      GraphNodeId Id = Graph.getNodeForBlock(SeedBlock);
+      check(Id != InvalidGraphNodeId,
+            "seeded fallback fixture: missing seed block node");
+      if (Id != InvalidGraphNodeId) {
+        Graph.setStructuredRoot(Id, SeedRoot);
+      }
+    }
+    return false;
+  }
+  bool analyzeAcyclic(const StructuredCFG &, const RegionTree &,
+                      const Region &, MutableRegionGraph &, StructuredTree &,
+                      RegionOverlay * = nullptr) const override {
+    return false;
+  }
+  bool analyzeCyclic(const StructuredCFG &, const Region &,
+                     MutableRegionGraph &, StructuredTree &,
+                     RegionOverlay * = nullptr) const override {
+    return false;
+  }
+  bool refineCyclic(const StructuredCFG &, const RegionTree &, const Region &,
+                    MutableRegionGraph &, StructuredTree &,
+                    RegionOverlay * = nullptr) const override {
+    return false;
+  }
+  bool lastResortRefinement(const StructuredCFG &, const Region &,
+                            MutableRegionGraph &, StructuredTree &,
+                            RegionOverlay * = nullptr) const override {
+    return false;
+  }
+
+private:
+  mutable bool Seeded = false;
+};
+
 void checkWitnessShape(const Counterexample &Witness,
                        const std::string &Name) {
   check(!Witness.Steps.empty(), Name + ": witness has no steps");
@@ -2704,6 +2779,349 @@ void testStructuredTreeLegacyChildrenOnlySwitchError() {
                             "missing structured cases");
 }
 
+unsigned countTreeGotoTarget(const StructuredTree &Tree, NodeId Id,
+                             BlockId Target) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return 0;
+  }
+  unsigned Count =
+      Node->Kind == StructuredNodeKind::Goto && Node->Target == Target ? 1 : 0;
+  for (NodeId Child : Node->Children) {
+    Count += countTreeGotoTarget(Tree, Child, Target);
+  }
+  for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+    Count += countTreeGotoTarget(Tree, Case.Body, Target);
+  }
+  Count += countTreeGotoTarget(Tree, Node->Then, Target);
+  Count += countTreeGotoTarget(Tree, Node->Else, Target);
+  Count += countTreeGotoTarget(Tree, Node->Body, Target);
+  Count += countTreeGotoTarget(Tree, Node->Default, Target);
+  return Count;
+}
+
+void checkStructuringSoundnessFixture(const std::string &Name,
+                                      const StructuredCFG &Cfg,
+                                      BlockId Entry = 0) {
+  for (std::string_view StructurerName : {"phoenix", "sailr"}) {
+    const std::string FullName =
+        Name + "_" + std::string(StructurerName);
+    std::unique_ptr<Structurer> Structurer =
+        createStructurer(StructurerName);
+    check(Structurer != nullptr,
+          FullName + ": failed to create structurer");
+    if (!Structurer) {
+      continue;
+    }
+    StructuredCFG PostCfg;
+    StructuredTree Tree = Structurer->structure(Cfg, &PostCfg);
+    check(Tree.root() != InvalidNodeId &&
+              Tree.getNode(Tree.root()) != nullptr,
+          FullName + ": structurer returned no root");
+    if (Tree.root() == InvalidNodeId ||
+        Tree.getNode(Tree.root()) == nullptr) {
+      continue;
+    }
+    runRegionSimplifiers(PostCfg, Tree, Tree.root());
+    expectStructuredTreeEquivalent(FullName, Cfg, Entry, PostCfg, Tree,
+                                   VerifyMode::WholeFunction);
+  }
+}
+
+void testStructuringSoundnessFixtures() {
+  {
+    // Improved cyclic schemas must not choose a later statementless branch
+    // as the loop header and absorb the real header into the loop body.
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeBranchBlock(1, {2, 3}, 2008, true));
+    Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeBranchBlock(3, {5, 4}, 2010, false));
+    Cfg.addBlock(makeCFGBlock(4, {1}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(
+        makeCFGBlock(5, {}, TerminatorKind::Unreachable, true));
+    checkStructuringSoundnessFixture(
+        "soundness_improved_cyclic_header_entry", Cfg);
+  }
+  {
+    // Overlay edges whose successor was already collapsed to a structured
+    // region key must resolve to that region's entry block instead of being
+    // dropped from the quotient graph.
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeBranchBlock(0, {5, 1}, 2013, true));
+    Cfg.addBlock(makeBranchBlock(1, {2, 4}, 2014, false));
+    Cfg.addBlock(makeCFGBlock(2, {3}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeBranchBlock(3, {3, 5}, 2022, true));
+    Cfg.addBlock(makeCFGBlock(4, {5}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeBranchBlock(5, {7, 6}, 2024, false));
+    Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(
+        makeCFGBlock(7, {}, TerminatorKind::Unreachable, true));
+    checkStructuringSoundnessFixture(
+        "soundness_overlay_external_structured_successor", Cfg);
+  }
+  {
+    // A virtualized source root may contain a transfer to a later target from
+    // an earlier block.  It must not hide the next tail block's branch.
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeBranchBlock(0, {1, 8}, 2004, true));
+    Cfg.addBlock(makeBranchBlock(1, {2, 8}, 2005, false));
+    Cfg.addBlock(makeBranchBlock(2, {3, 8}, 2006, false));
+    Cfg.addBlock(makeBranchBlock(3, {4, 8}, 2007, false));
+    Cfg.addBlock(makeBranchBlock(4, {5, 8}, 2010, true));
+    Cfg.addBlock(makeBranchBlock(5, {7, 6}, 2012, true));
+    Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeCFGBlock(7, {5}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(
+        makeCFGBlock(8, {}, TerminatorKind::Unreachable, true));
+    checkStructuringSoundnessFixture(
+        "soundness_virtualized_source_next_branch", Cfg);
+  }
+  {
+    // Loop fallback bodies must place the latch last so private terminal
+    // blocks are not executed after the latch on every iteration.
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeBranchBlock(0, {2, 3}, 2004, true));
+    Cfg.addBlock(makeCFGBlock(1, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeCFGBlock(3, {4}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeBranchBlock(4, {8, 5}, 2010, true));
+    Cfg.addBlock(makeBranchBlock(5, {4, 6}, 2012, true));
+    Cfg.addBlock(makeBranchBlock(6, {1, 7}, 2013, false));
+    Cfg.addBlock(
+        makeCFGBlock(7, {}, TerminatorKind::Unreachable, true));
+    Cfg.addBlock(
+        makeCFGBlock(8, {}, TerminatorKind::Unreachable, true));
+    checkStructuringSoundnessFixture(
+        "soundness_loop_fallback_latch_order", Cfg);
+  }
+  {
+    // A private terminal block inside a loop body is an internal label, not
+    // a loop break, even when the loop's real exits are terminal blocks.
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeBranchBlock(1, {3, 2}, 2101, true));
+    Cfg.addBlock(makeBranchBlock(2, {1, 4}, 2102, true));
+    Cfg.addBlock(
+        makeCFGBlock(3, {}, TerminatorKind::Unreachable, true));
+    Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Return, true));
+    checkStructuringSoundnessFixture(
+        "soundness_loop_internal_terminal_exit", Cfg);
+  }
+  {
+    // A switch arm jumping to an enclosing loop's follow block cannot use a
+    // plain break (which would only exit the switch).
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeBranchBlock(1, {2, 5}, 2201, true));
+    CFGBlock Switch;
+    Switch.Id = 2;
+    Switch.Terminator = TerminatorKind::Switch;
+    Switch.Condition = PayloadRef{2202};
+    Switch.Statements.push_back(PayloadRef{1002});
+    Switch.Successors = {3, 5};
+    Switch.Cases.push_back({PayloadRef{2203}, 5, std::int64_t{1}});
+    Cfg.addBlock(std::move(Switch));
+    Cfg.addBlock(makeCFGBlock(3, {1}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeCFGBlock(5, {}, TerminatorKind::Return, true));
+    checkStructuringSoundnessFixture(
+        "soundness_switch_loop_exit_stays_goto", Cfg);
+  }
+  {
+    // A natural loop with two external terminal exits must model both exits
+    // as targeted transfers; folding both to plain break would collapse them.
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeBranchBlock(0, {1, 5}, 2401, true));
+    Cfg.addBlock(makeBranchBlock(1, {2, 3}, 2402, true));
+    Cfg.addBlock(makeBranchBlock(2, {1, 4}, 2403, true));
+    Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Unreachable, true));
+    Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeBranchBlock(5, {3, 4}, 2404, true));
+    checkStructuringSoundnessFixture("soundness_loop_two_terminal_exits",
+                                     Cfg);
+  }
+  {
+    // SAILR deoptimization rewrites the CFG before structuring.  The verifier
+    // must compare the original CFG against the actual post-pass CFG carrying
+    // copied/synthetic blocks, not a stale copy of the input.
+    StructuredCFG Cfg;
+    {
+      CFGBlock Switch;
+      Switch.Id = 0;
+      Switch.Terminator = TerminatorKind::Switch;
+      Switch.Condition = PayloadRef{2501};
+      Switch.Statements.push_back(PayloadRef{1000});
+      Switch.Successors = {1, 2};
+      Switch.Cases.push_back({PayloadRef{2502}, 2, std::int64_t{1}});
+      Cfg.addBlock(std::move(Switch));
+    }
+    {
+      CFGBlock Switch;
+      Switch.Id = 3;
+      Switch.Terminator = TerminatorKind::Switch;
+      Switch.Condition = PayloadRef{2503};
+      Switch.Statements.push_back(PayloadRef{1003});
+      Switch.Successors = {1, 4};
+      Switch.Cases.push_back({PayloadRef{2504}, 4, std::int64_t{2}});
+      Cfg.addBlock(std::move(Switch));
+    }
+    Cfg.addBlock(makeCFGBlock(1, {5}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeCFGBlock(2, {5}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeCFGBlock(4, {5}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeCFGBlock(5, {}, TerminatorKind::Return, true));
+    SAILRStructurer Sailr;
+    StructuredCFG PostCfg;
+    StructuredTree Tree = Sailr.structure(Cfg, &PostCfg);
+    bool HasDeoptBlock = false;
+    for (const CFGBlock &Block : PostCfg.blocks()) {
+      if (Block.Origin == CFGBlockOrigin::Copied ||
+          Block.CopyKind != CFGBlockCopyKind::None ||
+          Block.CreatedBy == CFGBlockCreator::SAILRDeoptimization) {
+        HasDeoptBlock = true;
+        break;
+      }
+    }
+    check(HasDeoptBlock,
+          "soundness_sailr_deopt_copied_blocks: SAILR produced no copied block");
+    runRegionSimplifiers(PostCfg, Tree, Tree.root());
+    expectStructuredTreeEquivalent("soundness_sailr_deopt_copied_blocks",
+                                   Cfg, 0, PostCfg, Tree,
+                                   VerifyMode::WholeFunction);
+  }
+  {
+    // H1: a source root containing a nested loop must not let an early
+    // synthetic transfer to the virtualized target hide an unrendered tail
+    // branch condition.
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeBranchBlock(0, {1, 3}, 2601, true));
+    Cfg.addBlock(makeBranchBlock(1, {0, 3}, 2602, true));
+    Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+    Region RootRegion;
+    RootRegion.Kind = RegionKind::Root;
+    RootRegion.Head = 0;
+    RootRegion.Blocks = {0, 1, 3};
+    MutableRegionGraph Graph = MutableRegionGraph::build(Cfg, RootRegion);
+    StructuredTree Tree;
+    StructuredNode LoopBody;
+    LoopBody.Kind = StructuredNodeKind::Sequence;
+    LoopBody.Children.push_back(Tree.addNode(treeLabel(10)));
+    LoopBody.Children.push_back(Tree.addNode(treeBasicBlock(10)));
+    NodeId LoopBodyId = Tree.addNode(std::move(LoopBody));
+    StructuredNode Loop =
+        treeWhile(2603, LoopBodyId, false, /*Block=*/10);
+    NodeId LoopId = Tree.addNode(std::move(Loop));
+    StructuredNode Prebuilt;
+    Prebuilt.Kind = StructuredNodeKind::Sequence;
+    Prebuilt.Children.push_back(LoopId);
+    Prebuilt.Children.push_back(Tree.addNode(treeGoto(3)));
+    NodeId PrebuiltId = Tree.addNode(std::move(Prebuilt));
+    GraphNodeId Node0 = Graph.getNodeForBlock(0);
+    GraphNodeId Node1 = Graph.getNodeForBlock(1);
+    GraphNodeId Node3 = Graph.getNodeForBlock(3);
+    check(Node0 != InvalidGraphNodeId && Node1 != InvalidGraphNodeId &&
+              Node3 != InvalidGraphNodeId,
+          "soundness_h1_nested_loop_tail_branch: missing graph node");
+    Graph.collapseNodes({Node0, Node1}, 0, PrebuiltId);
+    GraphNodeId SourceId = Graph.getNodeForBlock(0);
+    check(SourceId != InvalidGraphNodeId && Graph.hasEdge(SourceId, Node3),
+          "soundness_h1_nested_loop_tail_branch: missing virtualized edge");
+    VirtualizationHintFixtureStructurer Structurer(SourceId, Node3);
+    bool Virtualized =
+        Structurer.virtualizeOneEdge(Cfg, RootRegion, Graph, Tree);
+    check(Virtualized,
+          "soundness_h1_nested_loop_tail_branch: virtualization failed");
+    const MutableRegionNode *Source = Graph.getNode(SourceId);
+    check(Source != nullptr && Source->StructuredRoot != InvalidNodeId,
+          "soundness_h1_nested_loop_tail_branch: source root missing");
+    if (Source != nullptr) {
+      const StructuredNode *RootNode = Tree.getNode(Source->StructuredRoot);
+      bool HasTailBranch = false;
+      std::function<void(NodeId)> FindTailBranch = [&](NodeId Id) {
+        const StructuredNode *Node = Tree.getNode(Id);
+        if (Node == nullptr) {
+          return;
+        }
+        if (Node->Kind == StructuredNodeKind::If && Node->Block == 1) {
+          HasTailBranch = true;
+          return;
+        }
+        for (NodeId Child : Node->Children) FindTailBranch(Child);
+        for (const StructuredSwitchCase &Case : Node->StructuredCases)
+          FindTailBranch(Case.Body);
+        for (NodeId Child : {Node->Then, Node->Else, Node->Body, Node->Default})
+          if (Child != InvalidNodeId) FindTailBranch(Child);
+      };
+      if (RootNode != nullptr) {
+        FindTailBranch(Source->StructuredRoot);
+      }
+      check(HasTailBranch,
+            "soundness_h1_nested_loop_tail_branch: tail branch condition lost");
+    }
+  }
+  {
+    // H4-a: an external successor already rendered by the structured root must
+    // not be appended again as an unconditional Goto from ExternalSuccs.
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeBranchBlock(0, {2, 3}, 2701, true));
+    Cfg.addBlock(makeCFGBlock(1, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+    Region LoopRegion;
+    LoopRegion.Kind = RegionKind::NaturalLoop;
+    LoopRegion.Head = 0;
+    LoopRegion.Blocks = {0, 1};
+    LoopRegion.Successors = {2, 3};
+    StructuredTree Tree;
+    StructuredNode Prebuilt;
+    Prebuilt.Kind = StructuredNodeKind::Sequence;
+    Prebuilt.Children.push_back(Tree.addNode(treeLabel(0)));
+    Prebuilt.Children.push_back(Tree.addNode(treeBasicBlock(0)));
+    StructuredNode IfNode =
+        treeIf(2702, Tree.addNode(treeGoto(2)), InvalidNodeId, false, 0);
+    Prebuilt.Children.push_back(Tree.addNode(std::move(IfNode)));
+    NodeId PrebuiltId = Tree.addNode(std::move(Prebuilt));
+    SeededFallbackFixtureStructurer Structurer;
+    Structurer.SeedBlock = 0;
+    Structurer.SeedRoot = PrebuiltId;
+    NodeId RootId = Structurer.structureRegion(Cfg, LoopRegion, Tree);
+    check(RootId != InvalidNodeId,
+          "soundness_h4_rendered_external_succ: missing root");
+    check(countTreeGotoTarget(Tree, RootId, 2) == 1,
+          "soundness_h4_rendered_external_succ: duplicate goto to block 2");
+    check(countTreeGotoTarget(Tree, RootId, 3) == 1,
+          "soundness_h4_rendered_external_succ: missing goto to block 3");
+  }
+  {
+    // H4-b: when the structured root starts with a loop, a transfer appended
+    // after that loop root is outside the loop and must remain a Goto.
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeBranchBlock(0, {0, 2}, 2801, true));
+    Cfg.addBlock(makeCFGBlock(1, {}, TerminatorKind::Return, true));
+    Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Return, true));
+    Region LoopRegion;
+    LoopRegion.Kind = RegionKind::NaturalLoop;
+    LoopRegion.Head = 0;
+    LoopRegion.Blocks = {0, 1};
+    LoopRegion.Successors = {2};
+    StructuredTree Tree;
+    StructuredNode LoopBody;
+    LoopBody.Kind = StructuredNodeKind::Sequence;
+    LoopBody.Children.push_back(Tree.addNode(treeLabel(0)));
+    LoopBody.Children.push_back(Tree.addNode(treeBasicBlock(0)));
+    NodeId LoopBodyId = Tree.addNode(std::move(LoopBody));
+    StructuredNode Loop = treeWhile(2802, LoopBodyId, false, 0);
+    NodeId LoopId = Tree.addNode(std::move(Loop));
+    SeededFallbackFixtureStructurer Structurer;
+    Structurer.SeedBlock = 0;
+    Structurer.SeedRoot = LoopId;
+    NodeId RootId = Structurer.structureRegion(Cfg, LoopRegion, Tree);
+    check(RootId != InvalidNodeId,
+          "soundness_h4_loop_started_external_succ: missing root");
+    check(countTreeGotoTarget(Tree, RootId, 2) == 1,
+          "soundness_h4_loop_started_external_succ: missing goto to block 2");
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Test runner
 // ---------------------------------------------------------------------------
@@ -2820,6 +3238,8 @@ int main() {
        testStructuredTreeRequiresExplicitCondition},
       {"structured_tree_legacy_children_only_switch_error",
        testStructuredTreeLegacyChildrenOnlySwitchError},
+      {"structuring_soundness_fixtures",
+       testStructuringSoundnessFixtures},
   };
 
   auto TotalStart = std::chrono::steady_clock::now();
