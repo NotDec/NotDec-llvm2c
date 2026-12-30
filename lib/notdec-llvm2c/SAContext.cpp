@@ -406,6 +406,17 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
     FD = createFunctionDecl(TUD, "__builtin_stack_restore", Names, ParamTys,
                             getASTContext().VoidTy);
     TUD->addDecl(FD);
+  } else if (F.getIntrinsicID() == llvm::Intrinsic::trap) {
+    // Lower llvm.trap directly to the Clang/GCC builtin `__builtin_trap()`.
+    // The FunctionDecl is synthetic and intentionally not added to TUD so no
+    // redundant external declaration is printed.
+    clang::IdentifierInfo *II = &getASTContext().Idents.get("__builtin_trap");
+    clang::FunctionProtoType::ExtProtoInfo EPI;
+    clang::QualType FnTy =
+        getASTContext().getFunctionType(getASTContext().VoidTy, {}, EPI);
+    FD = clang::FunctionDecl::Create(
+        getASTContext(), TUD, clang::SourceLocation(), clang::SourceLocation(),
+        II, FnTy, nullptr, clang::SC_Extern);
   } else if (F.getIntrinsicID() == llvm::Intrinsic::abs) {
     if (auto F1 = AM->getFuncDeclaration("abs")) {
       return F1;

@@ -1424,15 +1424,39 @@ void StmtPrinter::VisitUnaryOperator(UnaryOperator *Node) {
       if (DstPtrTy.isNull()) {
         DstPtrTy = Context->getPointerType(MemberTy);
       }
+      // Printing the operand of a prefix unary operator (`&` or a C-style
+      // cast) only needs parentheses when the operand prints with lower
+      // precedence (binary/conditional/assignment).  Atomic, postfix and
+      // unary expressions (and explicit ParenExpr nodes) already bind tightly
+      // enough, so avoid redundant `(&(buf0))` / `(char *)(&(buf0))` output.
+      auto NeedsPrefixOperandParens = [](clang::Expr *Operand) {
+        while (auto *Implicit = llvm::dyn_cast_or_null<clang::ImplicitCastExpr>(
+                   Operand)) {
+          Operand = Implicit->getSubExpr();
+        }
+        if (Operand == nullptr || llvm::isa<clang::ParenExpr>(Operand)) {
+          return false;
+        }
+        return llvm::isa<clang::BinaryOperator>(Operand) ||
+               llvm::isa<clang::ConditionalOperator>(Operand) ||
+               llvm::isa<clang::BinaryConditionalOperator>(Operand);
+      };
+      auto PrintPrefixOperand = [&](clang::Expr *Operand) {
+        const bool NeedParens = NeedsPrefixOperandParens(Operand);
+        if (NeedParens) {
+          OS << "(";
+        }
+        PrintExpr(Operand);
+        if (NeedParens) {
+          OS << ")";
+        }
+      };
       auto PrintBasePtr = [&]() {
         if (IsArrow) {
-          OS << "(";
-          PrintExpr(InnerBase);
-          OS << ")";
+          PrintPrefixOperand(InnerBase);
         } else {
-          OS << "(&(";
-          PrintExpr(InnerBase);
-          OS << "))";
+          OS << "&";
+          PrintPrefixOperand(InnerBase);
         }
       };
       if (TotalBytes == 0) {

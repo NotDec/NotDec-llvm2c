@@ -62,7 +62,11 @@ namespace {
 namespace llvm2c = notdec::llvm2c;
 using notdec::ast::HType;
 
-constexpr const char *ClangPath = "/sn640/NotDec/llvm-22.1.0.obj/bin/clang";
+#ifndef NOTDEC_TEST_CLANG_PATH
+#error "NOTDEC_TEST_CLANG_PATH must be injected by CMake (local LLVM 22 clang)"
+#endif
+
+constexpr const char *ClangPath = NOTDEC_TEST_CLANG_PATH;
 
 int Passed = 0;
 int Failed = 0;
@@ -116,6 +120,37 @@ std::string tempPath(const char *Suffix) {
          std::to_string(Counter++) + Suffix;
 }
 
+class ScopedTempFile {
+public:
+  explicit ScopedTempFile(const char *Suffix) : Path(tempPath(Suffix)) {}
+  ScopedTempFile(const ScopedTempFile &) = delete;
+  ScopedTempFile &operator=(const ScopedTempFile &) = delete;
+  ~ScopedTempFile() { std::remove(Path.c_str()); }
+
+  const std::string &path() const { return Path; }
+
+private:
+  std::string Path;
+};
+
+bool validateLocalClang() {
+  ScopedTempFile VersionLog(".clang-version.log");
+  const std::string Cmd = std::string(ClangPath) + " --version > " +
+                          VersionLog.path() + " 2>&1";
+  const int Rc = std::system(Cmd.c_str());
+  std::ifstream In(VersionLog.path());
+  const std::string Output((std::istreambuf_iterator<char>(In)),
+                           std::istreambuf_iterator<char>());
+  if (Rc != 0 || !contains(Output, "clang version 22.1.")) {
+    llvm::errs() << "cast-cmp-intmin-test: expected local LLVM 22.1 clang at "
+                 << ClangPath << " (from NOTDEC_TEST_CLANG_PATH), got rc="
+                 << Rc << "\n"
+                 << Output << "\n";
+    return false;
+  }
+  return true;
+}
+
 struct ClangResult {
   int Rc = -1;
   std::string Diags;
@@ -123,8 +158,10 @@ struct ClangResult {
 
 ClangResult compileWithClang(const std::string &Code,
                              const std::string &ExtraFlags) {
-  const std::string CPath = tempPath(".c");
-  const std::string LogPath = tempPath(".clang.log");
+  ScopedTempFile CFile(".c");
+  ScopedTempFile LogFile(".clang.log");
+  const std::string &CPath = CFile.path();
+  const std::string &LogPath = LogFile.path();
   {
     std::ofstream Out(CPath);
     Out << Code;
@@ -138,8 +175,6 @@ ClangResult compileWithClang(const std::string &Code,
     Res.Diags.assign((std::istreambuf_iterator<char>(In)),
                      std::istreambuf_iterator<char>());
   }
-  std::remove(CPath.c_str());
-  std::remove(LogPath.c_str());
   return Res;
 }
 
@@ -704,6 +739,7 @@ void t_packed_off1(struct P *p) { (void)&p->x; }
 void t_packed_off0(struct P0 *p0) { (void)&p0->x; }
 void t_packed_nonarrow0(struct P0 obj0) { (void)&obj0.x; }
 void t_packed_nonarrow1(struct P obj1) { (void)&obj1.x; }
+void t_packed_buf0(struct P buf0) { (void)&buf0.x; }
 void t_packed_nested(struct Outer *o) { (void)&o->in.x; }
 void t_packed_nested_const(struct Outer *o) { (void)&o->cin.x; }
 void t_packed_anon_struct(struct Anon *a) { (void)&a->x; }
@@ -715,6 +751,10 @@ void t_volatile_obj(void) { (void)&vobj_g.x; }
 void t_nonpacked(struct Plain *pl) { (void)&pl->x; }
 void t_packed_char(struct P *p) { (void)&p->c; }
 void t_arrow_chain(struct HasPtr *s) { (void)&s->ptr->x; }
+void t_precedence_exprs(int *p, int a, int b) { (void)p; (void)a; (void)b; }
+void t_packed_cond_base(struct P *p, struct P *q, int c) {
+  (void)p; (void)q; (void)c;
+}
 int t_read(struct P *p) { return p->x; }
 void t_write(struct P *p) { p->x = 5; }
 )";
@@ -773,7 +813,8 @@ bool checkPackedExprCompiles(const std::string &ExprText,
   Code += "\nvoid __check_packed_expr(struct P *p, struct P0 *p0, "
           "struct Outer *o, struct Anon *a, const struct P *cp, "
           "volatile struct P *vp, struct Plain *pl, struct HasPtr *s, "
-          "struct P obj1, struct P0 obj0) {\n  (void)";
+          "struct P obj1, struct P0 obj0, struct P buf0, "
+          "struct P *q, int c) {\n  (void)";
   Code += ExprText;
   Code += ";\n}\n";
   ClangResult Res = compileWithClang(
@@ -849,32 +890,34 @@ void testC13PackedMemberAddrOf() {
     }
   };
 
-  CheckCase("t_packed_off1", "((int *)((char *)(p) + 1UL))", "struct P, x", 1);
-  CheckCase("t_packed_off0", "((int *)(p0))", "struct P0, x", 0);
-  CheckCase("t_packed_nonarrow0", "((int *)(&(obj0)))", "struct P0, x", 0);
+  CheckCase("t_packed_off1", "((int *)((char *)p + 1UL))", "struct P, x", 1);
+  CheckCase("t_packed_off0", "((int *)p0)", "struct P0, x", 0);
+  CheckCase("t_packed_nonarrow0", "((int *)&obj0)", "struct P0, x", 0);
   CheckCase("t_packed_nonarrow1",
-            "((int *)((char *)(&(obj1)) + 1UL))", "struct P, x", 1);
-  CheckCase("t_packed_nested", "((int *)((char *)(o) + 2UL))",
+            "((int *)((char *)&obj1 + 1UL))", "struct P, x", 1);
+  CheckCase("t_packed_buf0", "((int *)((char *)&buf0 + 1UL))",
+            "struct P, x", 1);
+  CheckCase("t_packed_nested", "((int *)((char *)o + 2UL))",
             "struct Outer, in.x", 2);
   CheckCase("t_packed_nested_const",
-            "((const int *)((const char *)(o) + 7UL))", "struct Outer, cin.x",
+            "((const int *)((const char *)o + 7UL))", "struct Outer, cin.x",
             7);
-  CheckCase("t_packed_anon_struct", "((int *)((char *)(a) + 5UL))",
+  CheckCase("t_packed_anon_struct", "((int *)((char *)a + 5UL))",
             "struct Anon, x", 5);
-  CheckCase("t_packed_anon_union", "((int *)((char *)(a) + 9UL))",
+  CheckCase("t_packed_anon_union", "((int *)((char *)a + 9UL))",
             "struct Anon, ux", 9);
-  CheckCase("t_const_ptr", "((const int *)((const char *)(cp) + 1UL))",
+  CheckCase("t_const_ptr", "((const int *)((const char *)cp + 1UL))",
             "struct P, x", 1);
   CheckCase("t_volatile_ptr",
-            "((volatile int *)((volatile char *)(vp) + 1UL))", "struct P, x",
+            "((volatile int *)((volatile char *)vp + 1UL))", "struct P, x",
             1);
   CheckCase("t_const_obj",
-            "((const int *)((const char *)(&(cobj_g)) + 1UL))", "struct P, x",
+            "((const int *)((const char *)&cobj_g + 1UL))", "struct P, x",
             1);
   CheckCase("t_volatile_obj",
-            "((volatile int *)((volatile char *)(&(vobj_g)) + 1UL))",
+            "((volatile int *)((volatile char *)&vobj_g + 1UL))",
             "struct P, x", 1);
-  CheckCase("t_arrow_chain", "((int *)((char *)(s->ptr) + 1UL))",
+  CheckCase("t_arrow_chain", "((int *)((char *)s->ptr + 1UL))",
             "struct P, x", 1);
 
   // Real decompiler ASTs synthesized by createMemberExpr / GEPLowering have
@@ -937,7 +980,7 @@ void testC13PackedMemberAddrOf() {
         /*CanOverflow=*/false, clang::FPOptionsOverride());
     const std::string SynText = printExpr(SynAddr, &Ctx, Policy);
     check("C1-3 synthetic arrow chain rewritten",
-          SynText == "((int *)((char *)(s->ptr) + 1UL))");
+          SynText == "((int *)((char *)s->ptr + 1UL))");
     check("C1-3 synthetic arrow chain compiles cleanly",
           checkPackedExprCompiles(SynText, "struct P, x", 1,
                                   "synthetic-arrow-chain"));
@@ -950,6 +993,120 @@ void testC13PackedMemberAddrOf() {
   };
   CheckUnchanged("t_nonpacked", "&pl->x");
   CheckUnchanged("t_packed_char", "&p->c");
+
+  // S18-C1-6b: removing redundant parens around atomic/unary operands must
+  // keep precedence-required parens intact.
+  clang::FunctionDecl *PrecFn = nullptr;
+  for (clang::Decl *D : Ctx.getTranslationUnitDecl()->decls()) {
+    auto *FD = llvm::dyn_cast<clang::FunctionDecl>(D);
+    if (FD != nullptr && FD->getName() == "t_precedence_exprs") {
+      PrecFn = FD;
+      break;
+    }
+  }
+  clang::VarDecl *Buf0Param = nullptr;
+  for (clang::Decl *D : Ctx.getTranslationUnitDecl()->decls()) {
+    auto *FD = llvm::dyn_cast<clang::FunctionDecl>(D);
+    if (FD != nullptr && FD->getName() == "t_packed_buf0") {
+      Buf0Param = FD->getParamDecl(0);
+      break;
+    }
+  }
+  check("S18-C1-6b precedence fixture declarations found",
+        PrecFn != nullptr && PrecFn->getNumParams() == 3 &&
+            Buf0Param != nullptr);
+  if (PrecFn != nullptr && PrecFn->getNumParams() == 3 &&
+      Buf0Param != nullptr) {
+    clang::VarDecl *PParam = PrecFn->getParamDecl(0);
+    clang::VarDecl *AParam = PrecFn->getParamDecl(1);
+    clang::VarDecl *BParam = PrecFn->getParamDecl(2);
+
+    clang::Expr *Sum = llvm2c::createBinaryOperator(
+        Ctx, makeRef(Ctx, AParam), makeRef(Ctx, BParam), clang::BO_Add,
+        Ctx.IntTy, clang::VK_PRValue);
+    const std::string AddrSumText =
+        printExpr(llvm2c::addrOf(Ctx, Sum), &Ctx, Policy);
+    check("S18-C1-6b &(a + b) keeps precedence parens",
+          AddrSumText == "&(a + b)");
+
+    clang::Expr *DerefP = llvm2c::createUnaryOperator(
+        Ctx, makeRef(Ctx, PParam), clang::UO_Deref, Ctx.IntTy,
+        clang::VK_LValue);
+    auto *AddrDeref = clang::UnaryOperator::Create(
+        Ctx, DerefP, clang::UO_AddrOf, Ctx.getPointerType(Ctx.IntTy),
+        clang::VK_PRValue, clang::OK_Ordinary, clang::SourceLocation(),
+        /*CanOverflow=*/false, clang::FPOptionsOverride());
+    const std::string AddrDerefText =
+        printExpr(AddrDeref, &Ctx, Policy);
+    check("S18-C1-6b &*p emitted without redundant parens",
+          AddrDerefText == "&*p");
+    check("S18-C1-6b &*p compiles cleanly",
+          checkPackedExprCompiles(AddrDerefText, nullptr, 0,
+                                  "addr-deref-precedence"));
+
+    clang::Expr *Buf0Addr = llvm2c::addrOf(Ctx, makeRef(Ctx, Buf0Param));
+    clang::QualType CharPtrTy = Ctx.getPointerType(Ctx.CharTy);
+    clang::Expr *CharAddr = llvm2c::createCStyleCastExpr(
+        Ctx, CharPtrTy, clang::VK_PRValue, clang::CK_BitCast, Buf0Addr);
+    auto *Offset8 = clang::IntegerLiteral::Create(
+        Ctx, llvm::APInt(64, 8), Ctx.UnsignedLongTy, clang::SourceLocation());
+    clang::Expr *ByteAdd = llvm2c::createBinaryOperator(
+        Ctx, CharAddr, Offset8, clang::BO_Add, CharPtrTy, clang::VK_PRValue);
+    clang::QualType IntPtrTy = Ctx.getPointerType(Ctx.IntTy);
+    clang::Expr *IntPtrCast = llvm2c::createCStyleCastExpr(
+        Ctx, IntPtrTy, clang::VK_PRValue, clang::CK_BitCast, ByteAdd);
+    clang::Expr *DerefInt = llvm2c::createUnaryOperator(
+        Ctx, IntPtrCast, clang::UO_Deref, Ctx.IntTy, clang::VK_LValue);
+    const std::string DerefText = printExpr(DerefInt, &Ctx, Policy);
+    check("S18-C1-6b normalized complex address expression",
+          DerefText == "*(int *)((char *)&buf0 + 8UL)");
+    check("S18-C1-6b complex address expression compiles cleanly",
+          checkPackedExprCompiles(DerefText, nullptr, 0,
+                                  "complex-address-expression"));
+  }
+
+  // S18-C1-6b: a synthetic packed arrow MemberExpr whose base is an
+  // unparenthesized ConditionalOperator must keep the parentheses required by
+  // the prefix cast/address printer, otherwise `(char *)(c ? p : q)` would
+  // print as `(char *)c ? p : q` and change parsing/precedence.
+  clang::FunctionDecl *CondFn = nullptr;
+  for (clang::Decl *D : Ctx.getTranslationUnitDecl()->decls()) {
+    auto *FD = llvm::dyn_cast<clang::FunctionDecl>(D);
+    if (FD != nullptr && FD->getName() == "t_packed_cond_base") {
+      CondFn = FD;
+      break;
+    }
+  }
+  check("S18-C1-6b conditional-base fixture declarations found",
+        CondFn != nullptr && CondFn->getNumParams() == 3 && XFD != nullptr);
+  if (CondFn != nullptr && CondFn->getNumParams() == 3 && XFD != nullptr) {
+    clang::VarDecl *PCond = CondFn->getParamDecl(0);
+    clang::VarDecl *QCond = CondFn->getParamDecl(1);
+    clang::VarDecl *CCond = CondFn->getParamDecl(2);
+    clang::Expr *CondBase = llvm2c::createConditionalOperator(
+        Ctx, makeRef(Ctx, CCond), makeRef(Ctx, PCond), makeRef(Ctx, QCond),
+        PCond->getType(), clang::VK_PRValue);
+    clang::MemberExpr *CondME = clang::MemberExpr::Create(
+        Ctx, CondBase, /*IsArrow=*/true, clang::SourceLocation(),
+        clang::NestedNameSpecifierLoc(), clang::SourceLocation(), XFD,
+        clang::DeclAccessPair::make(XFD, XFD->getAccess()),
+        clang::DeclarationNameInfo(XFD->getDeclName(),
+                                   clang::SourceLocation()),
+        nullptr, XFD->getType(), clang::VK_LValue, clang::OK_Ordinary,
+        clang::NOUR_None);
+    check("S18-C1-6b synthetic conditional base is unparenthesized",
+          llvm::isa<clang::ConditionalOperator>(CondME->getBase()));
+    auto *CondAddr = clang::UnaryOperator::Create(
+        Ctx, CondME, clang::UO_AddrOf, Ctx.getPointerType(XFD->getType()),
+        clang::VK_PRValue, clang::OK_Ordinary, clang::SourceLocation(),
+        /*CanOverflow=*/false, clang::FPOptionsOverride());
+    const std::string CondText = printExpr(CondAddr, &Ctx, Policy);
+    check("S18-C1-6b conditional base keeps required parens",
+          CondText == "((int *)((char *)(c ? p : q) + 1UL))");
+    check("S18-C1-6b conditional base compiles cleanly",
+          checkPackedExprCompiles(CondText, "struct P, x", 1,
+                                  "synthetic-conditional-base"));
+  }
 
   check("C1-3 non-packed unchanged compiles",
         checkPackedExprCompiles("&pl->x", nullptr, 0, "nonpacked"));
@@ -1069,7 +1226,8 @@ DecompileResult decompileAndCheck(llvm::Module &M,
 
   check("input module verifies", !llvm::verifyModule(M, &llvm::errs()));
 
-  std::string CPath = tempPath(".c");
+  ScopedTempFile CFile(".c");
+  const std::string &CPath = CFile.path();
   {
     std::error_code EC;
     llvm::raw_fd_ostream Out(CPath, EC);
@@ -1091,7 +1249,8 @@ DecompileResult decompileAndCheck(llvm::Module &M,
   }
   check("generated C is non-empty", !Result.C.empty());
 
-  std::string LogPath = tempPath(".clang.log");
+  ScopedTempFile LogFile(".clang.log");
+  const std::string &LogPath = LogFile.path();
   std::string Cmd = std::string(ClangPath) +
                     " -fsyntax-only -x c " + Flags + " " + CPath + " 2> " +
                     LogPath;
@@ -1101,8 +1260,6 @@ DecompileResult decompileAndCheck(llvm::Module &M,
     Result.ClangDiags.assign((std::istreambuf_iterator<char>(In)),
                              std::istreambuf_iterator<char>());
   }
-  std::remove(LogPath.c_str());
-  std::remove(CPath.c_str());
 
   const bool HasErrorDiag = contains(Result.ClangDiags, "error:");
   if (Result.ClangRc != 0 || HasErrorDiag) {
@@ -1478,6 +1635,9 @@ void testC14WideIntegerFallback() {
 } // namespace
 
 int main() {
+  if (!validateLocalClang()) {
+    return 1;
+  }
   Fixture F;
   check("fixture AST has no parse errors",
         F.AST != nullptr && !F.AST->getDiagnostics().hasErrorOccurred());
