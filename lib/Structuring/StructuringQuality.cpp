@@ -46,6 +46,7 @@ void collectQuality(const StructuredTree &Tree, NodeId Id,
   case StructuredNodeKind::Continue:
   case StructuredNodeKind::Return:
   case StructuredNodeKind::Unreachable:
+  case StructuredNodeKind::SetIndicator:
     break;
   }
 

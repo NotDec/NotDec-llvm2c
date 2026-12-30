@@ -3177,6 +3177,7 @@ private:
     case st::StructuredNodeKind::Continue:
     case st::StructuredNodeKind::Return:
     case st::StructuredNodeKind::Unreachable:
+    case st::StructuredNodeKind::SetIndicator:
       return st::InvalidBlockId;
     }
     return st::InvalidBlockId;
@@ -3477,6 +3478,9 @@ private:
       emitSyntheticTargetLabel(Stmts, Node->Block);
       Stmts.push_back(renderInfiniteLoop(Tree, *Node));
       break;
+    case st::StructuredNodeKind::SetIndicator:
+      throw StructuringDriverError(
+          "structured tree SetIndicator node is Solidity-only");
     }
   }
 
@@ -4008,6 +4012,9 @@ private:
       return createBinaryOperator(Ctx, Lhs, Rhs, Op, Ctx.IntTy,
                                   clang::VK_PRValue);
     }
+    case st::StructuredCondition::Kind::IndicatorEq:
+      throw StructuringDriverError(
+          "structured condition IndicatorEq is Solidity-only");
     }
     throw StructuringDriverError("structured condition has unknown node kind");
   }

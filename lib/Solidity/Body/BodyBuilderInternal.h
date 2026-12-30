@@ -59,6 +59,7 @@ using KnownEventParam = BodyBuilder::KnownEventParam;
 using KnownEventSpec = BodyBuilder::KnownEventSpec;
 using KnownCustomErrorParam = BodyBuilder::KnownCustomErrorParam;
 using KnownCustomErrorSpec = BodyBuilder::KnownCustomErrorSpec;
+using IndicatorVarNameMap = std::map<std::uint32_t, std::string>;
 
 
 
@@ -171,7 +172,8 @@ void renderStructuredNode(const StructuredTree &Tree,
                           const std::vector<BodyBuilder::Payload> &Payloads,
                           structuring::NodeId Id,
                           Block &Out,
-                          bool InLoop = false);
+                          bool InLoop = false,
+                          const IndicatorVarNameMap *IndicatorNames = nullptr);
 std::string llvmValueDebugName(const llvm::Value &V, llvm::StringRef Prefix);
 std::optional<llvm::APInt> constantIntValue(const llvm::Value *V);
 bool isAllOnesConstant(const llvm::Value *V);
@@ -389,7 +391,8 @@ BodyBuilder::Payload rewriteCopiedDephicationVVars(
     const std::vector<std::pair<std::string, std::string>> &Copies);
 Block
 renderStructuredBody(const structuring::StructuredTree &Tree,
-                                  const std::vector<Payload> &Payloads);
+                     const std::vector<Payload> &Payloads,
+                     const IndicatorVarNameMap *IndicatorNames = nullptr);
 std::optional<std::string>
 getStringMetadata(const llvm::Instruction &I,
                                llvm::StringRef Kind);

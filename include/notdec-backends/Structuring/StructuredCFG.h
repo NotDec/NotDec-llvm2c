@@ -417,6 +417,9 @@ enum class StructuredNodeKind {
   InfiniteLoop,
   Return,
   Unreachable,
+  // Solidity-only finite-domain indicator assignment used by the local
+  // zero-goto fallback lowering.  C/Wasm backends never generate this node.
+  SetIndicator,
 };
 
 // Composable boolean condition attached to a StructuredNode.  When a node
@@ -430,18 +433,26 @@ struct StructuredCondition {
     Not,
     And,
     Or,
+    // Solidity-only finite-domain indicator test: IndicatorVar ==
+    // IndicatorValue.  Negated applies to the equality result, matching Leaf.
+    IndicatorEq,
   };
 
   Kind NodeKind = Kind::Leaf;
   PayloadRef Payload;
   BlockId SourceBlock = InvalidBlockId;
   bool Negated = false;
+  std::uint32_t IndicatorVar = 0;
+  int IndicatorValue = 0;
   std::shared_ptr<StructuredCondition> Left;
   std::shared_ptr<StructuredCondition> Right;
 
   bool isValid() const {
     if (NodeKind == Kind::Leaf) {
       return Payload.isValid();
+    }
+    if (NodeKind == Kind::IndicatorEq) {
+      return true;
     }
     if (NodeKind == Kind::Not) {
       return Left != nullptr;
@@ -466,6 +477,9 @@ makeStructuredConditionAnd(const StructuredConditionPtr &Left,
 StructuredConditionPtr
 makeStructuredConditionOr(const StructuredConditionPtr &Left,
                           const StructuredConditionPtr &Right);
+StructuredConditionPtr
+makeStructuredConditionIndicatorEq(std::uint32_t IndicatorVar,
+                                   int IndicatorValue, bool Negated = false);
 
 template <typename Fn>
 void visitStructuredConditionPayloads(const StructuredConditionPtr &Condition,
@@ -477,6 +491,9 @@ void visitStructuredConditionPayloads(const StructuredConditionPtr &Condition,
     if (Condition->Payload.isValid()) {
       Visitor(Condition->Payload);
     }
+    return;
+  }
+  if (Condition->NodeKind == StructuredCondition::Kind::IndicatorEq) {
     return;
   }
   visitStructuredConditionPayloads(Condition->Left, Visitor);
@@ -499,6 +516,14 @@ struct StructuredNode {
   // drop a redundant trailing goto when its target renders immediately after
   // the enclosing node. Do not reuse ContinueTarget for this bookkeeping.
   bool IsSyntheticExitTransfer = false;
+  // Solidity-only finite-domain indicator state.  IndicatorVar names the
+  // function-wide indicator variable (the fallback always uses 0) and
+  // IndicatorValue is the finite state value assigned/tested.
+  std::uint32_t IndicatorVar = 0;
+  int IndicatorValue = 0;
+  // Set on a generated local while(true) dispatcher so Solidity rendering can
+  // emit the observation anchor // notdec: cfg-indicator-fallback.
+  bool IsIndicatorFallback = false;
 
   // Angr-style semantic children. Sequence still uses Children. Older fallback
   // nodes may also keep using Children until the corresponding reducer is

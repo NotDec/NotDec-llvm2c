@@ -1,5 +1,6 @@
 #include "BodyBuilderInternal.h"
 #include "notdec-backends/Structuring/CFGKATVerifier.h"
+#include "notdec-backends/Structuring/IndicatorFallback.h"
 #include "notdec-backends/Structuring/SAILRStructurer.h"
 
 #include <llvm/ADT/DenseMap.h>
@@ -1737,18 +1738,30 @@ void rewriteAllocBlock(Block &Body, const AllocSlotMap &Slots,
 void packAllocLocalsIntoFrame(Block &Body,
                               const std::vector<std::string> &AllocLocalNames,
                               const std::set<std::string> &ReservedNames,
-                              std::size_t ParamCount) {
-  if (AllocLocalNames.size() < 3) {
+                              std::size_t ParamCount,
+                              bool HasIndicatorFallback = false) {
+  if (!HasIndicatorFallback && AllocLocalNames.size() < 3) {
     return;
   }
   BranchScopeNarrowing State;
   scanRootBlock(Body, State);
-  if (AllocLocalNames.size() == 3) {
-    std::size_t LocalCount = 0;
-    for (const auto &Entry : State.Decls) {
-      LocalCount += Entry.second.size();
+  std::size_t TotalDeclVars = 0;
+  for (const auto &Entry : State.Decls) {
+    TotalDeclVars += Entry.second.size();
+  }
+  // The indicator fallback collapses a whole local region into a dispatcher
+  // loop and can hoist its state variable plus many branch temporaries to the
+  // function scope even when the function has no mem_N allocation frame.
+  // Only for fallback functions at high stack pressure, bypass the alloc-local
+  // preconditions so __cfg_state/temp_* can get a release frame of their own;
+  // non-fallback output stays bit-for-bit unchanged.
+  const bool HighPressureFallback =
+      HasIndicatorFallback && TotalDeclVars + ParamCount >= 16;
+  if (!HighPressureFallback) {
+    if (AllocLocalNames.size() < 3) {
+      return;
     }
-    if (LocalCount + ParamCount < 12) {
+    if (AllocLocalNames.size() == 3 && TotalDeclVars + ParamCount < 12) {
       return;
     }
   }
@@ -1777,7 +1790,7 @@ void packAllocLocalsIntoFrame(Block &Body,
       Packed.push_back(Name);
     }
   }
-  if (Packed.size() < 3) {
+  if (!HighPressureFallback && Packed.size() < 3) {
     return;
   }
   std::map<std::pair<const Block *, std::size_t>, std::size_t> StmtOrder;
@@ -1828,7 +1841,7 @@ void packAllocLocalsIntoFrame(Block &Body,
     }
     PeakOverlap = std::max(PeakOverlap, Active);
   }
-  if (PeakOverlap < 3) {
+  if (!HighPressureFallback && PeakOverlap < 3) {
     return;
   }
   // Packing alloc locals already pays for the frame array pointer's stack
@@ -1840,14 +1853,12 @@ void packAllocLocalsIntoFrame(Block &Body,
   // stack pressure so ordinary functions keep their original output.
   std::set<std::string> ZeroInitOnDecl;
   {
-    std::size_t TotalDeclVars = 0;
-    for (const auto &Entry : State.Decls) {
-      TotalDeclVars += Entry.second.size();
-    }
     if (TotalDeclVars + ParamCount >= 16) {
       for (const auto &Entry : State.Decls) {
         const std::string &Name = Entry.first;
-        if (Name.rfind("temp_", 0) != 0) {
+        if (Name.rfind("temp_", 0) != 0 &&
+            !(HasIndicatorFallback &&
+              Name.rfind("__cfg_state", 0) == 0)) {
           continue;
         }
         if (Seen.count(Name) != 0) {
@@ -1878,6 +1889,9 @@ void packAllocLocalsIntoFrame(Block &Body,
         Packed.push_back(Name);
       }
     }
+  }
+  if (Packed.empty()) {
+    return;
   }
   std::string FrameName = "__mem";
   for (unsigned I = 0;; ++I) {
@@ -1910,6 +1924,117 @@ void packAllocLocalsIntoFrame(Block &Body,
           nullptr}));
 }
 
+struct IndicatorResidualScanContext {
+  bool InLoop = false;
+  bool InSwitch = false;
+  structuring::BlockId LoopBreakTarget = structuring::InvalidBlockId;
+};
+
+struct IndicatorResidualCounts {
+  std::size_t GotoCount = 0;
+  std::size_t UnrenderableBreakCount = 0;
+  std::size_t OutsideContinueCount = 0;
+
+  bool Any() const {
+    return GotoCount != 0 || UnrenderableBreakCount != 0 ||
+           OutsideContinueCount != 0;
+  }
+};
+
+void scanIndicatorFallbackResiduals(
+    const structuring::StructuredTree &Tree, structuring::NodeId Id,
+    const IndicatorResidualScanContext &Context,
+    IndicatorResidualCounts &Counts) {
+  const structuring::StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  if (Node->Kind == structuring::StructuredNodeKind::Goto) {
+    ++Counts.GotoCount;
+  } else if (Node->Kind == structuring::StructuredNodeKind::Break) {
+    bool Unrenderable = false;
+    if (Context.InSwitch) {
+      Unrenderable = Node->Target != structuring::InvalidBlockId;
+    } else if (Context.InLoop) {
+      Unrenderable =
+          Node->Target != structuring::InvalidBlockId &&
+          Context.LoopBreakTarget != structuring::InvalidBlockId &&
+          Node->Target != Context.LoopBreakTarget;
+    } else {
+      Unrenderable = true;
+    }
+    if (Unrenderable) {
+      ++Counts.UnrenderableBreakCount;
+    }
+  } else if (Node->Kind == structuring::StructuredNodeKind::Continue &&
+             !Context.InLoop) {
+    ++Counts.OutsideContinueCount;
+  }
+
+  IndicatorResidualScanContext ChildContext = Context;
+  if (Node->Kind == structuring::StructuredNodeKind::While ||
+      Node->Kind == structuring::StructuredNodeKind::DoWhile ||
+      Node->Kind == structuring::StructuredNodeKind::InfiniteLoop) {
+    ChildContext.InLoop = true;
+    ChildContext.InSwitch = false;
+    ChildContext.LoopBreakTarget = Node->BreakTarget;
+  } else if (Node->Kind == structuring::StructuredNodeKind::Switch) {
+    ChildContext.InSwitch = true;
+  }
+
+  auto VisitChildren = [&](const std::vector<structuring::NodeId> &Children,
+                           const IndicatorResidualScanContext &Ctx) {
+    for (structuring::NodeId Child : Children) {
+      scanIndicatorFallbackResiduals(Tree, Child, Ctx, Counts);
+    }
+  };
+
+  switch (Node->Kind) {
+  case structuring::StructuredNodeKind::Sequence:
+    VisitChildren(Node->Children, Context);
+    break;
+  case structuring::StructuredNodeKind::If:
+    if (Node->Then != structuring::InvalidNodeId ||
+        Node->Else != structuring::InvalidNodeId) {
+      if (Node->Then != structuring::InvalidNodeId) {
+        scanIndicatorFallbackResiduals(Tree, Node->Then, Context, Counts);
+      }
+      if (Node->Else != structuring::InvalidNodeId) {
+        scanIndicatorFallbackResiduals(Tree, Node->Else, Context, Counts);
+      }
+    } else {
+      VisitChildren(Node->Children, Context);
+    }
+    break;
+  case structuring::StructuredNodeKind::Switch:
+    if (!Node->StructuredCases.empty() ||
+        Node->Default != structuring::InvalidNodeId) {
+      for (const structuring::StructuredSwitchCase &Case :
+           Node->StructuredCases) {
+        scanIndicatorFallbackResiduals(Tree, Case.Body, ChildContext, Counts);
+      }
+      if (Node->Default != structuring::InvalidNodeId) {
+        scanIndicatorFallbackResiduals(Tree, Node->Default, ChildContext,
+                                       Counts);
+      }
+    } else {
+      VisitChildren(Node->Children, ChildContext);
+    }
+    break;
+  case structuring::StructuredNodeKind::While:
+  case structuring::StructuredNodeKind::DoWhile:
+  case structuring::StructuredNodeKind::InfiniteLoop:
+    if (Node->Body != structuring::InvalidNodeId) {
+      scanIndicatorFallbackResiduals(Tree, Node->Body, ChildContext, Counts);
+    } else {
+      VisitChildren(Node->Children, ChildContext);
+    }
+    break;
+  default:
+    break;
+  }
+}
+
 } // namespace
 
 
@@ -1928,7 +2053,7 @@ void dumpStructuredTree(const structuring::StructuredTree &Tree,
   static const char *Kinds[] = {
       "Sequence",   "BasicBlock", "If",       "Switch", "Label",
       "Goto",       "Break",      "Continue", "While",  "DoWhile",
-      "InfiniteLoop", "Return",   "Unreachable"};
+      "InfiniteLoop", "Return",   "Unreachable", "SetIndicator"};
   llvm::errs() << std::string(Depth * 2, ' ')
                << Kinds[static_cast<int>(Node->Kind)];
   if (Node->Block != structuring::InvalidBlockId) {
@@ -1938,6 +2063,13 @@ void dumpStructuredTree(const structuring::StructuredTree &Tree,
       Node->Kind == structuring::StructuredNodeKind::Break ||
       Node->Kind == structuring::StructuredNodeKind::Continue) {
     llvm::errs() << " target=" << Node->Target;
+  }
+  if (Node->Kind == structuring::StructuredNodeKind::SetIndicator) {
+    llvm::errs() << " var=" << Node->IndicatorVar
+                 << " value=" << Node->IndicatorValue;
+  }
+  if (Node->IsIndicatorFallback) {
+    llvm::errs() << " indicator-fallback";
   }
   if (Node->ConditionNegated) {
     llvm::errs() << " negated";
@@ -3940,7 +4072,160 @@ Block readBody(const llvm::Function &F,
     return Structurer->structure(Cfg);
   }();
   structuring::runRegionSimplifiers(Cfg, Tree, Tree.root());
+  const bool StructDebugEnabled = [&]() {
+    const char *StructDebug = std::getenv("NOTDEC_STRUCT_DEBUG");
+    return StructDebug != nullptr && StructDebug[0] != '\0' &&
+           std::string(StructDebug) != "0";
+  }();
+  structuring::IndicatorFallbackStats IndicatorFallback =
+      structuring::runIndicatorFallback(Cfg, Tree);
+  if (IndicatorFallback.Failed) {
+    llvm::errs() << "[indicator-fallback] FAILED fn=" << F.getName() << "\n";
+  }
+  IndicatorVarNameMap IndicatorNames;
+  if (IndicatorFallback.Changed) {
+    // Collect contract-level identifiers (module functions/helpers, events and
+    // known custom errors) plus every identifier actually referenced by the
+    // rendered payload AST so the generated state variable cannot shadow a
+    // helper, event or statement-local name.
+    std::set<std::string> ContractIdentifiers;
+    if (const llvm::Module *M = F.getParent()) {
+      for (const llvm::Function &Fn : M->functions()) {
+        if (!Fn.getName().empty()) {
+          ContractIdentifiers.insert(Fn.getName().str());
+          ContractIdentifiers.insert(sanitizeIdentifier(Fn.getName()));
+        }
+      }
+      for (const llvm::GlobalVariable &GV : M->globals()) {
+        if (!GV.getName().empty()) {
+          ContractIdentifiers.insert(GV.getName().str());
+          ContractIdentifiers.insert(sanitizeIdentifier(GV.getName()));
+        }
+      }
+      for (const llvm::Function &Fn : M->functions()) {
+        for (const llvm::BasicBlock &BB : Fn) {
+          for (const llvm::Instruction &I : BB) {
+            if (std::optional<std::string> Kind =
+                    getStringMetadata(I, "notdec.solidity.event")) {
+              if (std::optional<std::string> EventName =
+                      BodyBuilder::getEventName(I, *Kind)) {
+                ContractIdentifiers.insert(*EventName);
+                ContractIdentifiers.insert(sanitizeIdentifier(*EventName));
+              }
+            }
+            if (getStringMetadata(I, "notdec.solidity.revert") ==
+                "custom_error_candidate") {
+              if (std::optional<BodyBuilder::KnownCustomErrorSpec> Spec =
+                      BodyBuilder::lookupKnownCustomError(I)) {
+                ContractIdentifiers.insert(Spec->Name);
+                ContractIdentifiers.insert(sanitizeIdentifier(Spec->Name));
+              }
+            }
+          }
+        }
+      }
+    }
+    if (Helpers != nullptr) {
+      for (const auto &Entry : *Helpers) {
+        if (!Entry.second.Name.empty()) {
+          ContractIdentifiers.insert(Entry.second.Name);
+        }
+      }
+    }
+    std::set<std::string> PayloadIdentifiers;
+    {
+      BranchScopeNarrowing PayloadState;
+      std::vector<BranchScopeNarrowing::PathEntry> EmptyPath;
+      for (const Payload &Item : Payloads) {
+        if (const auto *Stmt = std::get_if<Statement>(&Item)) {
+          collectStmtOccurrences(*Stmt, EmptyPath, 0, PayloadState);
+        } else if (const auto *Expr = std::get_if<Expression>(&Item)) {
+          ExprPtr Copy = std::make_shared<Expression>(*Expr);
+          collectExprOccurrences(Copy, EmptyPath, PayloadState);
+        }
+      }
+      for (const auto &Entry : PayloadState.Occurrences) {
+        PayloadIdentifiers.insert(Entry.first);
+      }
+      for (const auto &Entry : PayloadState.Decls) {
+        PayloadIdentifiers.insert(Entry.first);
+      }
+      PayloadIdentifiers.insert(PayloadState.UnsupportedDecls.begin(),
+                                PayloadState.UnsupportedDecls.end());
+    }
+    auto IndicatorNameTaken = [&](const std::string &Name) {
+      if (nameIsTaken(Name, ParameterTypes, ArgumentNames, StorageSlots)) {
+        return true;
+      }
+      if (!F.getName().empty() && F.getName().str() == Name) {
+        return true;
+      }
+      if (sanitizeIdentifier(F.getName()) == Name) {
+        return true;
+      }
+      if (ContractIdentifiers.count(Name) != 0 ||
+          PayloadIdentifiers.count(Name) != 0) {
+        return true;
+      }
+      for (const llvm::Argument &Arg : F.args()) {
+        if (Arg.hasName() && Arg.getName().str() == Name) {
+          return true;
+        }
+      }
+      if (TempNameReserved.count(Name) != 0) {
+        return true;
+      }
+      if (std::find(HoistedNames.begin(), HoistedNames.end(), Name) !=
+          HoistedNames.end()) {
+        return true;
+      }
+      if (std::find(AllocLocalNames.begin(), AllocLocalNames.end(), Name) !=
+          AllocLocalNames.end()) {
+        return true;
+      }
+      for (const auto &Entry : DephicationVVarNames) {
+        if (Entry.second == Name) {
+          return true;
+        }
+      }
+      if (ReturnTypes != nullptr) {
+        for (std::size_t I = 0; I < ReturnTypes->size(); ++I) {
+          if (Name == "ret" + std::to_string(I)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    std::string VarName = "__cfg_state";
+    for (unsigned Suffix = 0;; ++Suffix) {
+      VarName = Suffix == 0 ? "__cfg_state"
+                            : "__cfg_state_" + std::to_string(Suffix);
+      if (!IndicatorNameTaken(VarName)) {
+        break;
+      }
+    }
+    IndicatorNames[0] = VarName;
+    if (VerifyStructuring || StructDebugEnabled) {
+      llvm::errs() << "[indicator-fallback] fn=" << F.getName()
+                   << " regions=" << IndicatorFallback.RegionCount
+                   << " states=" << IndicatorFallback.StateCount
+                   << " max_states=" << IndicatorFallback.MaxRegionStates
+                   << " var=0\n";
+    }
+  }
   if (VerifyStructuring) {
+    IndicatorResidualCounts Residuals;
+    scanIndicatorFallbackResiduals(Tree, Tree.root(),
+                                   IndicatorResidualScanContext{}, Residuals);
+    if (Residuals.Any()) {
+      llvm::errs() << "[indicator-fallback] ERROR fn=" << F.getName()
+                   << " residual_goto=" << Residuals.GotoCount
+                   << " unrenderable_break="
+                   << Residuals.UnrenderableBreakCount
+                   << " outside_continue="
+                   << Residuals.OutsideContinueCount << "\n";
+    }
     structuring::BlockId EntryBlockId =
         PreCfg->blocks().empty() ? structuring::InvalidBlockId
                                  : PreCfg->blocks().front().Id;
@@ -3975,7 +4260,17 @@ Block readBody(const llvm::Function &F,
     llvm::errs() << "[struct-tree] " << F.getName() << "\n";
     dumpStructuredTree(Tree, Tree.root(), 0);
   }
-  Block Result = renderStructuredBody(Tree, Payloads);
+  Block Result = renderStructuredBody(
+      Tree, Payloads, IndicatorNames.empty() ? nullptr : &IndicatorNames);
+  if (!IndicatorNames.empty()) {
+    VariableDeclaration Decl{TypeRef{"uint256", nullptr}, "",
+                             IndicatorNames.at(0)};
+    Result.Statements.insert(
+        Result.Statements.begin(),
+        makeStmt(VariableDeclarationStatement{
+            std::vector<std::optional<VariableDeclaration>>{std::move(Decl)},
+            nullptr}));
+  }
   if (!AllocLocalNames.empty() && HoistedNames.size() >= 4) {
     narrowBranchLocalScopes(Result, HoistedNames);
   }
@@ -3984,6 +4279,11 @@ Block readBody(const llvm::Function &F,
     PackReservedNames.insert(HoistedNames.begin(), HoistedNames.end());
     for (const std::string &Name : AllocLocalNames) {
       PackReservedNames.insert(Name);
+    }
+    for (const auto &Entry : IndicatorNames) {
+      if (!Entry.second.empty()) {
+        PackReservedNames.insert(Entry.second);
+      }
     }
     if (!F.getName().empty()) {
       PackReservedNames.insert(F.getName().str());
@@ -4014,7 +4314,8 @@ Block readBody(const llvm::Function &F,
     }
     packAllocLocalsIntoFrame(
         Result, AllocLocalNames, PackReservedNames,
-        ArgumentNames != nullptr ? ArgumentNames->size() : 0);
+        ArgumentNames != nullptr ? ArgumentNames->size() : 0,
+        IndicatorFallback.Changed);
   }
   hoistEscapingBlockDecls(Result);
   simplifyLocalScopes(Result);
@@ -4065,10 +4366,12 @@ BodyBuilder::Payload rewriteCopiedDephicationVVars(
 
 Block
 renderStructuredBody(const structuring::StructuredTree &Tree,
-                                  const std::vector<Payload> &Payloads) {
+                     const std::vector<Payload> &Payloads,
+                     const IndicatorVarNameMap *IndicatorNames) {
   Block Result;
   if (Tree.root() != InvalidNodeId) {
-    renderStructuredNode(Tree, Payloads, Tree.root(), Result);
+    renderStructuredNode(Tree, Payloads, Tree.root(), Result, false,
+                         IndicatorNames);
   }
 
   if (Result.Statements.empty()) {

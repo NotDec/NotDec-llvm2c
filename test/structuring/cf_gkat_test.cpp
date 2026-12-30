@@ -1,5 +1,6 @@
 #include "notdec-backends/Structuring/CFGKATVerifier.h"
 #include "notdec-backends/Structuring/GotoManager.h"
+#include "notdec-backends/Structuring/IndicatorFallback.h"
 #include "notdec-backends/Structuring/PhoenixStructurer.h"
 #include "notdec-backends/Structuring/RegionIdentifier.h"
 #include "notdec-backends/Structuring/SAILRDeoptimization.h"
@@ -4416,6 +4417,793 @@ void testStructurerRegistryCanonicalNames() {
 }
 
 // ---------------------------------------------------------------------------
+// Solidity finite-domain indicator fallback
+// ---------------------------------------------------------------------------
+
+struct FallbackTreeScan {
+  std::size_t GotoCount = 0;
+  std::size_t UnrenderableBreakCount = 0;
+  std::size_t OutsideContinueCount = 0;
+  std::set<std::uint32_t> IndicatorVars;
+  bool HasSetIndicator = false;
+  bool HasIndicatorDispatcher = false;
+};
+
+struct FallbackScanContext {
+  bool InLoop = false;
+  bool InSwitch = false;
+  BlockId LoopBreakTarget = InvalidBlockId;
+};
+
+void collectConditionIndicatorVars(const StructuredConditionPtr &Condition,
+                                   std::set<std::uint32_t> &Vars) {
+  if (Condition == nullptr) {
+    return;
+  }
+  if (Condition->NodeKind == StructuredCondition::Kind::IndicatorEq) {
+    Vars.insert(Condition->IndicatorVar);
+  }
+  collectConditionIndicatorVars(Condition->Left, Vars);
+  collectConditionIndicatorVars(Condition->Right, Vars);
+}
+
+void scanFallbackTree(const StructuredTree &Tree, NodeId Id,
+                      FallbackScanContext Context, FallbackTreeScan &Scan) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return;
+  }
+  collectConditionIndicatorVars(Node->ConditionTree, Scan.IndicatorVars);
+  if (Node->Kind == StructuredNodeKind::SetIndicator) {
+    Scan.HasSetIndicator = true;
+    Scan.IndicatorVars.insert(Node->IndicatorVar);
+  }
+  if (Node->Kind == StructuredNodeKind::InfiniteLoop &&
+      Node->IsIndicatorFallback) {
+    Scan.HasIndicatorDispatcher = true;
+  }
+  if (Node->Kind == StructuredNodeKind::Goto) {
+    ++Scan.GotoCount;
+  }
+  if (Node->Kind == StructuredNodeKind::Break) {
+    bool Unrenderable = false;
+    if (Context.InSwitch) {
+      Unrenderable = Node->Target != InvalidBlockId;
+    } else if (Context.InLoop) {
+      Unrenderable = Node->Target != InvalidBlockId &&
+                     Context.LoopBreakTarget != InvalidBlockId &&
+                     Node->Target != Context.LoopBreakTarget;
+    } else {
+      Unrenderable = Node->Target != InvalidBlockId;
+    }
+    if (Unrenderable) {
+      ++Scan.UnrenderableBreakCount;
+    }
+  }
+  if (Node->Kind == StructuredNodeKind::Continue && !Context.InLoop) {
+    ++Scan.OutsideContinueCount;
+  }
+  FallbackScanContext ChildContext = Context;
+  if (Node->Kind == StructuredNodeKind::While ||
+      Node->Kind == StructuredNodeKind::DoWhile ||
+      Node->Kind == StructuredNodeKind::InfiniteLoop) {
+    ChildContext.InLoop = true;
+    ChildContext.InSwitch = false;
+    ChildContext.LoopBreakTarget = Node->BreakTarget;
+  } else if (Node->Kind == StructuredNodeKind::Switch) {
+    ChildContext.InSwitch = true;
+  }
+  if (Node->Kind == StructuredNodeKind::Sequence) {
+    for (NodeId Child : Node->Children) {
+      scanFallbackTree(Tree, Child, Context, Scan);
+    }
+    return;
+  }
+  if (Node->Kind == StructuredNodeKind::If) {
+    if (Node->Then != InvalidNodeId || Node->Else != InvalidNodeId) {
+      scanFallbackTree(Tree, Node->Then, Context, Scan);
+      scanFallbackTree(Tree, Node->Else, Context, Scan);
+    } else {
+      for (NodeId Child : Node->Children) {
+        scanFallbackTree(Tree, Child, Context, Scan);
+      }
+    }
+    return;
+  }
+  if (Node->Kind == StructuredNodeKind::Switch) {
+    if (!Node->StructuredCases.empty() ||
+        Node->Default != InvalidNodeId) {
+      for (const StructuredSwitchCase &Case : Node->StructuredCases) {
+        scanFallbackTree(Tree, Case.Body, ChildContext, Scan);
+      }
+      scanFallbackTree(Tree, Node->Default, ChildContext, Scan);
+    } else {
+      for (NodeId Child : Node->Children) {
+        scanFallbackTree(Tree, Child, Context, Scan);
+      }
+    }
+    return;
+  }
+  if (Node->Kind == StructuredNodeKind::While ||
+      Node->Kind == StructuredNodeKind::DoWhile ||
+      Node->Kind == StructuredNodeKind::InfiniteLoop) {
+    if (Node->Body != InvalidNodeId) {
+      scanFallbackTree(Tree, Node->Body, ChildContext, Scan);
+    } else {
+      for (NodeId Child : Node->Children) {
+        scanFallbackTree(Tree, Child, ChildContext, Scan);
+      }
+    }
+  }
+}
+
+void expectIndicatorFallbackLowers(
+    const std::string &Name, const StructuredCFG &Cfg,
+    StructuredTree &Tree, std::size_t ExpectedRegions) {
+  expectStructuredTreeEquivalent(Name + ": original tree", Cfg, 0, Cfg, Tree,
+                                 VerifyMode::WholeFunction);
+  notdec::backend::structuring::IndicatorFallbackStats Stats =
+      notdec::backend::structuring::runIndicatorFallback(Cfg, Tree);
+  check(Stats.Changed, Name + ": fallback did not trigger");
+  check(!Stats.Failed, Name + ": fallback unexpectedly failed");
+  check(Stats.RegionCount == ExpectedRegions,
+        Name + ": expected " + std::to_string(ExpectedRegions) +
+            " regions, got " + std::to_string(Stats.RegionCount));
+  check(Stats.StateCount >= Stats.MaxRegionStates,
+        Name + ": total state count must cover max region state count");
+  check(Stats.MaxRegionStates >= 1 && Stats.MaxRegionStates <= 64,
+        Name + ": unexpected max region state count " +
+            std::to_string(Stats.MaxRegionStates));
+  check(Stats.IndicatorVars.size() == 1 &&
+            Stats.IndicatorVars.count(0) == 1,
+        Name + ": fallback must use only indicator variable 0");
+  FallbackTreeScan Scan;
+  scanFallbackTree(Tree, Tree.root(), FallbackScanContext{}, Scan);
+  check(Scan.GotoCount == 0,
+        Name + ": lowered tree still has Goto nodes: " +
+            std::to_string(Scan.GotoCount));
+  check(Scan.UnrenderableBreakCount == 0,
+        Name + ": lowered tree still has unrenderable Break nodes: " +
+            std::to_string(Scan.UnrenderableBreakCount));
+  check(Scan.OutsideContinueCount == 0,
+        Name + ": lowered tree still has Continue outside loop: " +
+            std::to_string(Scan.OutsideContinueCount));
+  check(Scan.HasSetIndicator,
+        Name + ": lowered tree is missing SetIndicator");
+  check(Scan.HasIndicatorDispatcher,
+        Name + ": lowered tree is missing the indicator dispatcher loop");
+  check(Scan.IndicatorVars.size() == 1 && Scan.IndicatorVars.count(0) == 1,
+        Name + ": lowered tree must only refer to indicator variable 0");
+  for (const StructuredNode &Node : Tree.nodes()) {
+    check(Node.Kind != StructuredNodeKind::Goto,
+          Name + ": compacted tree still contains a Goto node");
+  }
+  expectStructuredTreeEquivalent(Name, Cfg, 0, Cfg, Tree,
+                                 VerifyMode::WholeFunction);
+}
+
+void expectIndicatorFallbackFailsAtomically(const std::string &Name,
+                                            const StructuredCFG &Cfg,
+                                            StructuredTree &Tree) {
+  const std::size_t BeforeNodes = Tree.nodes().size();
+  const NodeId BeforeRoot = Tree.root();
+  notdec::backend::structuring::IndicatorFallbackStats Stats =
+      notdec::backend::structuring::runIndicatorFallback(Cfg, Tree);
+  check(Stats.Failed, Name + ": fallback must report Failed");
+  check(!Stats.Changed, Name + ": failed fallback must report Changed=false");
+  check(Stats.RegionCount == 0 && Stats.StateCount == 0 &&
+            Stats.MaxRegionStates == 0 && Stats.IndicatorVars.empty(),
+        Name + ": failed fallback must clear stats");
+  check(Tree.nodes().size() == BeforeNodes,
+        Name + ": failed fallback must roll back appended tree nodes");
+  check(Tree.root() == BeforeRoot,
+        Name + ": failed fallback must leave the tree root unchanged");
+}
+
+void testStructuredTreeIndicatorNodes() {
+  StructuredCFG EmptyCfg;
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode Set = treeNode(StructuredNodeKind::SetIndicator);
+    Set.IndicatorVar = 0;
+    Set.IndicatorValue = 1;
+    Root.Children.push_back(Tree.addNode(std::move(Set)));
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If);
+    IfNode.ConditionTree = makeStructuredConditionIndicatorEq(0, 1);
+    IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    IfNode.Else = Tree.addNode(treeNode(StructuredNodeKind::Unreachable));
+    Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    CFExpr Built =
+        buildTreeChecked("tree_indicator_mapping", Tree, EmptyCfg);
+    CFExpr Expected = CFExpr::Seq(
+        CFExpr::SetIndicator(0, 1),
+        CFExpr::If(BoolExpr::IndicatorEq(0, 1), CFExpr::Return(),
+                   CFExpr::Unreachable()));
+    expectEquivalent("tree_indicator_mapping", Built, Expected);
+  }
+  {
+    StructuredTree Tree;
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If);
+    IfNode.ConditionTree =
+        makeStructuredConditionIndicatorEq(0, 2, /*Negated=*/true);
+    IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    IfNode.Else = Tree.addNode(treeNode(StructuredNodeKind::Unreachable));
+    Tree.setRoot(Tree.addNode(std::move(IfNode)));
+    CFExpr Built =
+        buildTreeChecked("tree_indicator_negated_condition", Tree, EmptyCfg);
+    CFExpr Expected = CFExpr::If(
+        BoolExpr::Not(BoolExpr::IndicatorEq(0, 2)), CFExpr::Return(),
+        CFExpr::Unreachable());
+    expectEquivalent("tree_indicator_negated_condition", Built, Expected);
+  }
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode Set = treeNode(StructuredNodeKind::SetIndicator);
+    Set.IndicatorVar = 0;
+    Set.IndicatorValue = 0;
+    Root.Children.push_back(Tree.addNode(std::move(Set)));
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If);
+    IfNode.ConditionTree = makeStructuredConditionIndicatorEq(0, 0);
+    IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    IfNode.Else = Tree.addNode(treeNode(StructuredNodeKind::Unreachable));
+    Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    CFExpr Built =
+        buildTreeChecked("tree_indicator_initialized_equiv", Tree, EmptyCfg);
+    expectEquivalent("tree_indicator_initialized_equiv", Built,
+                     CFExpr::Return());
+  }
+  {
+    StructuredTree Tree;
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If);
+    IfNode.ConditionTree = makeStructuredConditionIndicatorEq(0, 0);
+    IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    IfNode.Else = Tree.addNode(treeNode(StructuredNodeKind::Unreachable));
+    Tree.setRoot(Tree.addNode(std::move(IfNode)));
+    CFExpr Built = buildTreeChecked(
+        "tree_indicator_uninitialized_counterexample", Tree, EmptyCfg);
+    VerifyResult Result = expectNotEquivalent(
+        "tree_indicator_uninitialized_counterexample", Built,
+        CFExpr::Return());
+    if (Result.Witness) {
+      auto It = Result.Witness->InitialIndicators.find(0);
+      check(It != Result.Witness->InitialIndicators.end() && !It->second,
+            "tree_indicator_uninitialized_counterexample: witness should use "
+            "a fresh indicator value");
+    }
+  }
+}
+
+void testIndicatorFallbackForwardCrossBranchGoto() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 10, true));
+  Cfg.addBlock(makeCFGBlock(1, {3}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(2, {3}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeLabel(0)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {1000})));
+  StructuredNode IfNode = treeNode(StructuredNodeKind::If, 0);
+  IfNode.Condition = PayloadRef{10};
+  StructuredNode Then = treeNode(StructuredNodeKind::Sequence);
+  Then.Children.push_back(Tree.addNode(treeLabel(1)));
+  Then.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+  Then.Children.push_back(Tree.addNode(treeGoto(3)));
+  IfNode.Then = Tree.addNode(std::move(Then));
+  StructuredNode Else = treeNode(StructuredNodeKind::Sequence);
+  Else.Children.push_back(Tree.addNode(treeLabel(2)));
+  Else.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+  Else.Children.push_back(Tree.addNode(treeLabel(3)));
+  Else.Children.push_back(Tree.addNode(treeBasicBlock(3, {1003})));
+  IfNode.Else = Tree.addNode(std::move(Else));
+  Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectIndicatorFallbackLowers(
+      "indicator_fallback_forward_cross_branch", Cfg, Tree, 1);
+}
+
+void testIndicatorFallbackInterleavedDiamond() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 10, true));
+  Cfg.addBlock(makeBranchBlock(1, {3, 4}, 11, true));
+  Cfg.addBlock(makeCFGBlock(2, {4}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(3, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(4, {5, 6}, 12, true));
+  Cfg.addBlock(makeCFGBlock(5, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Return, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeLabel(0)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {1000})));
+  StructuredNode OuterIf = treeNode(StructuredNodeKind::If, 0);
+  OuterIf.Condition = PayloadRef{10};
+
+  StructuredNode Then = treeNode(StructuredNodeKind::Sequence);
+  Then.Children.push_back(Tree.addNode(treeLabel(1)));
+  Then.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+  StructuredNode InnerIf = treeNode(StructuredNodeKind::If, 1);
+  InnerIf.Condition = PayloadRef{11};
+  StructuredNode InnerThen = treeNode(StructuredNodeKind::Sequence);
+  InnerThen.Children.push_back(Tree.addNode(treeLabel(3)));
+  InnerThen.Children.push_back(Tree.addNode(treeBasicBlock(3, {1003})));
+  InnerThen.Children.push_back(Tree.addNode(treeGoto(5)));
+  InnerIf.Then = Tree.addNode(std::move(InnerThen));
+  StructuredNode InnerElse = treeNode(StructuredNodeKind::Sequence);
+  InnerElse.Children.push_back(Tree.addNode(treeLabel(4)));
+  InnerElse.Children.push_back(Tree.addNode(treeBasicBlock(4, {1004})));
+  StructuredNode DeepIf = treeNode(StructuredNodeKind::If, 4);
+  DeepIf.Condition = PayloadRef{12};
+  StructuredNode DeepThen = treeNode(StructuredNodeKind::Sequence);
+  DeepThen.Children.push_back(Tree.addNode(treeLabel(5)));
+  DeepThen.Children.push_back(Tree.addNode(treeBasicBlock(5, {1005})));
+  DeepIf.Then = Tree.addNode(std::move(DeepThen));
+  StructuredNode DeepElse = treeNode(StructuredNodeKind::Sequence);
+  DeepElse.Children.push_back(Tree.addNode(treeLabel(6)));
+  DeepElse.Children.push_back(Tree.addNode(treeBasicBlock(6, {1006})));
+  DeepIf.Else = Tree.addNode(std::move(DeepElse));
+  InnerElse.Children.push_back(Tree.addNode(std::move(DeepIf)));
+  InnerIf.Else = Tree.addNode(std::move(InnerElse));
+  Then.Children.push_back(Tree.addNode(std::move(InnerIf)));
+  OuterIf.Then = Tree.addNode(std::move(Then));
+
+  StructuredNode Else = treeNode(StructuredNodeKind::Sequence);
+  Else.Children.push_back(Tree.addNode(treeLabel(2)));
+  Else.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+  Else.Children.push_back(Tree.addNode(treeGoto(4)));
+  OuterIf.Else = Tree.addNode(std::move(Else));
+  Root.Children.push_back(Tree.addNode(std::move(OuterIf)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectIndicatorFallbackLowers(
+      "indicator_fallback_interleaved_diamond", Cfg, Tree, 1);
+}
+
+void testIndicatorFallbackIrreduciblePseudoLoop() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 10, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 3}, 11, true));
+  Cfg.addBlock(makeCFGBlock(2, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeLabel(0)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {1000})));
+  StructuredNode OuterIf = treeNode(StructuredNodeKind::If, 0);
+  OuterIf.Condition = PayloadRef{10};
+
+  StructuredNode Then = treeNode(StructuredNodeKind::Sequence);
+  Then.Children.push_back(Tree.addNode(treeLabel(1)));
+  Then.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+  StructuredNode InnerIf = treeNode(StructuredNodeKind::If, 1);
+  InnerIf.Condition = PayloadRef{11};
+  StructuredNode InnerThen = treeNode(StructuredNodeKind::Sequence);
+  InnerThen.Children.push_back(Tree.addNode(treeLabel(2)));
+  InnerThen.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+  InnerThen.Children.push_back(Tree.addNode(treeGoto(1)));
+  InnerIf.Then = Tree.addNode(std::move(InnerThen));
+  InnerIf.Else = Tree.addNode(treeGoto(3));
+  Then.Children.push_back(Tree.addNode(std::move(InnerIf)));
+  OuterIf.Then = Tree.addNode(std::move(Then));
+  OuterIf.Else = Tree.addNode(treeGoto(2));
+  Root.Children.push_back(Tree.addNode(std::move(OuterIf)));
+  Root.Children.push_back(Tree.addNode(treeLabel(3)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(3, {1003})));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectIndicatorFallbackLowers(
+      "indicator_fallback_irreducible_pseudo_loop", Cfg, Tree, 1);
+}
+
+void testIndicatorFallbackSwitchTargetedBreak() {
+  StructuredCFG Cfg;
+  CFGBlock Switch;
+  Switch.Id = 0;
+  Switch.Terminator = TerminatorKind::Switch;
+  Switch.Condition = PayloadRef{20};
+  Switch.Statements.push_back(PayloadRef{1000});
+  Switch.Successors = {1, 2};
+  Switch.Cases.push_back({PayloadRef{21}, 2});
+  Cfg.addBlock(std::move(Switch));
+  Cfg.addBlock(makeCFGBlock(1, {3}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(2, {3}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeLabel(0)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {1000})));
+  StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, 0);
+  SwitchNode.Condition = PayloadRef{20};
+  StructuredNode CaseBody = treeNode(StructuredNodeKind::Sequence);
+  CaseBody.Children.push_back(Tree.addNode(treeLabel(2)));
+  CaseBody.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+  StructuredNode TargetedBreak = treeNode(StructuredNodeKind::Break);
+  TargetedBreak.Target = 3;
+  CaseBody.Children.push_back(Tree.addNode(std::move(TargetedBreak)));
+  SwitchNode.StructuredCases.push_back(
+      {PayloadRef{21}, 2, Tree.addNode(std::move(CaseBody))});
+  StructuredNode DefaultBody = treeNode(StructuredNodeKind::Sequence);
+  DefaultBody.Children.push_back(Tree.addNode(treeLabel(1)));
+  DefaultBody.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+  DefaultBody.Children.push_back(
+      Tree.addNode(treeNode(StructuredNodeKind::Break)));
+  SwitchNode.Default = Tree.addNode(std::move(DefaultBody));
+  Root.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+  Root.Children.push_back(Tree.addNode(treeLabel(3)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(3, {1003})));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectIndicatorFallbackLowers(
+      "indicator_fallback_switch_targeted_break", Cfg, Tree, 1);
+}
+
+void testIndicatorFallbackMultipleLocalRegions() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 10, true));
+  Cfg.addBlock(makeBranchBlock(1, {3, 4}, 11, true));
+  Cfg.addBlock(makeBranchBlock(2, {5, 6}, 12, true));
+  Cfg.addBlock(makeCFGBlock(3, {4}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(5, {6}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Return, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeLabel(0)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {1000})));
+  StructuredNode OuterIf = treeNode(StructuredNodeKind::If, 0);
+  OuterIf.Condition = PayloadRef{10};
+
+  StructuredNode Then = treeNode(StructuredNodeKind::Sequence);
+  Then.Children.push_back(Tree.addNode(treeLabel(1)));
+  Then.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+  StructuredNode FirstIf = treeNode(StructuredNodeKind::If, 1);
+  FirstIf.Condition = PayloadRef{11};
+  StructuredNode FirstThen = treeNode(StructuredNodeKind::Sequence);
+  FirstThen.Children.push_back(Tree.addNode(treeLabel(3)));
+  FirstThen.Children.push_back(Tree.addNode(treeBasicBlock(3, {1003})));
+  FirstThen.Children.push_back(Tree.addNode(treeGoto(4)));
+  FirstIf.Then = Tree.addNode(std::move(FirstThen));
+  StructuredNode FirstElse = treeNode(StructuredNodeKind::Sequence);
+  FirstElse.Children.push_back(Tree.addNode(treeLabel(4)));
+  FirstElse.Children.push_back(Tree.addNode(treeBasicBlock(4, {1004})));
+  FirstIf.Else = Tree.addNode(std::move(FirstElse));
+  Then.Children.push_back(Tree.addNode(std::move(FirstIf)));
+  OuterIf.Then = Tree.addNode(std::move(Then));
+
+  StructuredNode Else = treeNode(StructuredNodeKind::Sequence);
+  Else.Children.push_back(Tree.addNode(treeLabel(2)));
+  Else.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+  StructuredNode SecondIf = treeNode(StructuredNodeKind::If, 2);
+  SecondIf.Condition = PayloadRef{12};
+  StructuredNode SecondThen = treeNode(StructuredNodeKind::Sequence);
+  SecondThen.Children.push_back(Tree.addNode(treeLabel(5)));
+  SecondThen.Children.push_back(Tree.addNode(treeBasicBlock(5, {1005})));
+  SecondThen.Children.push_back(Tree.addNode(treeGoto(6)));
+  SecondIf.Then = Tree.addNode(std::move(SecondThen));
+  StructuredNode SecondElse = treeNode(StructuredNodeKind::Sequence);
+  SecondElse.Children.push_back(Tree.addNode(treeLabel(6)));
+  SecondElse.Children.push_back(Tree.addNode(treeBasicBlock(6, {1006})));
+  SecondIf.Else = Tree.addNode(std::move(SecondElse));
+  Else.Children.push_back(Tree.addNode(std::move(SecondIf)));
+  OuterIf.Else = Tree.addNode(std::move(Else));
+  Root.Children.push_back(Tree.addNode(std::move(OuterIf)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectIndicatorFallbackLowers(
+      "indicator_fallback_multiple_local_regions", Cfg, Tree, 2);
+}
+
+void testIndicatorFallbackLoopWithContinueAndEscapeGoto() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 3}, 10, false));
+  Cfg.addBlock(makeBranchBlock(2, {1, 4}, 11, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Return, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeLabel(0)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(0, {1000})));
+  StructuredNode Loop = treeNode(StructuredNodeKind::While, 1);
+  Loop.Condition = PayloadRef{10};
+  StructuredNode Body = treeNode(StructuredNodeKind::Sequence);
+  Body.Children.push_back(Tree.addNode(treeLabel(2)));
+  Body.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+  StructuredNode BodyIf = treeNode(StructuredNodeKind::If, 2);
+  BodyIf.Condition = PayloadRef{11};
+  BodyIf.Then = Tree.addNode(treeNode(StructuredNodeKind::Continue));
+  BodyIf.Else = Tree.addNode(treeGoto(4));
+  Body.Children.push_back(Tree.addNode(std::move(BodyIf)));
+  Loop.Body = Tree.addNode(std::move(Body));
+  Root.Children.push_back(Tree.addNode(std::move(Loop)));
+  Root.Children.push_back(Tree.addNode(treeLabel(3)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(3, {1003})));
+  Root.Children.push_back(Tree.addNode(treeLabel(4)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(4, {1004})));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectIndicatorFallbackLowers(
+      "indicator_fallback_loop_continue_escape_goto", Cfg, Tree, 1);
+}
+
+void testIndicatorFallbackSwitchWithBreakBranchFollowedByBlock() {
+  StructuredCFG Cfg;
+  CFGBlock SwitchBlock;
+  SwitchBlock.Id = 0;
+  SwitchBlock.Terminator = TerminatorKind::Switch;
+  SwitchBlock.Condition = PayloadRef{7};
+  SwitchBlock.Successors = {2, 1}; // default 2 first, case 8 -> 1
+  SwitchBlock.Cases.push_back({PayloadRef{8}, 1});
+  Cfg.addBlock(std::move(SwitchBlock));
+  Cfg.addBlock(makeCFGBlock(1, {}, TerminatorKind::Return, false));
+  Cfg.addBlock(makeCFGBlock(2, {0}, TerminatorKind::Fallthrough, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeLabel(0)));
+  StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, 0);
+  SwitchNode.Condition = PayloadRef{7};
+  SwitchNode.StructuredCases.push_back(
+      {PayloadRef{8}, 1, Tree.addNode(treeNode(StructuredNodeKind::Return))});
+  SwitchNode.Default =
+      Tree.addNode(treeNode(StructuredNodeKind::Break));
+  Root.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+  Root.Children.push_back(Tree.addNode(treeBasicBlock(2, {1002})));
+  Root.Children.push_back(Tree.addNode(treeGoto(0)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectIndicatorFallbackLowers(
+      "indicator_fallback_switch_break_then_block", Cfg, Tree, 1);
+  bool HasBlock2 = false;
+  for (const StructuredNode &Node : Tree.nodes()) {
+    if (Node.Kind == StructuredNodeKind::BasicBlock && Node.Block == 2) {
+      HasBlock2 = true;
+    }
+  }
+  check(HasBlock2,
+        "indicator_fallback_switch_break_then_block: BasicBlock(2) must "
+        "survive lowering");
+}
+
+void testIndicatorFallbackDoWhileCondAnchor() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {3, 32}, 10, false));
+  Cfg.addBlock(makeBranchBlock(3, {32, 5}, 11, false));
+  Cfg.addBlock(makeCFGBlock(5, {}, TerminatorKind::Return, false));
+  Cfg.addBlock(
+      makeCFGBlock(32, {3}, TerminatorKind::Fallthrough, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  StructuredNode IfNode = treeIf(10, InvalidNodeId, InvalidNodeId);
+  IfNode.Then = Tree.addNode(treeGoto(0));
+  StructuredNode DoWhileNode =
+      treeDoWhile(11, InvalidNodeId, false, /*Block=*/0);
+  DoWhileNode.Body = Tree.addNode(treeBasicBlock(32, {1032}));
+  IfNode.Else = Tree.addNode(std::move(DoWhileNode));
+  Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectIndicatorFallbackLowers(
+      "indicator_fallback_do_while_cond_anchor", Cfg, Tree, 1);
+}
+
+void testIndicatorFallbackSwitchTargetedBreakDifferentTarget() {
+  StructuredCFG Cfg;
+  CFGBlock SwitchBlock;
+  SwitchBlock.Id = 0;
+  SwitchBlock.Terminator = TerminatorKind::Switch;
+  SwitchBlock.Condition = PayloadRef{7};
+  SwitchBlock.Successors = {9, 4}; // default 9 first, case 8 -> 4
+  SwitchBlock.Cases.push_back({PayloadRef{8}, 4});
+  Cfg.addBlock(std::move(SwitchBlock));
+  Cfg.addBlock(makeCFGBlock(4, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(5, {10}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(9, {10}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(10, {}, TerminatorKind::Return, false));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, 0);
+  SwitchNode.Condition = PayloadRef{7};
+  StructuredNode CaseBody = treeNode(StructuredNodeKind::Sequence);
+  CaseBody.Children.push_back(Tree.addNode(treeBasicBlock(4, {1004})));
+  CaseBody.Children.push_back(Tree.addNode(treeBasicBlock(5, {1005})));
+  StructuredNode BreakNode = treeNode(StructuredNodeKind::Break);
+  BreakNode.Target = 4;
+  CaseBody.Children.push_back(Tree.addNode(std::move(BreakNode)));
+  SwitchNode.StructuredCases.push_back(
+      {PayloadRef{8}, 4, Tree.addNode(std::move(CaseBody))});
+  SwitchNode.Default = Tree.addNode(treeBasicBlock(9, {1009}));
+  Root.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectIndicatorFallbackLowers(
+      "indicator_fallback_switch_break_ignores_target", Cfg, Tree, 1);
+}
+
+void testIndicatorFallbackContinueOutsideLoop() {
+  {
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeCFGBlock(0, {0}, TerminatorKind::Fallthrough, false));
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(treeLabel(0)));
+    StructuredNode ContinueNode = treeNode(StructuredNodeKind::Continue);
+    ContinueNode.Target = 0;
+    Root.Children.push_back(Tree.addNode(std::move(ContinueNode)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    expectIndicatorFallbackLowers(
+        "indicator_fallback_continue_outside_loop", Cfg, Tree, 1);
+  }
+  {
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeCFGBlock(0, {0}, TerminatorKind::Fallthrough, false));
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode First = treeNode(StructuredNodeKind::Sequence);
+    First.Children.push_back(Tree.addNode(treeLabel(0)));
+    First.Children.push_back(Tree.addNode(treeGoto(0)));
+    Root.Children.push_back(Tree.addNode(std::move(First)));
+    StructuredNode Second = treeNode(StructuredNodeKind::Sequence);
+    Second.Children.push_back(Tree.addNode(treeLabel(1)));
+    StructuredNode ContinueNode = treeNode(StructuredNodeKind::Continue);
+    ContinueNode.Target = 1;
+    Second.Children.push_back(Tree.addNode(std::move(ContinueNode)));
+    Root.Children.push_back(Tree.addNode(std::move(Second)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    expectIndicatorFallbackLowers(
+        "indicator_fallback_continue_outside_loop_two_regions", Cfg, Tree, 2);
+  }
+}
+
+void testIndicatorFallbackFailureRollsBackAtomically() {
+  {
+    StructuredCFG Cfg;
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(treeGoto(0)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    expectIndicatorFallbackFailsAtomically(
+        "indicator_fallback_missing_anchor_fails_atomically", Cfg, Tree);
+  }
+  {
+    StructuredCFG Cfg;
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode First = treeNode(StructuredNodeKind::Sequence);
+    First.Children.push_back(Tree.addNode(treeLabel(0)));
+    First.Children.push_back(Tree.addNode(treeGoto(0)));
+    Root.Children.push_back(Tree.addNode(std::move(First)));
+    StructuredNode Second = treeNode(StructuredNodeKind::Sequence);
+    Second.Children.push_back(Tree.addNode(treeLabel(1)));
+    Second.Children.push_back(Tree.addNode(treeGoto(1)));
+    Second.Children.push_back(Tree.addNode(treeGoto(InvalidBlockId)));
+    Root.Children.push_back(Tree.addNode(std::move(Second)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    // The first region lowers and appends nodes before the second region's
+    // invalid Goto fails; the whole operation must roll back atomically.
+    expectIndicatorFallbackFailsAtomically(
+        "indicator_fallback_partial_lower_fails_atomically", Cfg, Tree);
+  }
+}
+
+void testIndicatorFallbackUnreachableStateEquivalent() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 10, false));
+  Cfg.addBlock(makeCFGBlock(1, {}, TerminatorKind::Unreachable, false));
+  Cfg.addBlock(makeCFGBlock(2, {0}, TerminatorKind::Fallthrough, true));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  Root.Children.push_back(Tree.addNode(treeLabel(0)));
+  StructuredNode IfNode = treeIf(10, InvalidNodeId, InvalidNodeId);
+  IfNode.Block = 0;
+  IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Unreachable));
+  IfNode.Else = Tree.addNode(treeBasicBlock(2, {1002}));
+  Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+  Root.Children.push_back(Tree.addNode(treeGoto(0)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+
+  expectIndicatorFallbackLowers(
+      "indicator_fallback_unreachable_state_equiv", Cfg, Tree, 1);
+  bool HasUnreachable = false;
+  for (const StructuredNode &Node : Tree.nodes()) {
+    if (Node.Kind == StructuredNodeKind::Unreachable) {
+      HasUnreachable = true;
+    }
+  }
+  check(HasUnreachable,
+        "indicator_fallback_unreachable_state_equiv: Unreachable node must "
+        "remain in the lowered dispatcher");
+}
+
+void testIndicatorFallbackRejectsMixedChildren() {
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode IfNode = treeIf(10, InvalidNodeId, InvalidNodeId);
+    IfNode.Then = Tree.addNode(treeNode(StructuredNodeKind::Return));
+    IfNode.Else = Tree.addNode(treeNode(StructuredNodeKind::Unreachable));
+    IfNode.Children.push_back(Tree.addNode(treeBasicBlock(0, {1000})));
+    Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    StructuredCFG Cfg;
+    expectIndicatorFallbackFailsAtomically(
+        "indicator_fallback_mixed_if_children_fails_atomically", Cfg, Tree);
+  }
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, 0);
+    SwitchNode.Condition = PayloadRef{7};
+    SwitchNode.StructuredCases.push_back(
+        {PayloadRef{8}, InvalidBlockId,
+         Tree.addNode(treeNode(StructuredNodeKind::Return))});
+    SwitchNode.Default =
+        Tree.addNode(treeNode(StructuredNodeKind::Return));
+    SwitchNode.Children.push_back(Tree.addNode(treeBasicBlock(1, {1001})));
+    Root.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    StructuredCFG Cfg;
+    expectIndicatorFallbackFailsAtomically(
+        "indicator_fallback_mixed_switch_children_fails_atomically", Cfg,
+        Tree);
+  }
+}
+
+void testIndicatorFallbackDepthAndStateLimits() {
+  {
+    StructuredTree Tree;
+    NodeId DeepChild = Tree.addNode(treeBasicBlock(0, {1000}));
+    for (unsigned I = 0; I < 1030; ++I) {
+      StructuredNode Seq = treeNode(StructuredNodeKind::Sequence);
+      Seq.Children.push_back(DeepChild);
+      DeepChild = Tree.addNode(std::move(Seq));
+    }
+    Tree.setRoot(DeepChild);
+    StructuredCFG Cfg;
+    expectIndicatorFallbackFailsAtomically(
+        "indicator_fallback_depth_limit_fails_atomically", Cfg, Tree);
+  }
+  {
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    Root.Children.push_back(Tree.addNode(treeLabel(0)));
+    StructuredNode SwitchNode = treeNode(StructuredNodeKind::Switch, 0);
+    SwitchNode.Condition = PayloadRef{7};
+    for (unsigned I = 0; I < 520; ++I) {
+      StructuredNode CaseBody = treeNode(StructuredNodeKind::Sequence);
+      if (I == 0) {
+        CaseBody.Children.push_back(Tree.addNode(treeGoto(0)));
+      }
+      CaseBody.Children.push_back(
+          Tree.addNode(treeNode(StructuredNodeKind::Break)));
+      SwitchNode.StructuredCases.push_back(
+          {PayloadRef{static_cast<PayloadId>(100 + I)}, InvalidBlockId,
+           Tree.addNode(std::move(CaseBody))});
+    }
+    SwitchNode.Default = Tree.addNode(treeNode(StructuredNodeKind::Break));
+    Root.Children.push_back(Tree.addNode(std::move(SwitchNode)));
+    Root.Children.push_back(Tree.addNode(treeGoto(0)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    StructuredCFG Cfg;
+    expectIndicatorFallbackFailsAtomically(
+        "indicator_fallback_state_limit_fails_atomically", Cfg, Tree);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Test runner
 // ---------------------------------------------------------------------------
 
@@ -4582,6 +5370,36 @@ int main() {
        testLoopPrivateTerminalsClosedSubloopPositive},
       {"loop_private_terminals_closed_subloop_rejects_escape",
        testLoopPrivateTerminalsClosedSubloopRejectsEscape},
+      {"structured_tree_indicator_nodes",
+       testStructuredTreeIndicatorNodes},
+      {"indicator_fallback_forward_cross_branch_goto",
+       testIndicatorFallbackForwardCrossBranchGoto},
+      {"indicator_fallback_interleaved_diamond",
+       testIndicatorFallbackInterleavedDiamond},
+      {"indicator_fallback_irreducible_pseudo_loop",
+       testIndicatorFallbackIrreduciblePseudoLoop},
+      {"indicator_fallback_switch_targeted_break",
+       testIndicatorFallbackSwitchTargetedBreak},
+      {"indicator_fallback_multiple_local_regions",
+       testIndicatorFallbackMultipleLocalRegions},
+      {"indicator_fallback_loop_continue_escape_goto",
+       testIndicatorFallbackLoopWithContinueAndEscapeGoto},
+      {"indicator_fallback_switch_break_then_block",
+       testIndicatorFallbackSwitchWithBreakBranchFollowedByBlock},
+      {"indicator_fallback_do_while_cond_anchor",
+       testIndicatorFallbackDoWhileCondAnchor},
+      {"indicator_fallback_switch_break_ignores_target",
+       testIndicatorFallbackSwitchTargetedBreakDifferentTarget},
+      {"indicator_fallback_continue_outside_loop",
+       testIndicatorFallbackContinueOutsideLoop},
+      {"indicator_fallback_failure_rollback",
+       testIndicatorFallbackFailureRollsBackAtomically},
+      {"indicator_fallback_unreachable_state_equiv",
+       testIndicatorFallbackUnreachableStateEquivalent},
+      {"indicator_fallback_rejects_mixed_children",
+       testIndicatorFallbackRejectsMixedChildren},
+      {"indicator_fallback_depth_and_state_limits",
+       testIndicatorFallbackDepthAndStateLimits},
       {"structurer_registry_canonical_names",
        testStructurerRegistryCanonicalNames},
       {"structuring_soundness_fixtures",

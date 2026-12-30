@@ -9,6 +9,70 @@ isVoidSolidityFunction(const std::vector<std::string> *ReturnTypes) {
   return ReturnTypes == nullptr || ReturnTypes->empty();
 }
 
+struct RenderControlContext {
+  bool InLoop = false;
+  bool InSwitch = false;
+  bool InIndicatorFallback = false;
+  structuring::BlockId LoopBreakTarget = structuring::InvalidBlockId;
+  const IndicatorVarNameMap *IndicatorNames = nullptr;
+};
+
+
+bool containsDispatcherExitBreak(const StructuredTree &Tree,
+                                 structuring::NodeId Id,
+                                 bool InsideNestedLoopOrSwitch) {
+  const StructuredNode *Node = Tree.getNode(Id);
+  if (Node == nullptr) {
+    return false;
+  }
+  if (Node->Kind == StructuredNodeKind::Break) {
+    return !InsideNestedLoopOrSwitch;
+  }
+  auto ScanChildren = [&](const std::vector<structuring::NodeId> &Children,
+                          bool Nested) {
+    for (structuring::NodeId Child : Children) {
+      if (containsDispatcherExitBreak(Tree, Child, Nested)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  switch (Node->Kind) {
+  case StructuredNodeKind::Sequence:
+    return ScanChildren(Node->Children, InsideNestedLoopOrSwitch);
+  case StructuredNodeKind::If:
+    if (Node->Then != structuring::InvalidNodeId ||
+        Node->Else != structuring::InvalidNodeId) {
+      return containsDispatcherExitBreak(Tree, Node->Then,
+                                         InsideNestedLoopOrSwitch) ||
+             containsDispatcherExitBreak(Tree, Node->Else,
+                                         InsideNestedLoopOrSwitch);
+    }
+    return ScanChildren(Node->Children, InsideNestedLoopOrSwitch);
+  case StructuredNodeKind::Switch:
+    if (!Node->StructuredCases.empty() ||
+        Node->Default != structuring::InvalidNodeId) {
+      for (const structuring::StructuredSwitchCase &Case :
+           Node->StructuredCases) {
+        if (containsDispatcherExitBreak(Tree, Case.Body, true)) {
+          return true;
+        }
+      }
+      return containsDispatcherExitBreak(Tree, Node->Default, true);
+    }
+    return ScanChildren(Node->Children, true);
+  case StructuredNodeKind::While:
+  case StructuredNodeKind::DoWhile:
+  case StructuredNodeKind::InfiniteLoop:
+    if (Node->Body != structuring::InvalidNodeId) {
+      return containsDispatcherExitBreak(Tree, Node->Body, true);
+    }
+    return ScanChildren(Node->Children, true);
+  default:
+    return false;
+  }
+}
+
 
 
 BodyCompletion analyzeBodyCompletion(const StructuredCFG &Cfg,
@@ -24,6 +88,8 @@ BodyCompletion analyzeBodyCompletion(const StructuredCFG &Cfg,
   case StructuredNodeKind::Return:
   case StructuredNodeKind::Unreachable:
     return {false, true};
+  case StructuredNodeKind::SetIndicator:
+    return {};
   case StructuredNodeKind::BasicBlock: {
     // The Phoenix structurer materializes explicit Return/Unreachable nodes
     // only on some paths, so read terminality from the CFG terminator of the
@@ -92,6 +158,30 @@ BodyCompletion analyzeBodyCompletion(const StructuredCFG &Cfg,
     }
     for (structuring::NodeId Child : Node->Children) {
       Result.HasGoto |= analyzeBodyCompletion(Cfg, Tree, Child).HasGoto;
+    }
+    // A generated indicator fallback dispatcher only reaches the function
+    // exit without falling out when none of its state bodies breaks out of the
+    // dispatcher loop: all exits are Return/Unreachable or infinite loops.  If
+    // a dispatcher Break is reachable, leave ReachesExit false so the
+    // surrounding Sequence (the code after the dispatcher) decides whether the
+    // function really reaches its exit.
+    if (Node->Kind == StructuredNodeKind::InfiniteLoop &&
+        Node->IsIndicatorFallback) {
+      bool HasDispatcherBreak = false;
+      if (Node->Body != structuring::InvalidNodeId) {
+        HasDispatcherBreak =
+            containsDispatcherExitBreak(Tree, Node->Body, false);
+      } else {
+        for (structuring::NodeId Child : Node->Children) {
+          if (containsDispatcherExitBreak(Tree, Child, false)) {
+            HasDispatcherBreak = true;
+            break;
+          }
+        }
+      }
+      if (!HasDispatcherBreak) {
+        Result.ReachesExit = true;
+      }
     }
     // A loop only reaches the exit through a break; stay conservative here.
     return Result;
@@ -175,6 +265,20 @@ ExprPtr negateConditionExpr(const ExprPtr &Condition) {
 
 namespace {
 
+std::string indicatorVarName(const IndicatorVarNameMap *Names,
+                             std::uint32_t Var) {
+  if (Names != nullptr) {
+    auto It = Names->find(Var);
+    if (It != Names->end()) {
+      return It->second;
+    }
+  }
+  if (Var == 0) {
+    return "__cfg_state";
+  }
+  return "__cfg_state_" + std::to_string(Var);
+}
+
 ExprPtr cloneConditionPayloadExpr(
     const std::vector<BodyBuilder::Payload> &Payloads, PayloadRef Ref) {
   if (const Expression *Condition = payloadExpression(Payloads, Ref)) {
@@ -202,7 +306,8 @@ ExprPtr cloneConditionPayloadExpr(
 
 ExprPtr buildStructuredConditionExpr(
     const std::vector<BodyBuilder::Payload> &Payloads,
-    const structuring::StructuredCondition &Condition) {
+    const structuring::StructuredCondition &Condition,
+    const IndicatorVarNameMap *IndicatorNames) {
   using Kind = structuring::StructuredCondition::Kind;
   switch (Condition.NodeKind) {
   case Kind::Leaf: {
@@ -212,11 +317,21 @@ ExprPtr buildStructuredConditionExpr(
     }
     return Condition.Negated ? negateConditionExpr(Result) : Result;
   }
+  case Kind::IndicatorEq: {
+    ExprPtr Var = makeExpr(IdentifierExpr{
+        indicatorVarName(IndicatorNames, Condition.IndicatorVar)});
+    ExprPtr Value =
+        makeExpr(LiteralExpr{std::to_string(Condition.IndicatorValue), ""});
+    return makeExpr(BinaryExpr{std::move(Var),
+                               Condition.Negated ? "!=" : "==",
+                               std::move(Value), 3, false, true});
+  }
   case Kind::Not: {
     if (Condition.Left == nullptr) {
       return nullptr;
     }
-    ExprPtr Inner = buildStructuredConditionExpr(Payloads, *Condition.Left);
+    ExprPtr Inner =
+        buildStructuredConditionExpr(Payloads, *Condition.Left, IndicatorNames);
     if (!Inner) {
       return nullptr;
     }
@@ -227,8 +342,10 @@ ExprPtr buildStructuredConditionExpr(
     if (Condition.Left == nullptr || Condition.Right == nullptr) {
       return nullptr;
     }
-    ExprPtr Lhs = buildStructuredConditionExpr(Payloads, *Condition.Left);
-    ExprPtr Rhs = buildStructuredConditionExpr(Payloads, *Condition.Right);
+    ExprPtr Lhs =
+        buildStructuredConditionExpr(Payloads, *Condition.Left, IndicatorNames);
+    ExprPtr Rhs = buildStructuredConditionExpr(Payloads, *Condition.Right,
+                                               IndicatorNames);
     if (!Lhs || !Rhs) {
       return nullptr;
     }
@@ -242,10 +359,11 @@ ExprPtr buildStructuredConditionExpr(
 
 ExprPtr structuredConditionExpr(
     const std::vector<BodyBuilder::Payload> &Payloads,
-    const structuring::StructuredNode &Node) {
+    const structuring::StructuredNode &Node,
+    const IndicatorVarNameMap *IndicatorNames) {
   if (Node.ConditionTree != nullptr) {
-    ExprPtr Result =
-        buildStructuredConditionExpr(Payloads, *Node.ConditionTree);
+    ExprPtr Result = buildStructuredConditionExpr(
+        Payloads, *Node.ConditionTree, IndicatorNames);
     if (Result) {
       return Node.ConditionNegated ? negateConditionExpr(Result) : Result;
     }
@@ -1936,12 +2054,6 @@ bool isTautologicalAbiParamGuard(const RequireStatement &Req) {
 } // namespace
 
 
-struct RenderControlContext {
-  bool InLoop = false;
-  bool InSwitch = false;
-  structuring::BlockId LoopBreakTarget = structuring::InvalidBlockId;
-};
-
 void renderStructuredNode(const StructuredTree &Tree,
                           const std::vector<BodyBuilder::Payload> &Payloads,
                           structuring::NodeId Id,
@@ -1972,7 +2084,8 @@ void renderStructuredNode(const StructuredTree &Tree,
   case StructuredNodeKind::If:
   {
     IfStatement If;
-    If.Condition = structuredConditionExpr(Payloads, *Node);
+    If.Condition =
+        structuredConditionExpr(Payloads, *Node, Ctx.IndicatorNames);
     If.Then = makeBlock(Block{});
     if (Node->Children.empty() &&
         (Node->Then != InvalidNodeId || Node->Else != InvalidNodeId)) {
@@ -2159,6 +2272,15 @@ void renderStructuredNode(const StructuredTree &Tree,
     Out.Statements.push_back(commentStmt("// goto block_" +
                                          std::to_string(Node->Target)));
     break;
+  case StructuredNodeKind::SetIndicator: {
+    ExprPtr Target = makeExpr(IdentifierExpr{
+        indicatorVarName(Ctx.IndicatorNames, Node->IndicatorVar)});
+    ExprPtr Value =
+        makeExpr(LiteralExpr{std::to_string(Node->IndicatorValue), ""});
+    Out.Statements.push_back(makeStmt(ExpressionStatement{
+        makeExpr(AssignmentExpr{std::move(Target), "=", std::move(Value)})}));
+    break;
+  }
   case StructuredNodeKind::Return: {
     // A non-void function must never receive a synthesized bare `return;`
     // (empty ret void blocks, SAILR synthetic Return nodes, ...).
@@ -2179,6 +2301,19 @@ void renderStructuredNode(const StructuredTree &Tree,
     break;
   }
   case StructuredNodeKind::Unreachable:
+    if (Ctx.InIndicatorFallback) {
+      const Statement *Last = nullptr;
+      for (auto It = Out.Statements.rbegin(); It != Out.Statements.rend();
+           ++It) {
+        if (!std::holds_alternative<CommentStatement>(It->Node)) {
+          Last = &*It;
+          break;
+        }
+      }
+      if (Last == nullptr || !isUnconditionalExitStatement(*Last)) {
+        Out.Statements.push_back(makeStmt(RevertStatement{nullptr, {}, ""}));
+      }
+    }
     break;
   case StructuredNodeKind::Break: {
     if (Ctx.InSwitch) {
@@ -2208,6 +2343,11 @@ void renderStructuredNode(const StructuredTree &Tree,
   case StructuredNodeKind::Continue:
     if (Ctx.InLoop) {
       Out.Statements.push_back(makeStmt(ContinueStatement{}));
+    } else if (Node->Target != structuring::InvalidBlockId) {
+      // A Continue outside any loop is a CF-GKAT goto; never drop it silently
+      // when the fallback could not lower it.
+      Out.Statements.push_back(commentStmt(
+          "// goto block_" + std::to_string(Node->Target)));
     }
     break;
   case StructuredNodeKind::While:
@@ -2217,7 +2357,8 @@ void renderStructuredNode(const StructuredTree &Tree,
     LoopCtx.InSwitch = false;
     LoopCtx.LoopBreakTarget = Node->BreakTarget;
     WhileStatement While;
-    While.Condition = structuredConditionExpr(Payloads, *Node);
+    While.Condition =
+        structuredConditionExpr(Payloads, *Node, Ctx.IndicatorNames);
     While.Body = makeBlock(Block{});
     if (Node->Body != InvalidNodeId) {
       renderStructuredNode(Tree, Payloads, Node->Body, *While.Body, LoopCtx);
@@ -2246,7 +2387,8 @@ void renderStructuredNode(const StructuredTree &Tree,
     }
     DoWhile.Body = std::make_shared<Statement>(
         makeStmt(BlockStatement{makeBlock(std::move(Body))}));
-    DoWhile.Condition = structuredConditionExpr(Payloads, *Node);
+    DoWhile.Condition =
+        structuredConditionExpr(Payloads, *Node, Ctx.IndicatorNames);
     Out.Statements.push_back(makeStmt(std::move(DoWhile)));
     break;
   }
@@ -2256,6 +2398,10 @@ void renderStructuredNode(const StructuredTree &Tree,
     LoopCtx.InLoop = true;
     LoopCtx.InSwitch = false;
     LoopCtx.LoopBreakTarget = Node->BreakTarget;
+    if (Node->IsIndicatorFallback) {
+      Out.Statements.push_back(commentStmt("// notdec: cfg-indicator-fallback"));
+      LoopCtx.InIndicatorFallback = true;
+    }
     WhileStatement While;
     While.Condition = makeExpr(LiteralExpr{"true", ""});
     While.Body = makeBlock(Block{});
@@ -2276,9 +2422,11 @@ void renderStructuredNode(const StructuredTree &Tree,
                           const std::vector<BodyBuilder::Payload> &Payloads,
                           structuring::NodeId Id,
                           Block &Out,
-                          bool InLoop) {
+                          bool InLoop,
+                          const IndicatorVarNameMap *IndicatorNames) {
   RenderControlContext Ctx;
   Ctx.InLoop = InLoop;
+  Ctx.IndicatorNames = IndicatorNames;
   renderStructuredNode(Tree, Payloads, Id, Out, Ctx);
 }
 

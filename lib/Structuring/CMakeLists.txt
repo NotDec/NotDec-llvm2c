@@ -21,6 +21,7 @@ add_library(notdec-backend-structuring STATIC
     StructuralKey.cpp
     SkeletonDSL.cpp
     InteractiveStructuring.cpp
+    IndicatorFallback.cpp
 )
 
 target_link_libraries(notdec-backend-structuring

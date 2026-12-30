@@ -2960,6 +2960,7 @@ bool collectStructuredTreeChildren(const StructuredNode &Node,
   case StructuredNodeKind::Continue:
   case StructuredNodeKind::Return:
   case StructuredNodeKind::Unreachable:
+  case StructuredNodeKind::SetIndicator:
     return true;
   case StructuredNodeKind::If:
     if (Node.Then != InvalidNodeId || Node.Else != InvalidNodeId) {
@@ -3400,6 +3401,12 @@ private:
       }
       CondId Id = It->second;
       BoolExpr Base = BoolExpr::Cond(Id);
+      Out = Condition.Negated ? BoolExpr::Not(Base) : Base;
+      return true;
+    }
+    case StructuredCondition::Kind::IndicatorEq: {
+      BoolExpr Base =
+          BoolExpr::IndicatorEq(Condition.IndicatorVar, Condition.IndicatorValue);
       Out = Condition.Negated ? BoolExpr::Not(Base) : Base;
       return true;
     }
@@ -3929,6 +3936,8 @@ private:
       return CFExpr::Return();
     case StructuredNodeKind::Unreachable:
       return CFExpr::Unreachable();
+    case StructuredNodeKind::SetIndicator:
+      return CFExpr::SetIndicator(Node.IndicatorVar, Node.IndicatorValue);
     case StructuredNodeKind::If: {
       BoolExpr Condition;
       if (!resolveBooleanCondition(Node, "if", Condition)) {

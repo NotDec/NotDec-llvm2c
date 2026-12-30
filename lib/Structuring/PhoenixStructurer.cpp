@@ -6035,6 +6035,7 @@ bool foldAnalyzeCloneCandidate(const StructuredCFG &Cfg,
   case StructuredNodeKind::Continue:
   case StructuredNodeKind::Return:
   case StructuredNodeKind::Unreachable:
+  case StructuredNodeKind::SetIndicator:
     return true;
   case StructuredNodeKind::Goto:
   case StructuredNodeKind::While:

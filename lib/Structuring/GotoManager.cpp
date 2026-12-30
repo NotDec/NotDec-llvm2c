@@ -13,6 +13,7 @@ BlockId sourceBlockForNode(const StructuredNode &Node, BlockId CurrentSource) {
   case StructuredNodeKind::InfiniteLoop:
   case StructuredNodeKind::Return:
   case StructuredNodeKind::Unreachable:
+  case StructuredNodeKind::SetIndicator:
     return Node.Block == InvalidBlockId ? CurrentSource : Node.Block;
   case StructuredNodeKind::Label:
     return CurrentSource;
@@ -31,6 +32,7 @@ bool preservesSwitchEdgeContext(StructuredNodeKind Kind) {
   case StructuredNodeKind::BasicBlock:
   case StructuredNodeKind::Label:
   case StructuredNodeKind::Goto:
+  case StructuredNodeKind::SetIndicator:
     return true;
   case StructuredNodeKind::If:
   case StructuredNodeKind::Switch:

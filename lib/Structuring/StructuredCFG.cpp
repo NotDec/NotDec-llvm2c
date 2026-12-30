@@ -114,7 +114,8 @@ negateStructuredCondition(const StructuredConditionPtr &Condition) {
   if (Condition->NodeKind == StructuredCondition::Kind::Not) {
     return Condition->Left;
   }
-  if (Condition->NodeKind == StructuredCondition::Kind::Leaf) {
+  if (Condition->NodeKind == StructuredCondition::Kind::Leaf ||
+      Condition->NodeKind == StructuredCondition::Kind::IndicatorEq) {
     auto Result = std::make_shared<StructuredCondition>(*Condition);
     Result->Negated = !Result->Negated;
     return Result;
@@ -145,6 +146,17 @@ makeStructuredConditionOr(const StructuredConditionPtr &Left,
   Result->NodeKind = StructuredCondition::Kind::Or;
   Result->Left = Left;
   Result->Right = Right;
+  return Result;
+}
+
+StructuredConditionPtr
+makeStructuredConditionIndicatorEq(std::uint32_t IndicatorVar,
+                                   int IndicatorValue, bool Negated) {
+  auto Result = std::make_shared<StructuredCondition>();
+  Result->NodeKind = StructuredCondition::Kind::IndicatorEq;
+  Result->IndicatorVar = IndicatorVar;
+  Result->IndicatorValue = IndicatorValue;
+  Result->Negated = Negated;
   return Result;
 }
 
