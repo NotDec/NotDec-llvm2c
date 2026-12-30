@@ -220,6 +220,12 @@ public:
   void collapseRegionTo(RegionId Id, NodeId RootId);
   void replaceNodes(RegionId Id, const std::vector<OverlayNodeKey> &OldNodes,
                     NodeId RootId, bool SelfLoop = true);
+  // Merge block members (and their shared edges) into the representative
+  // block member without producing a Structured root yet.  Used by zero-copy
+  // reducers that collapse graph nodes before a StructuredNode exists.
+  void mergeBlockMembers(RegionId Id,
+                         const std::vector<OverlayNodeKey> &OldNodes,
+                         BlockId RepresentativeBlock);
 
 private:
   friend class RegionOverlay;
@@ -329,6 +335,8 @@ public:
   void replaceNodes(const std::vector<OverlayNodeKey> &OldNodes, NodeId RootId,
                     const std::optional<OverlayNodeKey> &AbsorbedSuccessor,
                     bool SelfLoop = true);
+  void mergeBlockMembers(const std::vector<OverlayNodeKey> &OldNodes,
+                         BlockId RepresentativeBlock);
   void dissolve();
 
 private:

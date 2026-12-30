@@ -1310,6 +1310,129 @@ void testPhoenixOverlayPathSyncsRepeatedReducerCollapses() {
   assert(Manager.sharedNodeSuccessors(OverlayNodeKey::block(1)).empty());
   assert(Manager.sharedNodeSuccessors(OverlayNodeKey::block(2)).empty());
 }
+class OverlayShortCircuitCaptureStructurer : public PhoenixStructurer {
+public:
+  mutable bool Captured = false;
+  mutable std::vector<OverlayMember> CapturedMembers;
+  mutable std::vector<OverlayNodeKey> CapturedSourceNodes;
+  mutable std::vector<OverlayNodeKey> CapturedRepresentativeSuccessors;
+  mutable std::vector<OverlayNodeKey> CapturedStaleSuccessors;
+  mutable std::vector<OverlayViewEdge> CapturedEdges;
+
+protected:
+  bool lastResortRefinement(const StructuredCFG &, const Region &,
+                            MutableRegionGraph &Graph, StructuredTree &,
+                            RegionOverlay *Overlay) const override {
+    if (!Captured && Overlay != nullptr && Overlay->manager() != nullptr) {
+      Captured = true;
+      CapturedMembers = Overlay->manager()->members(Overlay->id());
+      for (const MutableRegionNode &Node : Graph.nodes()) {
+        if (Node.Active && Node.BranchCondition != nullptr) {
+          CapturedSourceNodes = Node.SourceNodes;
+        }
+      }
+      CapturedRepresentativeSuccessors =
+          Overlay->manager()->sharedNodeSuccessors(
+              OverlayNodeKey::block(0));
+      CapturedStaleSuccessors =
+          Overlay->manager()->sharedNodeSuccessors(
+              OverlayNodeKey::block(1));
+      CapturedEdges = Overlay->manager()->quotientEdges(
+          Overlay->id(), /*IncludeSuccessors=*/true);
+    }
+    return false;
+  }
+};
+void testPhoenixOverlayShortCircuitFoldSyncsBlockMembers() {
+  auto MakeBranch = [](BlockId Id, std::vector<BlockId> Successors,
+                       PayloadId Condition, bool HasStatements) {
+    CFGBlock Block = branchBlock(Id, std::move(Successors));
+    Block.Condition = PayloadRef{Condition};
+    if (HasStatements) {
+      Block.Statements.push_back(
+          PayloadRef{static_cast<PayloadId>(Id) + 1000});
+    }
+    return Block;
+  };
+
+  StructuredCFG Cfg;
+  Cfg.addBlock(MakeBranch(0, {1, 2}, 4001, false));
+  Cfg.addBlock(MakeBranch(1, {3, 2}, 4002, false));
+  Cfg.addBlock(MakeBranch(2, {4, 5}, 4003, true));
+  CFGBlock Return3 = block(3, {});
+  Return3.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return3));
+  Cfg.addBlock(MakeBranch(4, {6, 7}, 4004, false));
+  Cfg.addBlock(MakeBranch(5, {6, 7}, 4005, false));
+  CFGBlock Return6 = block(6, {});
+  Return6.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return6));
+  CFGBlock Return7 = block(7, {});
+  Return7.Terminator = TerminatorKind::Return;
+  Cfg.addBlock(std::move(Return7));
+
+  RegionTree Regions;
+  Region Root;
+  Root.Kind = RegionKind::Root;
+  Root.Head = 0;
+  Root.Blocks = {0, 1, 2, 3, 4, 5, 6, 7};
+  RegionId RootId = Regions.addRegion(Root);
+  Regions.setRoot(RootId);
+
+  OverlayManager Manager(std::move(Regions), Cfg);
+  RegionOverlay *RootOverlay = Manager.root();
+  assert(RootOverlay != nullptr);
+
+  OverlayShortCircuitCaptureStructurer Structurer;
+  StructuredTree Tree;
+  Structurer.structureRegion(Cfg, *RootOverlay, Tree);
+  assert(Structurer.Captured);
+  assert(Structurer.CapturedSourceNodes ==
+         std::vector<OverlayNodeKey>({OverlayNodeKey::block(0)}));
+
+  bool HasBlock0 = false;
+  bool HasBlock1 = false;
+  for (const OverlayMember &Member : Structurer.CapturedMembers) {
+    if (Member.Kind == OverlayMemberKind::Block) {
+      HasBlock0 |= Member.Block == 0;
+      HasBlock1 |= Member.Block == 1;
+    }
+  }
+  assert(HasBlock0);
+  assert(!HasBlock1);
+  assert(std::find(Structurer.CapturedRepresentativeSuccessors.begin(),
+                   Structurer.CapturedRepresentativeSuccessors.end(),
+                   OverlayNodeKey::block(2)) !=
+         Structurer.CapturedRepresentativeSuccessors.end());
+  assert(std::find(Structurer.CapturedRepresentativeSuccessors.begin(),
+                   Structurer.CapturedRepresentativeSuccessors.end(),
+                   OverlayNodeKey::block(3)) !=
+         Structurer.CapturedRepresentativeSuccessors.end());
+  assert(std::find(Structurer.CapturedRepresentativeSuccessors.begin(),
+                   Structurer.CapturedRepresentativeSuccessors.end(),
+                   OverlayNodeKey::block(1)) ==
+         Structurer.CapturedRepresentativeSuccessors.end());
+  assert(Structurer.CapturedStaleSuccessors.empty());
+  bool HasMergedEdgeTo2 = false;
+  bool HasMergedEdgeTo3 = false;
+  bool HasStaleEdgeTo1 = false;
+  for (const OverlayViewEdge &Edge : Structurer.CapturedEdges) {
+    if (!Edge.sourcesMember() || !Edge.targetsMember()) {
+      continue;
+    }
+    OverlayNodeKey From = Manager.nodeKey(Edge.From);
+    OverlayNodeKey To = Manager.nodeKey(Edge.To);
+    if (!(From == OverlayNodeKey::block(0))) {
+      continue;
+    }
+    HasMergedEdgeTo2 |= To == OverlayNodeKey::block(2);
+    HasMergedEdgeTo3 |= To == OverlayNodeKey::block(3);
+    HasStaleEdgeTo1 |= To == OverlayNodeKey::block(1);
+  }
+  assert(HasMergedEdgeTo2);
+  assert(HasMergedEdgeTo3);
+  assert(!HasStaleEdgeTo1);
+}
 void testPhoenixOverlayLastResortDetachesVirtualizedEdge() {
   StructuredCFG Cfg;
   Cfg.addBlock(branchBlock(0, {1, 2}));

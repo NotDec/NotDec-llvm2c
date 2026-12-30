@@ -438,6 +438,7 @@ void testSAILRDeoptimizationPipelineMatchesAngrStageOrder() {
                                       "ReturnDuplicatorLow",
                                       "ReturnDeduplicator",
                                       "CrossJumpReverter",
+                                      "BoundedAcyclicJoinDuplication",
                                   }));
 }
 void testSAILRDeoptimizationPipelineCanUseSharedDefaultForwarders() {
@@ -529,6 +530,16 @@ void testSAILRDeoptimizationDefaultOptionsMatchAngr() {
   assert(CrossJumpOptions.StrictlyLessGotos);
   assert(CrossJumpOptions.MustImproveRelativeQuality);
   assert(CrossJumpOptions.MaxOptIters == 3);
+
+  StructuringOptimizationOptions BoundedJoinOptions =
+      BoundedAcyclicJoinDuplication::defaultOptions();
+  assert(BoundedJoinOptions.RequireStructurableGraph);
+  assert(BoundedJoinOptions.RequireGotos);
+  assert(BoundedJoinOptions.PreventNewGotos);
+  assert(BoundedJoinOptions.StrictlyLessGotos);
+  assert(BoundedJoinOptions.MustImproveRelativeQuality);
+  assert(BoundedJoinOptions.MaxOptIters == 8);
+  assert(BoundedJoinOptions.MaxInputBlocks == 200);
 
   StructuringOptimizationOptions ReusedEntryOptions =
       SwitchReusedEntryRewriter::defaultOptions();

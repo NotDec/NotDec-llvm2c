@@ -53,6 +53,13 @@ struct MutableRegionNode {
   std::vector<GraphNodeId> Preds;
   std::vector<GraphNodeId> Succs;
   std::vector<BlockId> ExternalSuccs;
+  // Zero-copy acyclic short-circuit folding (Phoenix).  When set, the node
+  // represents a branch whose condition is a composed StructuredCondition tree
+  // and whose true/false successor entry blocks are recorded explicitly.  The
+  // original CFG blocks stay untouched so CF-GKAT can verify the rewrite.
+  StructuredConditionPtr BranchCondition;
+  BlockId BranchTrueTarget = InvalidBlockId;
+  BlockId BranchFalseTarget = InvalidBlockId;
 
   bool hasExternalSuccessor(BlockId Target) const;
 };

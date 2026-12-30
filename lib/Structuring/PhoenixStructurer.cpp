@@ -322,6 +322,7 @@ bool foldTrailingContinueBreakIfToDoWhile(StructuredNode &LoopNode,
   LoopNode.Kind = StructuredNodeKind::DoWhile;
   LoopNode.Block = Tail->Block;
   LoopNode.Condition = Tail->Condition;
+  LoopNode.ConditionTree = Tail->ConditionTree;
   LoopNode.ConditionNegated = Tail->ConditionNegated ^ ElseContinue;
   LoopNode.Body = Tree.addNode(std::move(NewBody));
   return true;
@@ -414,6 +415,28 @@ void appendRegionNode(const StructuredCFG &Cfg, const MutableRegionNode &Node,
                       StructuredNode &Sequence, StructuredTree &Tree) {
   if (Node.StructuredRoot != InvalidNodeId) {
     Sequence.Children.push_back(Node.StructuredRoot);
+    return;
+  }
+  if (Node.BranchCondition != nullptr) {
+    for (BlockId Block : Node.Blocks) {
+      appendBlockLabel(Block, Sequence, Tree);
+      appendBlockBody(Cfg, Block, Sequence, Tree);
+    }
+    if (Node.BranchTrueTarget != InvalidBlockId &&
+        Node.BranchFalseTarget != InvalidBlockId) {
+      StructuredNode IfNode;
+      IfNode.Kind = StructuredNodeKind::If;
+      IfNode.Block =
+          Node.Blocks.empty() ? InvalidBlockId : Node.Blocks.front();
+      IfNode.ConditionTree = Node.BranchCondition;
+      IfNode.TrueTarget = Node.BranchTrueTarget;
+      IfNode.FalseTarget = Node.BranchFalseTarget;
+      IfNode.Then = Tree.addNode(
+          makeControlTransfer(Node.BranchTrueTarget, VirtualEdgeKind::Goto));
+      IfNode.Else = Tree.addNode(
+          makeControlTransfer(Node.BranchFalseTarget, VirtualEdgeKind::Goto));
+      Sequence.Children.push_back(Tree.addNode(std::move(IfNode)));
+    }
     return;
   }
   for (BlockId Block : Node.Blocks) {
@@ -627,6 +650,11 @@ bool reduceSequenceOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
         !isSequenceContinuation(Cfg, FromId, ToId, Graph)) {
       continue;
     }
+    // A composed short-circuit branch is consumed by reduceIfOnce; collapsing
+    // it into a linear sequence would drop its composed condition and targets.
+    if (From->BranchCondition != nullptr || To->BranchCondition != nullptr) {
+      continue;
+    }
     // Placeholder nodes only model successors that leave this region; their
     // blocks belong to the parent region, which still renders them from its
     // own node.  Folding one into this region's root would render the same
@@ -670,6 +698,224 @@ bool reduceSequenceOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
   return false;
 }
 
+struct ComposedBranchInfo {
+  StructuredConditionPtr Condition;
+  BlockId TrueTarget = InvalidBlockId;
+  BlockId FalseTarget = InvalidBlockId;
+};
+
+bool branchInfoForNode(const StructuredCFG &Cfg,
+                       const MutableRegionGraph &Graph,
+                       const MutableRegionNode &Node,
+                       ComposedBranchInfo &Out) {
+  if (Node.ExternalPlaceholder) {
+    return false;
+  }
+  if (Node.BranchCondition != nullptr) {
+    if (Node.StructuredRoot != InvalidNodeId ||
+        Node.BranchTrueTarget == InvalidBlockId ||
+        Node.BranchFalseTarget == InvalidBlockId ||
+        !Node.BranchCondition->isValid()) {
+      return false;
+    }
+    Out.Condition = Node.BranchCondition;
+    Out.TrueTarget = Node.BranchTrueTarget;
+    Out.FalseTarget = Node.BranchFalseTarget;
+    return true;
+  }
+  if (Node.StructuredRoot != InvalidNodeId || Node.Blocks.size() != 1) {
+    return false;
+  }
+  const CFGBlock *Tail = Cfg.getBlock(Node.Blocks.front());
+  if (Tail == nullptr || Tail->Terminator != TerminatorKind::Branch ||
+      Tail->Successors.size() != 2 || !Tail->Condition.isValid()) {
+    return false;
+  }
+  GraphNodeId TrueId = Graph.getNodeForBlock(Tail->Successors[0]);
+  GraphNodeId FalseId = Graph.getNodeForBlock(Tail->Successors[1]);
+  if (TrueId == InvalidGraphNodeId || FalseId == InvalidGraphNodeId ||
+      TrueId == FalseId) {
+    return false;
+  }
+  Out.Condition =
+      makeStructuredConditionLeaf(Tail->Condition, Tail->Id, false);
+  Out.TrueTarget = Tail->Successors[0];
+  Out.FalseTarget = Tail->Successors[1];
+  return Out.Condition != nullptr;
+}
+
+bool nodeIsPureConditionBlock(const StructuredCFG &Cfg,
+                              const MutableRegionNode &Node) {
+  if (Node.ExternalPlaceholder || Node.StructuredRoot != InvalidNodeId ||
+      !Node.ExternalSuccs.empty() || Node.Blocks.empty()) {
+    return false;
+  }
+  for (BlockId BlockId : Node.Blocks) {
+    const CFGBlock *Block = Cfg.getBlock(BlockId);
+    if (Block == nullptr || !Block->Statements.empty()) {
+      return false;
+    }
+    const CFGBlock *Body = Cfg.getBodyBlock(BlockId);
+    if (Body != nullptr && !Body->Statements.empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool sameGraphNodeSet(const std::vector<GraphNodeId> &Succs,
+                      GraphNodeId Lhs, GraphNodeId Rhs) {
+  if (Succs.size() != 2 || Lhs == InvalidGraphNodeId ||
+      Rhs == InvalidGraphNodeId || Lhs == Rhs) {
+    return false;
+  }
+  return (Succs[0] == Lhs && Succs[1] == Rhs) ||
+         (Succs[0] == Rhs && Succs[1] == Lhs);
+}
+
+// I1-a: zero-copy acyclic short-circuit folding.  A branch node B0 whose one
+// successor B1 is a pure condition block (no statements, single predecessor
+// B0) and whose other successor Alt is also a successor of B1 can be coalesced
+// into a single composed branch without duplicating any code.  Conditions are
+// stored in StructuredCondition trees and later lowered by reduceIfOnce (or
+// the fallback branch renderer) so all backends agree on the short-circuit
+// boolean structure.
+bool reduceShortCircuitOnce(const StructuredCFG &Cfg,
+                            const RegionTree &Regions, const Region &R,
+                            MutableRegionGraph &Graph, StructuredTree &Tree,
+                            RegionOverlay *Overlay) {
+  (void)Tree;
+  // Fold only before any edge virtualization so an interior condition chain is
+  // never rewritten into a composed branch that later virtualization has to
+  // repair.  The folded non-shared target must already be a sink/structured
+  // root, which keeps the merged branch consumable by reduceIfOnce.
+  if (R.Kind == RegionKind::NaturalLoop || Graph.hasCycle() ||
+      !Graph.virtualEdges().empty()) {
+    return false;
+  }
+  for (GraphNodeId HeaderId : Graph.activeNodes()) {
+    const MutableRegionNode *Header = Graph.getNode(HeaderId);
+    if (Header == nullptr || Header->ExternalPlaceholder ||
+        Header->Blocks.empty() || Header->Succs.size() != 2 ||
+        !Header->ExternalSuccs.empty()) {
+      continue;
+    }
+    ComposedBranchInfo HeaderBranch;
+    if (!branchInfoForNode(Cfg, Graph, *Header, HeaderBranch)) {
+      continue;
+    }
+    GraphNodeId HeaderTrueId = Graph.getNodeForBlock(HeaderBranch.TrueTarget);
+    GraphNodeId HeaderFalseId = Graph.getNodeForBlock(HeaderBranch.FalseTarget);
+    if (!sameGraphNodeSet(Header->Succs, HeaderTrueId, HeaderFalseId)) {
+      continue;
+    }
+
+    for (int Polarity = 0; Polarity < 2; ++Polarity) {
+      GraphNodeId FoldedId = Polarity == 0 ? HeaderTrueId : HeaderFalseId;
+      GraphNodeId AltId = Polarity == 0 ? HeaderFalseId : HeaderTrueId;
+      const MutableRegionNode *Folded = Graph.getNode(FoldedId);
+      if (Folded == nullptr || FoldedId == HeaderId ||
+          FoldedId == AltId) {
+        continue;
+      }
+      if (Folded->Preds.size() != 1 || Folded->Preds[0] != HeaderId ||
+          Folded->Succs.size() != 2 || !Folded->ExternalSuccs.empty() ||
+          !nodeIsPureConditionBlock(Cfg, *Folded)) {
+        continue;
+      }
+      if (std::find(Folded->Blocks.begin(), Folded->Blocks.end(), R.Head) !=
+          Folded->Blocks.end()) {
+        continue;
+      }
+      if (std::find(Folded->Succs.begin(), Folded->Succs.end(), FoldedId) !=
+          Folded->Succs.end()) {
+        continue;
+      }
+      ComposedBranchInfo FoldedBranch;
+      if (!branchInfoForNode(Cfg, Graph, *Folded, FoldedBranch)) {
+        continue;
+      }
+      GraphNodeId FoldedTrueId =
+          Graph.getNodeForBlock(FoldedBranch.TrueTarget);
+      GraphNodeId FoldedFalseId =
+          Graph.getNodeForBlock(FoldedBranch.FalseTarget);
+      if (!sameGraphNodeSet(Folded->Succs, FoldedTrueId, FoldedFalseId)) {
+        continue;
+      }
+      GraphNodeId OtherId = InvalidGraphNodeId;
+      bool FoldedTrueIsAlt = false;
+      BlockId OtherBlock = InvalidBlockId;
+      BlockId AltBlock = InvalidBlockId;
+      if (FoldedTrueId == AltId) {
+        OtherId = FoldedFalseId;
+        FoldedTrueIsAlt = true;
+        OtherBlock = FoldedBranch.FalseTarget;
+        AltBlock = FoldedBranch.TrueTarget;
+      } else if (FoldedFalseId == AltId) {
+        OtherId = FoldedTrueId;
+        FoldedTrueIsAlt = false;
+        OtherBlock = FoldedBranch.TrueTarget;
+        AltBlock = FoldedBranch.FalseTarget;
+      } else {
+        continue;
+      }
+      const MutableRegionNode *OtherNode = Graph.getNode(OtherId);
+      if (OtherNode == nullptr || OtherNode->ExternalPlaceholder ||
+          !OtherNode->Succs.empty() || !OtherNode->ExternalSuccs.empty() ||
+          OtherId == HeaderId ||
+          OtherId == FoldedId || AltId == HeaderId || AltId == FoldedId ||
+          OtherId == AltId || OtherBlock == InvalidBlockId ||
+          AltBlock == InvalidBlockId) {
+        continue;
+      }
+      if (collapseCrossesNaturalLoopBoundary(Cfg, Regions, R, Graph,
+                                             {HeaderId, FoldedId})) {
+        continue;
+      }
+
+      StructuredConditionPtr NewCondition;
+      if (Polarity == 0) {
+        // B0 true -> B1, B0 false -> Alt.
+        NewCondition = FoldedTrueIsAlt
+                           ? makeStructuredConditionAnd(
+                                 HeaderBranch.Condition,
+                                 negateStructuredCondition(
+                                     FoldedBranch.Condition))
+                           : makeStructuredConditionAnd(
+                                 HeaderBranch.Condition,
+                                 FoldedBranch.Condition);
+      } else {
+        // B0 false -> B1, B0 true -> Alt.
+        NewCondition = FoldedTrueIsAlt
+                           ? makeStructuredConditionNot(
+                                 makeStructuredConditionOr(
+                                     HeaderBranch.Condition,
+                                     FoldedBranch.Condition))
+                           : makeStructuredConditionAnd(
+                                 negateStructuredCondition(
+                                     HeaderBranch.Condition),
+                                 FoldedBranch.Condition);
+      }
+      if (NewCondition == nullptr || !NewCondition->isValid()) {
+        continue;
+      }
+
+      GraphNodeId Merged = collapseNodesAndSyncOverlay(
+          Cfg, Graph, Overlay, {HeaderId, FoldedId}, Header->Block,
+          InvalidNodeId);
+      if (MutableRegionNode *MergedNode = Graph.getNode(Merged)) {
+        MergedNode->BranchCondition = NewCondition;
+        // NewCondition is true when control reaches the non-shared target.
+        MergedNode->BranchTrueTarget = OtherBlock;
+        MergedNode->BranchFalseTarget = AltBlock;
+        MergedNode->StructuredRoot = InvalidNodeId;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
                   const RegionTree &Regions, const Region &R,
                   StructuredTree &Tree, RegionOverlay *Overlay) {
@@ -679,21 +925,41 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
         Header->Succs.size() != 2) {
       continue;
     }
+    const bool HasComposedCondition = Header->BranchCondition != nullptr;
     const CFGBlock *Tail = Cfg.getBlock(Header->Blocks.back());
-    if (Tail == nullptr || Tail->Terminator != TerminatorKind::Branch ||
-        Tail->Successors.size() != 2) {
-      continue;
-    }
-    if (Header->StructuredRoot != InvalidNodeId &&
-        nodeTreeRendersBranchAt(Tree, Header->StructuredRoot, Tail->Id)) {
-      continue;
+    if (HasComposedCondition) {
+      if (Header->StructuredRoot != InvalidNodeId ||
+          Header->BranchTrueTarget == InvalidBlockId ||
+          Header->BranchFalseTarget == InvalidBlockId) {
+        continue;
+      }
+    } else {
+      if (Tail == nullptr || Tail->Terminator != TerminatorKind::Branch ||
+          Tail->Successors.size() != 2) {
+        continue;
+      }
+      if (Header->StructuredRoot != InvalidNodeId &&
+          nodeTreeRendersBranchAt(Tree, Header->StructuredRoot, Tail->Id)) {
+        continue;
+      }
     }
 
-    GraphNodeId TrueId = Graph.getNodeForBlock(Tail->Successors[0]);
-    GraphNodeId FalseId = Graph.getNodeForBlock(Tail->Successors[1]);
+    BlockId TrueTargetBlock = HasComposedCondition
+                                  ? Header->BranchTrueTarget
+                                  : Tail->Successors[0];
+    BlockId FalseTargetBlock = HasComposedCondition
+                                   ? Header->BranchFalseTarget
+                                   : Tail->Successors[1];
+    GraphNodeId TrueId = Graph.getNodeForBlock(TrueTargetBlock);
+    GraphNodeId FalseId = Graph.getNodeForBlock(FalseTargetBlock);
     const MutableRegionNode *TrueNode = Graph.getNode(TrueId);
     const MutableRegionNode *FalseNode = Graph.getNode(FalseId);
     if (TrueNode == nullptr || FalseNode == nullptr) {
+      continue;
+    }
+    if (HasComposedCondition &&
+        (TrueId == FalseId ||
+         !sameGraphNodeSet(Header->Succs, TrueId, FalseId))) {
       continue;
     }
     GraphNodeId FollowId = InvalidGraphNodeId;
@@ -795,15 +1061,17 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
 
     StructuredNode IfNode;
     IfNode.Kind = StructuredNodeKind::If;
-    IfNode.Block = Tail->Id;
-    IfNode.Condition = Tail->Condition;
+    IfNode.Block = HasComposedCondition
+                       ? Header->Blocks.front()
+                       : (Tail != nullptr ? Tail->Id : Header->Blocks.back());
+    if (HasComposedCondition) {
+      IfNode.ConditionTree = Header->BranchCondition;
+    } else {
+      IfNode.Condition = Tail->Condition;
+    }
     IfNode.ConditionNegated = NegateCondition;
-    if (!Tail->Successors.empty()) {
-      IfNode.TrueTarget = Tail->Successors[0];
-    }
-    if (Tail->Successors.size() > 1) {
-      IfNode.FalseTarget = Tail->Successors[1];
-    }
+    IfNode.TrueTarget = TrueTargetBlock;
+    IfNode.FalseTarget = FalseTargetBlock;
     IfNode.Then = Then->StructuredRoot != InvalidNodeId
                       ? Then->StructuredRoot
                       : buildLinearNode(Cfg, Then->Blocks, Tree);
@@ -818,7 +1086,7 @@ bool reduceIfOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
     if (structDebugEnabled()) {
       llvm::errs() << "[struct-if] pattern=" << Pattern
                    << " header=" << blockListText(Graph, HeaderId)
-                   << " tail=" << Tail->Id
+                   << " tail=" << (Tail != nullptr ? Tail->Id : InvalidBlockId)
                    << " then=" << blockListText(Graph, ThenId)
                    << " else="
                    << (ElseId == InvalidGraphNodeId
@@ -881,7 +1149,8 @@ bool reduceSwitchOnce(const StructuredCFG &Cfg, MutableRegionGraph &Graph,
                       StructuredTree &Tree, RegionOverlay *Overlay) {
   for (GraphNodeId HeaderId : Graph.activeNodes()) {
     const MutableRegionNode *Header = Graph.getNode(HeaderId);
-    if (Header == nullptr || Header->Blocks.empty()) {
+    if (Header == nullptr || Header->Blocks.empty() ||
+        Header->BranchCondition != nullptr) {
       continue;
     }
 
@@ -2121,6 +2390,30 @@ GraphNodeId collapseNodesAndSyncOverlay(const StructuredCFG &Cfg,
   }
   if (Overlay == nullptr || Collapsed == InvalidGraphNodeId ||
       StructuredRoot == InvalidNodeId || SourceNodes.empty()) {
+    if (Overlay != nullptr && Collapsed != InvalidGraphNodeId &&
+        StructuredRoot == InvalidNodeId && !SourceNodes.empty()) {
+      syncVirtualEdgesToOverlay(Graph, *Overlay);
+      bool AllBlockNodes = true;
+      for (const OverlayNodeKey &Key : SourceNodes) {
+        if (!Key.isBlock()) {
+          AllBlockNodes = false;
+          break;
+        }
+      }
+      OverlayNodeKey RepresentativeKey =
+          OverlayNodeKey::block(RepresentativeBlock);
+      bool HasRepresentative =
+          AllBlockNodes &&
+          std::find(SourceNodes.begin(), SourceNodes.end(),
+                    RepresentativeKey) != SourceNodes.end();
+      if (HasRepresentative && Overlay->manager() != nullptr) {
+        Overlay->manager()->mergeBlockMembers(Overlay->id(), SourceNodes,
+                                              RepresentativeBlock);
+        if (MutableRegionNode *CollapsedNode = Graph.getNode(Collapsed)) {
+          CollapsedNode->SourceNodes = {RepresentativeKey};
+        }
+      }
+    }
     return Collapsed;
   }
 
@@ -2265,9 +2558,36 @@ bool nodeTreeRendersBranchAt(const StructuredTree &Tree, NodeId Id,
     return false;
   }
   if ((Node->Kind == StructuredNodeKind::If ||
-       Node->Kind == StructuredNodeKind::Switch) &&
+       Node->Kind == StructuredNodeKind::Switch ||
+       ((Node->Kind == StructuredNodeKind::While ||
+         Node->Kind == StructuredNodeKind::DoWhile) &&
+        Node->ConditionTree != nullptr)) &&
       Node->Block == Block) {
     return true;
+  }
+  if ((Node->Kind == StructuredNodeKind::If ||
+       Node->Kind == StructuredNodeKind::While ||
+       Node->Kind == StructuredNodeKind::DoWhile) &&
+      Node->ConditionTree != nullptr && Block != InvalidBlockId) {
+    bool Matches = false;
+    std::function<void(const StructuredConditionPtr &)> Visit =
+        [&](const StructuredConditionPtr &Condition) {
+          if (Condition == nullptr || Matches) {
+            return;
+          }
+          if (Condition->NodeKind == StructuredCondition::Kind::Leaf) {
+            if (Condition->SourceBlock == Block) {
+              Matches = true;
+            }
+            return;
+          }
+          Visit(Condition->Left);
+          Visit(Condition->Right);
+        };
+    Visit(Node->ConditionTree);
+    if (Matches) {
+      return true;
+    }
   }
   for (NodeId Child : Node->Children) {
     if (nodeTreeRendersBranchAt(Tree, Child, Block)) {
@@ -2431,6 +2751,54 @@ NodeId prepareStructuredVirtualizedSource(
     }
   }
   return InvalidNodeId;
+}
+
+NodeId buildVirtualizedComposedBranchSource(
+    const MutableRegionNode &Source, const VirtualEdge &Edge, const Region &R,
+    const StructuredCFG &Cfg, const MutableRegionGraph &Graph,
+    StructuredTree &Tree) {
+  if (Source.BranchCondition == nullptr ||
+      Source.BranchTrueTarget == InvalidBlockId ||
+      Source.BranchFalseTarget == InvalidBlockId) {
+    return InvalidNodeId;
+  }
+  auto MatchesTarget = [&](BlockId TargetBlock) {
+    if (TargetBlock == InvalidBlockId) {
+      return false;
+    }
+    if (TargetBlock == Edge.ToBlock) {
+      return true;
+    }
+    GraphNodeId TargetId = Graph.getNodeForBlock(TargetBlock);
+    return TargetId != InvalidGraphNodeId && TargetId == Edge.To;
+  };
+  bool RemovedTrue = MatchesTarget(Source.BranchTrueTarget);
+  bool RemovedFalse = MatchesTarget(Source.BranchFalseTarget);
+  if (RemovedTrue == RemovedFalse) {
+    return InvalidNodeId;
+  }
+  BlockId KeptTarget = RemovedTrue ? Source.BranchFalseTarget
+                                   : Source.BranchTrueTarget;
+  BlockId RemovedTarget = RemovedTrue ? Source.BranchTrueTarget
+                                      : Source.BranchFalseTarget;
+  VirtualEdgeKind RenderKind =
+      virtualEdgeRenderKind(Cfg, R, Edge, RemovedTarget);
+  StructuredNode Sequence;
+  Sequence.Kind = StructuredNodeKind::Sequence;
+  appendSourceBody(Cfg, Source, Sequence, Tree);
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Block =
+      Source.Blocks.empty() ? InvalidBlockId : Source.Blocks.front();
+  IfNode.ConditionTree = Source.BranchCondition;
+  IfNode.ConditionNegated = RemovedFalse;
+  IfNode.TrueTarget = Source.BranchTrueTarget;
+  IfNode.FalseTarget = Source.BranchFalseTarget;
+  IfNode.Then = Tree.addNode(makeControlTransfer(RemovedTarget, RenderKind));
+  Sequence.Children.push_back(Tree.addNode(std::move(IfNode)));
+  Sequence.Children.push_back(Tree.addNode(makeControlTransfer(
+      KeptTarget, classifyNaturalLoopExit(Cfg, R, KeptTarget))));
+  return Tree.addNode(std::move(Sequence));
 }
 
 NodeId buildVirtualizedBranchSource(const CFGBlock &Tail,
@@ -2694,6 +3062,15 @@ NodeId buildVirtualizedSource(const StructuredCFG &Cfg,
     }
   }
   if (Tail == nullptr) {
+    return InvalidNodeId;
+  }
+  if (Source.BranchCondition != nullptr &&
+      Source.StructuredRoot == InvalidNodeId) {
+    if (NodeId Composed = buildVirtualizedComposedBranchSource(
+            Source, Edge, R, Cfg, Graph, Tree);
+        Composed != InvalidNodeId) {
+      return Composed;
+    }
     return InvalidNodeId;
   }
   switch (Tail->Terminator) {
@@ -3351,6 +3728,60 @@ void appendFallbackNode(const StructuredCFG &Cfg,
       }
     }
   };
+  if (Node.BranchCondition != nullptr && Node.StructuredRoot == InvalidNodeId) {
+    for (BlockId Block : Node.Blocks) {
+      appendBlockLabel(Block, Root, Tree);
+      appendBlockBody(Cfg, Block, Root, Tree);
+    }
+    std::set<BlockId> HandledTargets;
+    if (!SuppressTailBranch && Node.BranchTrueTarget != InvalidBlockId &&
+        Node.BranchFalseTarget != InvalidBlockId) {
+      StructuredNode IfNode;
+      IfNode.Kind = StructuredNodeKind::If;
+      IfNode.Block =
+          Node.Blocks.empty() ? InvalidBlockId : Node.Blocks.front();
+      IfNode.ConditionTree = Node.BranchCondition;
+      IfNode.TrueTarget = Node.BranchTrueTarget;
+      IfNode.FalseTarget = Node.BranchFalseTarget;
+      IfNode.Then = Tree.addNode(makeControlTransfer(
+          Node.BranchTrueTarget,
+          classifyNaturalLoopExit(Cfg, R, Node.BranchTrueTarget)));
+      IfNode.Else = Tree.addNode(makeControlTransfer(
+          Node.BranchFalseTarget,
+          classifyNaturalLoopExit(Cfg, R, Node.BranchFalseTarget)));
+      Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+      HandledTargets.insert(Node.BranchTrueTarget);
+      HandledTargets.insert(Node.BranchFalseTarget);
+    }
+    for (const VirtualEdge &Edge : VirtualEdges) {
+      if (Edge.ToBlock == InvalidBlockId ||
+          HandledTargets.count(Edge.ToBlock) != 0 ||
+          !shouldAppendVirtualFallbackTransfer(Cfg, Node, Edge.ToBlock)) {
+        continue;
+      }
+      VirtualEdgeKind Kind =
+          startsWithStructuredLoop(Tree, Node.StructuredRoot)
+              ? VirtualEdgeKind::Goto
+              : (Edge.Kind == VirtualEdgeKind::Goto
+                     ? classifyNaturalLoopExit(Cfg, R, Edge.ToBlock)
+                     : Edge.Kind);
+      appendControlTransfer(Root, Tree, Edge.ToBlock, Kind);
+    }
+    if (R.Kind == RegionKind::NaturalLoop) {
+      for (BlockId Succ : Node.ExternalSuccs) {
+        if (isInternalFallbackTarget(Node, Succ) ||
+            HandledTargets.count(Succ) != 0) {
+          continue;
+        }
+        VirtualEdgeKind Kind =
+            startsWithStructuredLoop(Tree, Node.StructuredRoot)
+                ? VirtualEdgeKind::Goto
+                : classifyNaturalLoopExit(Cfg, R, Succ);
+        appendControlTransfer(Root, Tree, Succ, Kind);
+      }
+    }
+    return;
+  }
   if (Node.StructuredRoot != InvalidNodeId) {
     Root.Children.push_back(Node.StructuredRoot);
     if (!Node.Blocks.empty() && TailBlock != Node.Blocks.back()) {
@@ -5344,6 +5775,16 @@ bool foldSubtreeHasTodo(const StructuredCFG &Cfg, const StructuredTree &Tree,
   if (Node->Condition.isValid() && Cfg.payloadHasTodo(Node->Condition)) {
     return true;
   }
+  bool ConditionTreeHasTodo = false;
+  visitStructuredConditionPayloads(
+      Node->ConditionTree, [&](PayloadRef Ref) {
+        if (!ConditionTreeHasTodo && Cfg.payloadHasTodo(Ref)) {
+          ConditionTreeHasTodo = true;
+        }
+      });
+  if (ConditionTreeHasTodo) {
+    return true;
+  }
   for (const SwitchCase &Case : Node->Cases) {
     if (Case.Value.isValid() && Cfg.payloadHasTodo(Case.Value)) {
       return true;
@@ -5399,6 +5840,12 @@ bool foldAnalyzeCloneCandidate(const StructuredCFG &Cfg,
   if (Cfg.payloadHasSideEffect(Node->Condition)) {
     Stats.HasSideEffect = true;
   }
+  visitStructuredConditionPayloads(
+      Node->ConditionTree, [&](PayloadRef Ref) {
+        if (Cfg.payloadHasSideEffect(Ref)) {
+          Stats.HasSideEffect = true;
+        }
+      });
   for (const SwitchCase &Case : Node->Cases) {
     if (Cfg.payloadHasSideEffect(Case.Value)) {
       Stats.HasSideEffect = true;
@@ -6744,7 +7191,8 @@ bool tryMergeLoopSwitchLatch(const StructuredCFG &Cfg, StructuredTree &Tree,
                              bool AllowOuterPrefixHoist) {
   const StructuredNode *LoopPtr = Tree.getNode(LoopId);
   if (LoopPtr == nullptr || LoopPtr->Kind != StructuredNodeKind::DoWhile ||
-      LoopPtr->Body == InvalidNodeId || !LoopPtr->Condition.isValid() ||
+      LoopPtr->Body == InvalidNodeId ||
+      !structuredNodeHasCondition(*LoopPtr) ||
       !isTerminalBlock(Cfg, LoopPtr->BreakTarget)) return false;
   StructuredNode Outer = *LoopPtr;
   std::vector<NodeId> OuterLeaves;
@@ -6895,6 +7343,7 @@ bool tryMergeLoopSwitchLatch(const StructuredCFG &Cfg, StructuredTree &Tree,
         StructuredNode IfNode, ContinueNode;
         IfNode.Kind = StructuredNodeKind::If; IfNode.Block = Outer.Block;
         IfNode.Condition = Outer.Condition;
+        IfNode.ConditionTree = Outer.ConditionTree;
         IfNode.ConditionNegated = Outer.ConditionNegated;
         ContinueNode.Kind = StructuredNodeKind::Continue;
         ContinueNode.Target = Inner.Block;
@@ -9269,6 +9718,12 @@ bool PhoenixStructurer::analyzeAcyclic(const StructuredCFG &Cfg,
   if (reduceSequenceOnce(Cfg, Graph, Regions, R, Tree, Overlay)) {
     if (structDebugEnabled()) {
       llvm::errs() << "[struct] reduceSequenceOnce\n";
+    }
+    return true;
+  }
+  if (reduceShortCircuitOnce(Cfg, Regions, R, Graph, Tree, Overlay)) {
+    if (structDebugEnabled()) {
+      llvm::errs() << "[struct] reduceShortCircuitOnce\n";
     }
     return true;
   }

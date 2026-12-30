@@ -1739,6 +1739,117 @@ void OverlayManager::replaceNodes(RegionId Id,
   remapBookkeeping(Id, OldNodes, NewNode);
 }
 
+void OverlayManager::mergeBlockMembers(
+    RegionId Id, const std::vector<OverlayNodeKey> &OldNodes,
+    BlockId RepresentativeBlock) {
+  if (OldNodes.empty() || RepresentativeBlock == InvalidBlockId) {
+    return;
+  }
+  std::vector<OverlayNodeKey> BlockNodes;
+  for (const OverlayNodeKey &Key : OldNodes) {
+    if (!Key.isBlock()) {
+      continue;
+    }
+    if (std::find(BlockNodes.begin(), BlockNodes.end(), Key) ==
+        BlockNodes.end()) {
+      BlockNodes.push_back(Key);
+    }
+  }
+  if (BlockNodes.empty()) {
+    return;
+  }
+  OverlayNodeKey NewNode = OverlayNodeKey::block(RepresentativeBlock);
+  auto IsOldNode = [&](const OverlayNodeKey &Key) {
+    return std::find(BlockNodes.begin(), BlockNodes.end(), Key) !=
+           BlockNodes.end();
+  };
+
+  std::vector<OverlayNodeKey> InSources;
+  std::vector<OverlayNodeKey> OutTargets;
+  bool AddSelfLoop = false;
+  for (const auto &Entry : SharedNodeSuccessors) {
+    const OverlayNodeKey &From = Entry.first;
+    bool FromInside = IsOldNode(From);
+    for (const OverlayNodeKey &To : Entry.second) {
+      bool ToInside = IsOldNode(To);
+      if (!FromInside && ToInside) {
+        appendUniqueNodeKey(InSources, From);
+      } else if (FromInside && !ToInside) {
+        appendUniqueNodeKey(OutTargets, To);
+      } else if (FromInside && ToInside) {
+        if (From == To || From == NewNode || To == NewNode) {
+          AddSelfLoop = true;
+        }
+      }
+    }
+  }
+
+  for (const OverlayNodeKey &Old : BlockNodes) {
+    SharedNodeSuccessors.erase(Old);
+  }
+  SharedNodeSuccessors.erase(NewNode);
+  for (auto &Entry : SharedNodeSuccessors) {
+    std::vector<OverlayNodeKey> &Succs = Entry.second;
+    Succs.erase(std::remove_if(Succs.begin(), Succs.end(),
+                               [&](const OverlayNodeKey &Succ) {
+                                 return IsOldNode(Succ);
+                               }),
+                Succs.end());
+  }
+  SharedNodeSuccessors[NewNode];
+  rebuildBlockSuccessorCompatibility();
+
+  for (const OverlayNodeKey &From : InSources) {
+    if (!(From == NewNode)) {
+      addNodeEdge(From, NewNode);
+    }
+  }
+  for (const OverlayNodeKey &To : OutTargets) {
+    if (!(To == NewNode)) {
+      addNodeEdge(NewNode, To);
+    }
+  }
+  if (AddSelfLoop) {
+    addNodeEdge(NewNode, NewNode);
+  }
+
+  std::vector<OverlayMember> &ViewMembers = Members[Id];
+  std::vector<OverlayMember> NewMembers;
+  NewMembers.reserve(ViewMembers.size());
+  bool InsertedRepresentative = false;
+  for (const OverlayMember &Member : ViewMembers) {
+    if (Member.Kind == OverlayMemberKind::Block &&
+        IsOldNode(nodeKey(Member))) {
+      if (!InsertedRepresentative) {
+        NewMembers.push_back(OverlayMember::block(RepresentativeBlock));
+        InsertedRepresentative = true;
+      }
+      continue;
+    }
+    NewMembers.push_back(Member);
+  }
+  if (!InsertedRepresentative) {
+    NewMembers.push_back(OverlayMember::block(RepresentativeBlock));
+  }
+  ViewMembers = std::move(NewMembers);
+  for (const OverlayNodeKey &Old : BlockNodes) {
+    if (Old.Block != RepresentativeBlock) {
+      BlockOwners.erase(Old.Block);
+    }
+  }
+  BlockOwners[RepresentativeBlock] = Id;
+  remapBookkeeping(Id, BlockNodes, NewNode);
+}
+
+void RegionOverlay::mergeBlockMembers(
+    const std::vector<OverlayNodeKey> &OldNodes,
+    BlockId RepresentativeBlock) {
+  if (Manager == nullptr) {
+    return;
+  }
+  Manager->mergeBlockMembers(Id, OldNodes, RepresentativeBlock);
+}
+
 RegionOverlay::RegionOverlay(OverlayManager *Manager, RegionId Id)
     : Manager(Manager), Id(Id) {}
 

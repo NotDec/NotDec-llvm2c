@@ -6,6 +6,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -418,6 +419,70 @@ enum class StructuredNodeKind {
   Unreachable,
 };
 
+// Composable boolean condition attached to a StructuredNode.  When a node
+// carries a non-null ConditionTree, consumers evaluate that tree (with
+// ConditionNegated still applied as an outer negation) instead of the legacy
+// single-payload Condition field.  Leaves name the original branch condition
+// payload and source block so CF-GKAT can relate them to the input CFG.
+struct StructuredCondition {
+  enum class Kind {
+    Leaf,
+    Not,
+    And,
+    Or,
+  };
+
+  Kind NodeKind = Kind::Leaf;
+  PayloadRef Payload;
+  BlockId SourceBlock = InvalidBlockId;
+  bool Negated = false;
+  std::shared_ptr<StructuredCondition> Left;
+  std::shared_ptr<StructuredCondition> Right;
+
+  bool isValid() const {
+    if (NodeKind == Kind::Leaf) {
+      return Payload.isValid();
+    }
+    if (NodeKind == Kind::Not) {
+      return Left != nullptr;
+    }
+    return Left != nullptr && Right != nullptr;
+  }
+};
+
+using StructuredConditionPtr = std::shared_ptr<StructuredCondition>;
+
+StructuredConditionPtr
+makeStructuredConditionLeaf(PayloadRef Payload,
+                            BlockId SourceBlock = InvalidBlockId,
+                            bool Negated = false);
+StructuredConditionPtr
+negateStructuredCondition(const StructuredConditionPtr &Condition);
+StructuredConditionPtr
+makeStructuredConditionNot(const StructuredConditionPtr &Condition);
+StructuredConditionPtr
+makeStructuredConditionAnd(const StructuredConditionPtr &Left,
+                           const StructuredConditionPtr &Right);
+StructuredConditionPtr
+makeStructuredConditionOr(const StructuredConditionPtr &Left,
+                          const StructuredConditionPtr &Right);
+
+template <typename Fn>
+void visitStructuredConditionPayloads(const StructuredConditionPtr &Condition,
+                                      Fn &&Visitor) {
+  if (Condition == nullptr) {
+    return;
+  }
+  if (Condition->NodeKind == StructuredCondition::Kind::Leaf) {
+    if (Condition->Payload.isValid()) {
+      Visitor(Condition->Payload);
+    }
+    return;
+  }
+  visitStructuredConditionPayloads(Condition->Left, Visitor);
+  visitStructuredConditionPayloads(Condition->Right, Visitor);
+}
+
 struct StructuredNode {
   StructuredNodeKind Kind = StructuredNodeKind::Sequence;
   BlockId Block = InvalidBlockId;
@@ -425,6 +490,9 @@ struct StructuredNode {
   BlockId BreakTarget = InvalidBlockId;
   BlockId ContinueTarget = InvalidBlockId;
   PayloadRef Condition;
+  // Optional structured boolean condition.  Null keeps the legacy
+  // Condition + ConditionNegated representation unchanged.
+  StructuredConditionPtr ConditionTree;
   bool ConditionNegated = false;
   std::vector<PayloadRef> Statements;
   // Marks control transfers synthesized by edge virtualization so cleanup can
@@ -454,6 +522,14 @@ struct StructuredNode {
   std::vector<StructuredSwitchCase> StructuredCases;
   std::vector<NodeId> Children;
 };
+
+inline bool structuredNodeHasCondition(const StructuredNode &Node) {
+  return Node.ConditionTree != nullptr || Node.Condition.isValid();
+}
+
+inline void negateStructuredNodeCondition(StructuredNode &Node) {
+  Node.ConditionNegated = !Node.ConditionNegated;
+}
 
 class StructuredTree {
 public:

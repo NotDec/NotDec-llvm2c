@@ -3219,7 +3219,7 @@ private:
         Node.Kind != st::StructuredNodeKind::If ||
         Node.Else != st::InvalidNodeId ||
         Node.Then == st::InvalidNodeId ||
-        !Node.Condition.isValid()) {
+        !st::structuredNodeHasCondition(Node)) {
       return false;
     }
     st::BlockId Follow = ifFollowTarget(Node.Block, Node.ConditionNegated,
@@ -3979,9 +3979,47 @@ private:
     return invertConditionExpr(Ctx, Cond, /*InBooleanContext=*/true);
   }
 
+  clang::Expr *buildStructuredConditionExpr(
+      const st::StructuredCondition &Condition) {
+    switch (Condition.NodeKind) {
+    case st::StructuredCondition::Kind::Leaf: {
+      clang::Expr *Leaf = requireExprPayload(
+          Condition.Payload, "structured condition leaf");
+      return Condition.Negated ? invertCond(Leaf) : Leaf;
+    }
+    case st::StructuredCondition::Kind::Not:
+      if (Condition.Left == nullptr) {
+        throw StructuringDriverError(
+            "structured condition negation is missing operand");
+      }
+      return invertCond(buildStructuredConditionExpr(*Condition.Left));
+    case st::StructuredCondition::Kind::And:
+    case st::StructuredCondition::Kind::Or: {
+      if (Condition.Left == nullptr || Condition.Right == nullptr) {
+        throw StructuringDriverError(
+            "structured condition binary operator is missing operand");
+      }
+      clang::Expr *Lhs = buildStructuredConditionExpr(*Condition.Left);
+      clang::Expr *Rhs = buildStructuredConditionExpr(*Condition.Right);
+      clang::BinaryOperatorKind Op =
+          Condition.NodeKind == st::StructuredCondition::Kind::And
+              ? clang::BO_LAnd
+              : clang::BO_LOr;
+      return createBinaryOperator(Ctx, Lhs, Rhs, Op, Ctx.IntTy,
+                                  clang::VK_PRValue);
+    }
+    }
+    throw StructuringDriverError("structured condition has unknown node kind");
+  }
+
   clang::Expr *conditionExpr(const st::StructuredNode &Node) {
-    auto *Cond = requireExprPayload(Node.Condition,
-                                    "structured node condition");
+    clang::Expr *Cond = nullptr;
+    if (Node.ConditionTree != nullptr) {
+      Cond = buildStructuredConditionExpr(*Node.ConditionTree);
+    } else {
+      Cond = requireExprPayload(Node.Condition,
+                                "structured node condition");
+    }
     return Node.ConditionNegated ? invertCond(Cond) : Cond;
   }
 
@@ -4046,8 +4084,7 @@ private:
         }
       }
     }
-    auto *Cond =
-        requireExprPayload(Node.Condition, "fallback if condition");
+    auto *Cond = conditionExpr(Node);
     if (TrueTarget != st::InvalidBlockId) {
       auto *ThenGoto = SA.makeGotoStmt(getOrCreateLabel(TrueTarget));
       auto *If = clang::IfStmt::Create(

@@ -251,3 +251,187 @@ void testSolidityBodyRenderSwitchBreakInsideLoop() {
     assert(!containsLineSubstring(Out, "// goto block_9"));
   }
 }
+
+namespace {
+
+std::vector<std::string> renderConditionTreeFixture(
+    const StructuredConditionPtr &Condition, bool Negated) {
+  using namespace notdec::backend::solidity;
+
+  std::vector<BodyBuilder::Payload> Payloads = {
+      Expression{IdentifierExpr{"a"}},
+      Expression{IdentifierExpr{"b"}},
+      Expression{IdentifierExpr{"c"}},
+      Expression{IdentifierExpr{"d"}},
+      Statement{CommentStatement{"body"}},
+  };
+  StructuredTree Tree;
+  StructuredNode Root;
+  Root.Kind = StructuredNodeKind::Sequence;
+
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Block = 10;
+  IfNode.ConditionTree = Condition;
+  IfNode.ConditionNegated = Negated;
+  IfNode.TrueTarget = 11;
+  IfNode.FalseTarget = 12;
+
+  StructuredNode ThenBody;
+  ThenBody.Kind = StructuredNodeKind::BasicBlock;
+  ThenBody.Block = 11;
+  ThenBody.Statements.push_back(PayloadRef{4});
+  IfNode.Then = Tree.addNode(std::move(ThenBody));
+
+  Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+  return renderSolidityBodyLines(
+      BodyBuilder::renderStructuredBody(Tree, Payloads));
+}
+
+} // namespace
+
+void testSolidityBodyRenderStructuredConditionTree() {
+  StructuredConditionPtr A = makeStructuredConditionLeaf(PayloadRef{0}, 0);
+  StructuredConditionPtr B = makeStructuredConditionLeaf(PayloadRef{1}, 0);
+  StructuredConditionPtr C = makeStructuredConditionLeaf(PayloadRef{2}, 0);
+  StructuredConditionPtr D = makeStructuredConditionLeaf(PayloadRef{3}, 0);
+
+  StructuredConditionPtr OrAnd =
+      makeStructuredConditionOr(makeStructuredConditionAnd(A, B),
+                                makeStructuredConditionAnd(C, D));
+  std::vector<std::string> OrLines =
+      renderConditionTreeFixture(OrAnd, false);
+  assert(containsLineSubstring(OrLines, "if (a && b || c && d)"));
+
+  StructuredConditionPtr AndOr =
+      makeStructuredConditionAnd(makeStructuredConditionOr(A, B), C);
+  std::vector<std::string> AndLines =
+      renderConditionTreeFixture(AndOr, false);
+  assert(containsLineSubstring(AndLines, "if ((a || b) && c)"));
+
+  std::vector<std::string> NegatedLines =
+      renderConditionTreeFixture(OrAnd, true);
+  assert(containsLineSubstring(
+      NegatedLines, "if (!(a && b || c && d))"));
+
+  StructuredConditionPtr NegLeaf =
+      makeStructuredConditionLeaf(PayloadRef{0}, 0, /*Negated=*/true);
+  std::vector<std::string> LeafLines =
+      renderConditionTreeFixture(NegLeaf, false);
+  assert(containsLineSubstring(LeafLines, "if (!a)"));
+}
+
+namespace {
+
+llvm::Function *
+makeMixedShortCircuitFunction(llvm::LLVMContext &Context, llvm::Module &Module,
+                              bool LeftUnchecked) {
+  llvm::Type *I256 = llvm::Type::getIntNTy(Context, 256);
+  llvm::Type *Void = llvm::Type::getVoidTy(Context);
+  auto *Marker = llvm::Function::Create(
+      llvm::FunctionType::get(Void, {I256, I256, I256}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      "notdec_solidity_rewrite_checked_add", Module);
+  auto *F = llvm::Function::Create(
+      llvm::FunctionType::get(I256, {I256, I256, I256, I256, I256}, false),
+      llvm::GlobalValue::ExternalLinkage,
+      LeftUnchecked ? "mixed_left_unchecked" : "mixed_right_unchecked",
+      Module);
+  auto ArgIt = F->arg_begin();
+  llvm::Value *A = &*ArgIt++;
+  A->setName("a");
+  llvm::Value *B = &*ArgIt++;
+  B->setName("b");
+  llvm::Value *C = &*ArgIt++;
+  C->setName("c");
+  llvm::Value *D = &*ArgIt++;
+  D->setName("d");
+  llvm::Value *Z = &*ArgIt++;
+  Z->setName("z");
+
+  auto *Entry = llvm::BasicBlock::Create(Context, "entry", F);
+  auto *B1 = llvm::BasicBlock::Create(Context, "b1", F);
+  auto *Then = llvm::BasicBlock::Create(Context, "then", F);
+  auto *Else = llvm::BasicBlock::Create(Context, "else", F);
+
+  llvm::IRBuilder<> Builder(Context);
+  Builder.SetInsertPoint(Entry);
+  llvm::Value *H = Builder.CreateAdd(A, B, "h");
+  if (!LeftUnchecked) {
+    Builder.CreateCall(Marker, {A, B, H});
+  }
+  llvm::Value *HCond =
+      Builder.CreateICmpNE(H, llvm::ConstantInt::get(I256, 0), "hcond");
+  Builder.CreateCondBr(HCond, B1, Else);
+
+  Builder.SetInsertPoint(B1);
+  llvm::Value *Sum = Builder.CreateAdd(C, D, "sum");
+  if (LeftUnchecked) {
+    Builder.CreateCall(Marker, {C, D, Sum});
+  }
+  llvm::Value *FCond = Builder.CreateICmpUGT(Sum, Z, "fcond");
+  Builder.CreateCondBr(FCond, Then, Else);
+
+  Builder.SetInsertPoint(Then);
+  Builder.CreateRet(llvm::ConstantInt::get(I256, 1));
+  Builder.SetInsertPoint(Else);
+  Builder.CreateRet(llvm::ConstantInt::get(I256, 0));
+  return F;
+}
+
+std::string joinLines(const std::vector<std::string> &Lines) {
+  std::string Joined;
+  for (const std::string &Line : Lines) {
+    Joined += Line;
+    Joined += '\n';
+  }
+  return Joined;
+}
+
+} // namespace
+
+void testSolidityMixedShortCircuitConditionHoisting() {
+  using namespace notdec::backend::solidity;
+  std::vector<std::string> ArgNames = {"arg0", "arg1", "arg2", "arg3", "arg4"};
+  ParameterTypeMap ParamTypes;
+  for (const std::string &Name : ArgNames) {
+    ParamTypes[Name] = "uint256";
+  }
+  {
+    llvm::LLVMContext Context;
+    llvm::Module Module("solidity-mixed-left-unchecked", Context);
+    llvm::Function *F = makeMixedShortCircuitFunction(Context, Module,
+                                                       /*LeftUnchecked=*/true);
+    std::vector<std::string> Out =
+        renderSolidityBodyLines(
+            BodyBuilder::readBody(*F, nullptr, &ArgNames, &ParamTypes));
+    std::string Joined = joinLines(Out);
+    std::string::size_type IfPos = Joined.find("if (");
+    assert(IfPos != std::string::npos);
+    std::string::size_type LeftPos = Joined.find("arg0 + arg1");
+    std::string::size_type RightPos = Joined.find("arg2 + arg3");
+    assert(LeftPos != std::string::npos && LeftPos < IfPos);
+    assert(RightPos != std::string::npos && RightPos > IfPos);
+    assert(containsLineSubstring(Out, "unchecked"));
+  }
+  {
+    llvm::LLVMContext Context;
+    llvm::Module Module("solidity-mixed-right-unchecked", Context);
+    llvm::Function *F = makeMixedShortCircuitFunction(Context, Module,
+                                                       /*LeftUnchecked=*/false);
+    std::vector<std::string> Out =
+        renderSolidityBodyLines(
+            BodyBuilder::readBody(*F, nullptr, &ArgNames, &ParamTypes));
+    std::string Joined = joinLines(Out);
+    std::string::size_type GuardPos = Joined.find("if (");
+    assert(GuardPos != std::string::npos);
+    std::string::size_type LeftPos = Joined.find("arg0 + arg1");
+    std::string::size_type RightPos = Joined.find("arg2 + arg3");
+    assert(LeftPos != std::string::npos && LeftPos < GuardPos);
+    assert(RightPos != std::string::npos && RightPos > GuardPos);
+    std::string::size_type UncheckedPos = Joined.find("unchecked");
+    assert(UncheckedPos != std::string::npos && UncheckedPos > GuardPos);
+    assert(containsLineSubstring(Out, "unchecked"));
+  }
+}

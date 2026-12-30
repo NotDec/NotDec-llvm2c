@@ -1,5 +1,7 @@
 #include "notdec-backends/Structuring/CFGKATVerifier.h"
+#include "notdec-backends/Structuring/GotoManager.h"
 #include "notdec-backends/Structuring/PhoenixStructurer.h"
+#include "notdec-backends/Structuring/SAILRDeoptimization.h"
 #include "notdec-backends/Structuring/RegionSimplifier.h"
 #include "notdec-backends/Structuring/SAILRStructurer.h"
 #include "notdec-backends/Structuring/StructurerRegistry.h"
@@ -3122,6 +3124,616 @@ void testStructuringSoundnessFixtures() {
   }
 }
 
+bool treeHasConditionTree(const StructuredTree &Tree) {
+  for (const StructuredNode &Node : Tree.nodes()) {
+    if (Node.ConditionTree != nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::size_t countCopiedBlocksFromSource(const StructuredCFG &Cfg,
+                                        BlockId Source) {
+  std::size_t Count = 0;
+  for (const CFGBlock &Block : Cfg.blocks()) {
+    if (Block.Origin == CFGBlockOrigin::Copied &&
+        (Block.SourceBlock == Source || Block.CopiedFromBlock == Source)) {
+      ++Count;
+    }
+  }
+  return Count;
+}
+
+StructuredCFG makeOzShortCircuitCfg() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 4}, 3001, false));
+  Cfg.addBlock(makeBranchBlock(1, {3, 4}, 3002, false));
+  Cfg.addBlock(makeBranchBlock(4, {5, 6}, 3003, false));
+  Cfg.addBlock(makeBranchBlock(5, {3, 6}, 3004, false));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Unreachable, true));
+  return Cfg;
+}
+
+void testComposedConditionTreeCFGKAT() {
+  StructuredCFG Cfg = makeOzShortCircuitCfg();
+  StructuredConditionPtr Cond = makeStructuredConditionOr(
+      makeStructuredConditionAnd(
+          makeStructuredConditionLeaf(PayloadRef{3001}, 0),
+          makeStructuredConditionLeaf(PayloadRef{3002}, 1)),
+      makeStructuredConditionAnd(
+          makeStructuredConditionLeaf(PayloadRef{3003}, 4),
+          makeStructuredConditionLeaf(PayloadRef{3004}, 5)));
+
+  StructuredTree Tree;
+  StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+  StructuredNode IfNode = treeNode(StructuredNodeKind::If, 0);
+  IfNode.ConditionTree = Cond;
+  IfNode.TrueTarget = 3;
+  IfNode.FalseTarget = 6;
+  IfNode.Then = Tree.addNode(treeBasicBlock(3, {1003}));
+  IfNode.Else = Tree.addNode(treeBasicBlock(6, {1006}));
+  Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+  Tree.setRoot(Tree.addNode(std::move(Root)));
+  expectStructuredTreeEquivalent("composed_condition_tree_direct", Cfg, 0,
+                                 Cfg, Tree);
+
+  StructuredTree NegatedTree;
+  StructuredNode NegRoot = treeNode(StructuredNodeKind::Sequence);
+  StructuredNode NegIf = treeNode(StructuredNodeKind::If, 0);
+  NegIf.ConditionTree = Cond;
+  NegIf.ConditionNegated = true;
+  NegIf.TrueTarget = 6;
+  NegIf.FalseTarget = 3;
+  NegIf.Then = NegatedTree.addNode(treeBasicBlock(6, {1006}));
+  NegIf.Else = NegatedTree.addNode(treeBasicBlock(3, {1003}));
+  NegRoot.Children.push_back(NegatedTree.addNode(std::move(NegIf)));
+  NegatedTree.setRoot(NegatedTree.addNode(std::move(NegRoot)));
+  expectStructuredTreeEquivalent("composed_condition_tree_outer_negated",
+                                 Cfg, 0, Cfg, NegatedTree);
+
+  StructuredCFG NegLeafCfg;
+  NegLeafCfg.addBlock(makeBranchBlock(0, {1, 4}, 3001, false));
+  NegLeafCfg.addBlock(makeBranchBlock(1, {3, 4}, 3002, false));
+  NegLeafCfg.addBlock(makeBranchBlock(4, {5, 6}, 3003, false));
+  NegLeafCfg.addBlock(makeBranchBlock(5, {6, 3}, 3004, false));
+  NegLeafCfg.addBlock(
+      makeCFGBlock(3, {}, TerminatorKind::Return, true));
+  NegLeafCfg.addBlock(
+      makeCFGBlock(6, {}, TerminatorKind::Unreachable, true));
+  StructuredConditionPtr NegLeafCond = makeStructuredConditionOr(
+      makeStructuredConditionAnd(
+          makeStructuredConditionLeaf(PayloadRef{3001}, 0),
+          makeStructuredConditionLeaf(PayloadRef{3002}, 1)),
+      makeStructuredConditionAnd(
+          makeStructuredConditionLeaf(PayloadRef{3003}, 4),
+          makeStructuredConditionLeaf(PayloadRef{3004}, 5, true)));
+  StructuredTree LeafTree;
+  StructuredNode LeafRoot = treeNode(StructuredNodeKind::Sequence);
+  StructuredNode LeafIf = treeNode(StructuredNodeKind::If, 0);
+  LeafIf.ConditionTree = NegLeafCond;
+  LeafIf.TrueTarget = 3;
+  LeafIf.FalseTarget = 6;
+  LeafIf.Then = LeafTree.addNode(treeBasicBlock(3, {1003}));
+  LeafIf.Else = LeafTree.addNode(treeBasicBlock(6, {1006}));
+  LeafRoot.Children.push_back(LeafTree.addNode(std::move(LeafIf)));
+  LeafTree.setRoot(LeafTree.addNode(std::move(LeafRoot)));
+  expectStructuredTreeEquivalent("composed_condition_tree_leaf_negated",
+                                 NegLeafCfg, 0, NegLeafCfg, LeafTree);
+}
+
+void testShortCircuitFourPolaritiesEndToEnd() {
+  for (int Polarity = 0; Polarity < 2; ++Polarity) {
+    for (int FoldedTrueIsAlt = 0; FoldedTrueIsAlt < 2; ++FoldedTrueIsAlt) {
+      StructuredCFG Cfg;
+      if (Polarity == 0) {
+        Cfg.addBlock(makeBranchBlock(0, {1, 2}, 3011, false));
+      } else {
+        Cfg.addBlock(makeBranchBlock(0, {2, 1}, 3011, false));
+      }
+      if (FoldedTrueIsAlt != 0) {
+        Cfg.addBlock(makeBranchBlock(1, {2, 3}, 3012, false));
+      } else {
+        Cfg.addBlock(makeBranchBlock(1, {3, 2}, 3012, false));
+      }
+      Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Unreachable, true));
+      Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+      const std::string CaseName = "short_circuit_polarity_" +
+                                   std::to_string(Polarity) + "_" +
+                                   std::to_string(FoldedTrueIsAlt);
+      for (std::string_view StructurerName : {"phoenix", "sailr"}) {
+        const std::string FullName =
+            CaseName + "_" + std::string(StructurerName);
+        std::unique_ptr<Structurer> Structurer =
+            createStructurer(StructurerName);
+        check(Structurer != nullptr, FullName + ": missing structurer");
+        if (!Structurer) {
+          continue;
+        }
+        StructuredCFG PostCfg;
+        StructuredTree Tree = Structurer->structure(Cfg, &PostCfg);
+        check(Tree.root() != InvalidNodeId, FullName + ": missing tree root");
+        if (Tree.root() == InvalidNodeId) {
+          continue;
+        }
+        runRegionSimplifiers(PostCfg, Tree, Tree.root());
+        expectStructuredTreeEquivalent(FullName, Cfg, 0, PostCfg, Tree,
+                                       VerifyMode::WholeFunction);
+        check(GotoManager::collect(Tree).empty(),
+              FullName + ": expected zero gotos");
+        check(treeHasConditionTree(Tree),
+              FullName + ": expected composed condition tree");
+      }
+    }
+  }
+}
+
+void testShortCircuitHeadWithMidStatementsEndToEnd() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 3021, true));
+  Cfg.addBlock(makeBranchBlock(1, {3, 2}, 3022, false));
+  Cfg.addBlock(makeBranchBlock(2, {3, 4}, 3023, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Unreachable, true));
+  for (std::string_view StructurerName : {"phoenix", "sailr"}) {
+    const std::string FullName =
+        "short_circuit_mid_statements_" + std::string(StructurerName);
+    std::unique_ptr<Structurer> Structurer =
+        createStructurer(StructurerName);
+    check(Structurer != nullptr, FullName + ": missing structurer");
+    if (!Structurer) {
+      continue;
+    }
+    StructuredCFG PostCfg;
+    StructuredTree Tree = Structurer->structure(Cfg, &PostCfg);
+    check(Tree.root() != InvalidNodeId, FullName + ": missing tree root");
+    if (Tree.root() == InvalidNodeId) {
+      continue;
+    }
+    runRegionSimplifiers(PostCfg, Tree, Tree.root());
+    expectStructuredTreeEquivalent(FullName, Cfg, 0, PostCfg, Tree,
+                                   VerifyMode::WholeFunction);
+  }
+}
+
+void testShortCircuitSameAtomEndToEnd() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 3041, false));
+  Cfg.addBlock(makeBranchBlock(1, {3, 2}, 3041, false));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(2, {}, TerminatorKind::Unreachable, true));
+  for (std::string_view StructurerName : {"phoenix", "sailr"}) {
+    const std::string FullName =
+        "short_circuit_same_atom_" + std::string(StructurerName);
+    std::unique_ptr<Structurer> Structurer =
+        createStructurer(StructurerName);
+    check(Structurer != nullptr, FullName + ": missing structurer");
+    if (!Structurer) {
+      continue;
+    }
+    StructuredCFG PostCfg;
+    StructuredTree Tree = Structurer->structure(Cfg, &PostCfg);
+    check(Tree.root() != InvalidNodeId, FullName + ": missing tree root");
+    if (Tree.root() == InvalidNodeId) {
+      continue;
+    }
+    runRegionSimplifiers(PostCfg, Tree, Tree.root());
+    expectStructuredTreeEquivalent(FullName, Cfg, 0, PostCfg, Tree,
+                                   VerifyMode::WholeFunction);
+    check(GotoManager::collect(Tree).empty(),
+          FullName + ": expected zero gotos");
+    std::vector<PayloadId> LeafPayloads;
+    std::function<void(const StructuredConditionPtr &)> CollectLeaves =
+        [&](const StructuredConditionPtr &Condition) {
+          if (Condition == nullptr) {
+            return;
+          }
+          if (Condition->NodeKind == StructuredCondition::Kind::Leaf) {
+            if (Condition->Payload.isValid()) {
+              LeafPayloads.push_back(Condition->Payload.Id);
+            }
+            return;
+          }
+          CollectLeaves(Condition->Left);
+          CollectLeaves(Condition->Right);
+        };
+    for (const StructuredNode &Node : Tree.nodes()) {
+      CollectLeaves(Node.ConditionTree);
+    }
+    check(LeafPayloads.size() == 2,
+          FullName + ": expected two condition-tree leaves");
+    check(std::all_of(LeafPayloads.begin(), LeafPayloads.end(),
+                      [](PayloadId Id) { return Id == 3041; }),
+          FullName + ": shared atom was not preserved");
+  }
+}
+
+void testShortCircuitNegativeFoldedStatementsDoNotCompose() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 3031, false));
+  Cfg.addBlock(makeBranchBlock(1, {3, 2}, 3032, true));
+  Cfg.addBlock(makeCFGBlock(2, {3}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+  for (std::string_view StructurerName : {"phoenix", "sailr"}) {
+    const std::string FullName =
+        "short_circuit_negative_statement_" + std::string(StructurerName);
+    std::unique_ptr<Structurer> Structurer =
+        createStructurer(StructurerName);
+    check(Structurer != nullptr, FullName + ": missing structurer");
+    if (!Structurer) {
+      continue;
+    }
+    StructuredCFG PostCfg;
+    StructuredTree Tree = Structurer->structure(Cfg, &PostCfg);
+    check(Tree.root() != InvalidNodeId, FullName + ": missing tree root");
+    if (Tree.root() == InvalidNodeId) {
+      continue;
+    }
+    runRegionSimplifiers(PostCfg, Tree, Tree.root());
+    expectStructuredTreeEquivalent(FullName, Cfg, 0, PostCfg, Tree,
+                                   VerifyMode::WholeFunction);
+    check(!treeHasConditionTree(Tree),
+          FullName + ": statement-bearing B1 must not be composed");
+  }
+}
+
+StructuredCFG makeShortCircuitSharedFollowCfg() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 8}, 3401, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 3}, 3402, false));
+  Cfg.addBlock(makeBranchBlock(2, {4, 3}, 3403, false));
+  Cfg.addBlock(makeCFGBlock(3, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeBranchBlock(5, {6, 7}, 3404, false));
+  Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(7, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeBranchBlock(8, {3, 5}, 3405, false));
+  return Cfg;
+}
+
+void testShortCircuitSharedFollowVirtualizationOrFallback() {
+  StructuredCFG Cfg = makeShortCircuitSharedFollowCfg();
+  for (std::string_view StructurerName : {"phoenix", "sailr"}) {
+    const std::string FullName =
+        "short_circuit_shared_follow_" + std::string(StructurerName);
+    std::unique_ptr<Structurer> Structurer =
+        createStructurer(StructurerName);
+    check(Structurer != nullptr, FullName + ": missing structurer");
+    if (!Structurer) {
+      continue;
+    }
+    StructuredCFG PostCfg;
+    StructuredTree Tree = Structurer->structure(Cfg, &PostCfg);
+    check(Tree.root() != InvalidNodeId, FullName + ": missing tree root");
+    if (Tree.root() == InvalidNodeId) {
+      continue;
+    }
+    runRegionSimplifiers(PostCfg, Tree, Tree.root());
+    expectStructuredTreeEquivalent(FullName, Cfg, 0, PostCfg, Tree,
+                                   VerifyMode::WholeFunction);
+    check(treeHasConditionTree(Tree),
+          FullName + ": expected composed condition tree");
+    bool HasRawComposedBranch = false;
+    for (const StructuredNode &Node : Tree.nodes()) {
+      if (Node.Kind == StructuredNodeKind::If &&
+          Node.ConditionTree == nullptr && Node.Condition.isValid() &&
+          (Node.Condition.Id == 3402 || Node.Condition.Id == 3403)) {
+        HasRawComposedBranch = true;
+      }
+    }
+    check(!HasRawComposedBranch,
+          FullName + ": rebuilt stale raw branch from B0/B1");
+  }
+}
+
+void testComposedConditionTreeNegativeCFGKAT() {
+  StructuredCFG Cfg = makeOzShortCircuitCfg();
+  StructuredConditionPtr A = makeStructuredConditionLeaf(PayloadRef{3001}, 0);
+  StructuredConditionPtr B = makeStructuredConditionLeaf(PayloadRef{3002}, 1);
+  StructuredConditionPtr C = makeStructuredConditionLeaf(PayloadRef{3003}, 4);
+  StructuredConditionPtr D = makeStructuredConditionLeaf(PayloadRef{3004}, 5);
+  StructuredConditionPtr Correct =
+      makeStructuredConditionOr(makeStructuredConditionAnd(A, B),
+                                makeStructuredConditionAnd(C, D));
+
+  auto BuildTree = [](const StructuredConditionPtr &Condition,
+                      bool Negated, BlockId TrueTarget,
+                      BlockId FalseTarget) {
+    auto BlockStatements = [](BlockId Block) -> std::vector<PayloadId> {
+      if (Block == 3) {
+        return {1003};
+      }
+      if (Block == 6) {
+        return {1006};
+      }
+      return {};
+    };
+    StructuredTree Tree;
+    StructuredNode Root = treeNode(StructuredNodeKind::Sequence);
+    StructuredNode IfNode = treeNode(StructuredNodeKind::If, 0);
+    IfNode.ConditionTree = Condition;
+    IfNode.ConditionNegated = Negated;
+    IfNode.TrueTarget = TrueTarget;
+    IfNode.FalseTarget = FalseTarget;
+    IfNode.Then =
+        Tree.addNode(treeBasicBlock(TrueTarget, BlockStatements(TrueTarget)));
+    IfNode.Else =
+        Tree.addNode(treeBasicBlock(FalseTarget, BlockStatements(FalseTarget)));
+    Root.Children.push_back(Tree.addNode(std::move(IfNode)));
+    Tree.setRoot(Tree.addNode(std::move(Root)));
+    return Tree;
+  };
+
+  StructuredConditionPtr WrongAndForOr =
+      makeStructuredConditionAnd(makeStructuredConditionAnd(A, B),
+                                 makeStructuredConditionAnd(C, D));
+  StructuredTree WrongAndForOrTree = BuildTree(WrongAndForOr, false, 3, 6);
+  expectStructuredTreeNotEquivalent("composed_condition_tree_wrong_and_or",
+                                    Cfg, 0, Cfg, WrongAndForOrTree);
+
+  StructuredConditionPtr WrongLeafNegation = makeStructuredConditionOr(
+      makeStructuredConditionAnd(
+          A, makeStructuredConditionLeaf(PayloadRef{3002}, 1, true)),
+      makeStructuredConditionAnd(C, D));
+  StructuredTree WrongLeafNegationTree =
+      BuildTree(WrongLeafNegation, false, 3, 6);
+  expectStructuredTreeNotEquivalent(
+      "composed_condition_tree_wrong_leaf_negation", Cfg, 0, Cfg,
+      WrongLeafNegationTree);
+
+  StructuredTree WrongOuterNegationTree = BuildTree(Correct, true, 3, 6);
+  expectStructuredTreeNotEquivalent(
+      "composed_condition_tree_wrong_outer_negation", Cfg, 0, Cfg,
+      WrongOuterNegationTree);
+
+  StructuredTree WrongTargetTree = BuildTree(Correct, false, 6, 3);
+  expectStructuredTreeNotEquivalent("composed_condition_tree_wrong_target",
+                                    Cfg, 0, Cfg, WrongTargetTree);
+
+  StructuredConditionPtr MissingPayload = makeStructuredConditionOr(
+      makeStructuredConditionAnd(
+          A, makeStructuredConditionLeaf(PayloadRef{}, 1, false)),
+      makeStructuredConditionAnd(C, D));
+  StructuredTree MissingPayloadTree = BuildTree(MissingPayload, false, 3, 6);
+  expectStructuredTreeError("composed_condition_tree_missing_payload", Cfg, 0,
+                            Cfg, MissingPayloadTree, "invalid payload");
+
+  StructuredTree MissingCondMapTree = BuildTree(Correct, false, 3, 6);
+  std::string BuildError = "stale";
+  CFExpr Built = buildFromStructuredTree(
+      MissingCondMapTree, Cfg, {}, {}, {}, &BuildError);
+  check(!BuildError.empty(),
+        "composed_condition_tree_missing_map: expected build error");
+  check(BuildError.find("known condition map") != std::string::npos,
+        "composed_condition_tree_missing_map: unexpected error '" +
+            BuildError + "'");
+  VerifyResult Invalid = verifyExprs(Built, CFExpr::Empty());
+  check(!Invalid.Equivalent && !Invalid.Error.empty(),
+        "composed_condition_tree_missing_map: invalid expression verified");
+}
+
+StructuredCFG makeAcyclicTerminalJoinCfg(bool OverBudgetJoin) {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 3}, 3101, false));
+  Cfg.addBlock(makeBranchBlock(2, {4, 5}, 3102, false));
+  Cfg.addBlock(makeBranchBlock(3, {5, 6}, 3103, false));
+  Cfg.addBlock(makeCFGBlock(4, {7}, TerminatorKind::Fallthrough, true));
+  CFGBlock ReturnJoin;
+  ReturnJoin.Id = 5;
+  ReturnJoin.Terminator = TerminatorKind::Return;
+  if (OverBudgetJoin) {
+    for (PayloadId Id = 7000; Id < 7009; ++Id) {
+      ReturnJoin.Statements.push_back(PayloadRef{Id});
+    }
+  } else {
+    ReturnJoin.Statements.push_back(PayloadRef{1005});
+  }
+  Cfg.addBlock(std::move(ReturnJoin));
+  Cfg.addBlock(makeCFGBlock(6, {7}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(7, {}, TerminatorKind::Return, true));
+  return Cfg;
+}
+
+void testBoundedAcyclicJoinDuplicationPositive() {
+  StructuringOptimizationOptions Options =
+      BoundedAcyclicJoinDuplication::defaultOptions();
+  check(Options.RequireStructurableGraph, "bounded_join: require graph");
+  check(Options.RequireGotos, "bounded_join: require gotos");
+  check(Options.PreventNewGotos, "bounded_join: prevent new gotos");
+  check(Options.StrictlyLessGotos, "bounded_join: strict less gotos");
+  check(Options.MustImproveRelativeQuality, "bounded_join: quality");
+  check(Options.MaxOptIters == 8, "bounded_join: max iterations");
+  check(Options.MaxInputBlocks == 200, "bounded_join: max input blocks");
+
+  StructuredCFG Cfg = makeAcyclicTerminalJoinCfg(false);
+  PhoenixStructurer Phoenix;
+  StructuringEvaluator Evaluator;
+  StructuringEvaluation Initial = Evaluator.evaluate(Cfg, Phoenix);
+  check(Initial.Succeeded, "bounded_join: initial structuring failed");
+  check(!Initial.Gotos.empty(), "bounded_join: expected initial goto");
+
+  BoundedAcyclicJoinDuplication Pass;
+  StructuringOptimizationResult Result = Pass.analyze(Cfg, Phoenix);
+  check(Result.Succeeded && Result.Changed,
+        "bounded_join: acyclic terminal join was not accepted");
+  check(Result.Evaluation.Succeeded,
+        "bounded_join: accepted candidate failed structuring");
+  check(Result.Evaluation.Gotos.empty(),
+        "bounded_join: expected acyclic goto to be eliminated");
+  check(Result.Output.blocks().size() == Cfg.blocks().size() + 1,
+        "bounded_join: expected one copied block");
+  bool SawCopy = false;
+  for (const CFGBlock &Block : Result.Output.blocks()) {
+    if (Block.Origin != CFGBlockOrigin::Copied) {
+      continue;
+    }
+    SawCopy = true;
+    check(Block.CreatedBy == CFGBlockCreator::SAILRDeoptimization,
+          "bounded_join: copy creator not recorded");
+    check(Block.CopyKind == CFGBlockCopyKind::RegionCopy,
+          "bounded_join: copy kind not recorded");
+    check(Block.SourceBlock == 5 && Block.CopiedFromBlock == 5,
+          "bounded_join: source/from block mismatch");
+    check(Block.BodyBlock == Block.Id,
+          "bounded_join: copied body not materialized");
+  }
+  check(SawCopy, "bounded_join: missing copied block");
+  runRegionSimplifiers(Result.Output, Result.Evaluation.Tree,
+                       Result.Evaluation.Tree.root());
+  expectStructuredTreeEquivalent("bounded_join_acyclic_terminal",
+                                 Cfg, 0, Result.Output,
+                                 Result.Evaluation.Tree);
+
+  SAILRStructurer Sailr;
+  StructuredCFG PostCfg;
+  StructuredTree Tree = Sailr.structure(Cfg, &PostCfg);
+  runRegionSimplifiers(PostCfg, Tree, Tree.root());
+  expectStructuredTreeEquivalent("bounded_join_acyclic_terminal_sailr",
+                                 Cfg, 0, PostCfg, Tree);
+  check(GotoManager::collect(Tree).empty(),
+        "bounded_join: SAILR pipeline left a goto");
+}
+
+void testBoundedAcyclicJoinDuplicationRejectsOverBudget() {
+  StructuredCFG Cfg = makeAcyclicTerminalJoinCfg(true);
+  PhoenixStructurer Phoenix;
+  StructuringEvaluator Evaluator;
+  StructuringEvaluation Initial = Evaluator.evaluate(Cfg, Phoenix);
+  check(Initial.Succeeded, "bounded_join_budget: initial structuring failed");
+  check(!Initial.Gotos.empty(),
+        "bounded_join_budget: expected initial goto for budget case");
+
+  BoundedAcyclicJoinDuplication Pass;
+  StructuringOptimizationResult Result = Pass.analyze(Cfg, Phoenix);
+  check(!Result.Changed && !Result.Succeeded,
+        "bounded_join_budget: over-budget join must be rejected");
+  for (const CFGBlock &Block : Cfg.blocks()) {
+    check(Block.Origin == CFGBlockOrigin::Original,
+          "bounded_join_budget: input mutated");
+  }
+}
+
+void testBoundedAcyclicJoinDuplicationRejectsLoopHeader() {
+  // Loop header block 1 has one predecessor outside its SCC (block 0) and one
+  // backedge predecessor inside the SCC (block 5).  It must not be duplicated.
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 2}, 3201, false));
+  Cfg.addBlock(makeBranchBlock(1, {3, 4}, 3202, false));
+  Cfg.addBlock(makeCFGBlock(2, {4}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(3, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(4, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(5, {1, 6}, 3203, false));
+  Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Return, true));
+
+  SAILRStructurer Sailr;
+  StructuredCFG PostCfg;
+  StructuredTree Tree = Sailr.structure(Cfg, &PostCfg);
+  check(Tree.root() != InvalidNodeId,
+        "bounded_join_loop_header: missing tree root");
+  if (Tree.root() == InvalidNodeId) {
+    return;
+  }
+  runRegionSimplifiers(PostCfg, Tree, Tree.root());
+  expectStructuredTreeEquivalent("bounded_join_loop_header_equiv", Cfg, 0,
+                                 PostCfg, Tree);
+  check(countCopiedBlocksFromSource(PostCfg, 1) == 0,
+        "bounded_join_loop_header: loop header was duplicated");
+  check(!GotoManager::collect(Tree).empty(),
+        "bounded_join_loop_header: expected loop-header goto to remain");
+}
+
+void testBoundedAcyclicJoinDuplicationRejectsNestedLoopHeader() {
+  // Nested loops: block 2 is the inner loop header.  Its predecessors {1, 3}
+  // both belong to the outer SCC {1,2,3,4}, so an SCC-only check wrongly
+  // accepts Join=2.  Dominance must reject it because block 2 dominates the
+  // backedge predecessor 3.
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 5}, 3301, false));
+  Cfg.addBlock(makeBranchBlock(2, {3, 4}, 3302, true));
+  Cfg.addBlock(makeCFGBlock(3, {2}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(4, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(5, {}, TerminatorKind::Return, true));
+  check(!BoundedAcyclicJoinDuplication::isJoinMergeStructurallySafe(Cfg, 2),
+        "bounded_join_nested_loop: inner loop header must be rejected");
+
+  PhoenixStructurer Phoenix;
+  StructuringEvaluator Evaluator;
+  StructuringEvaluation Initial = Evaluator.evaluate(Cfg, Phoenix);
+  check(Initial.Succeeded, "bounded_join_nested_loop: initial structuring failed");
+
+  BoundedAcyclicJoinDuplication Pass;
+  StructuringOptimizationResult Result = Pass.analyze(Cfg, Phoenix);
+  check(countCopiedBlocksFromSource(Result.Output, 2) == 0,
+        "bounded_join_nested_loop: inner loop header was duplicated");
+
+  SAILRStructurer Sailr;
+  StructuredCFG PostCfg;
+  StructuredTree Tree = Sailr.structure(Cfg, &PostCfg);
+  check(Tree.root() != InvalidNodeId,
+        "bounded_join_nested_loop: missing tree root");
+  if (Tree.root() == InvalidNodeId) {
+    return;
+  }
+  runRegionSimplifiers(PostCfg, Tree, Tree.root());
+  expectStructuredTreeEquivalent("bounded_join_nested_loop_equiv", Cfg, 0,
+                                 PostCfg, Tree);
+  check(countCopiedBlocksFromSource(PostCfg, 2) == 0,
+        "bounded_join_nested_loop: SAILR duplicated inner loop header");
+}
+
+void testBoundedAcyclicJoinDuplicationRejectsDephicationJoin() {
+  StructuredCFG Cfg = makeAcyclicTerminalJoinCfg(false);
+  Cfg.addDephicationVVar("phi_merge", 5);
+
+  PhoenixStructurer Phoenix;
+  StructuringEvaluator Evaluator;
+  StructuringEvaluation Initial = Evaluator.evaluate(Cfg, Phoenix);
+  check(Initial.Succeeded,
+        "bounded_join_dephication: initial structuring failed");
+  check(!Initial.Gotos.empty(),
+        "bounded_join_dephication: expected initial goto");
+
+  BoundedAcyclicJoinDuplication Pass;
+  StructuringOptimizationResult Result = Pass.analyze(Cfg, Phoenix);
+  check(!Result.Changed && !Result.Succeeded,
+        "bounded_join_dephication: dephication join must be rejected");
+  check(countCopiedBlocksFromSource(Result.Output, 5) == 0,
+        "bounded_join_dephication: join was copied despite dephication vvar");
+  for (const CFGBlock &Block : Cfg.blocks()) {
+    check(Block.Origin == CFGBlockOrigin::Original,
+          "bounded_join_dephication: input mutated");
+  }
+}
+
+void testBoundedAcyclicJoinDuplicationRejectsThreePredJoin() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 3}, 3501, false));
+  Cfg.addBlock(makeBranchBlock(2, {4, 5}, 3502, false));
+  Cfg.addBlock(makeBranchBlock(3, {5, 6}, 3503, false));
+  Cfg.addBlock(makeBranchBlock(4, {5, 7}, 3504, false));
+  Cfg.addBlock(makeCFGBlock(5, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(6, {7}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(7, {}, TerminatorKind::Return, true));
+
+  PhoenixStructurer Phoenix;
+  StructuringEvaluator Evaluator;
+  StructuringEvaluation Initial = Evaluator.evaluate(Cfg, Phoenix);
+  check(Initial.Succeeded, "bounded_join_three_preds: initial structuring failed");
+  check(!Initial.Gotos.empty(),
+        "bounded_join_three_preds: expected initial goto");
+
+  BoundedAcyclicJoinDuplication Pass;
+  StructuringOptimizationResult Result = Pass.analyze(Cfg, Phoenix);
+  check(!Result.Changed && !Result.Succeeded,
+        "bounded_join_three_preds: 3-predecessor join must be rejected");
+  check(countCopiedBlocksFromSource(Result.Output, 5) == 0,
+        "bounded_join_three_preds: join was copied despite MaxJoinPreds=2");
+}
+
 // ---------------------------------------------------------------------------
 // Test runner
 // ---------------------------------------------------------------------------
@@ -3238,6 +3850,31 @@ int main() {
        testStructuredTreeRequiresExplicitCondition},
       {"structured_tree_legacy_children_only_switch_error",
        testStructuredTreeLegacyChildrenOnlySwitchError},
+      {"composed_condition_tree_cfgkat", testComposedConditionTreeCFGKAT},
+      {"short_circuit_four_polarities_end_to_end",
+       testShortCircuitFourPolaritiesEndToEnd},
+      {"short_circuit_head_with_mid_statements_end_to_end",
+       testShortCircuitHeadWithMidStatementsEndToEnd},
+      {"short_circuit_same_atom_end_to_end",
+       testShortCircuitSameAtomEndToEnd},
+      {"short_circuit_negative_folded_statements_do_not_compose",
+       testShortCircuitNegativeFoldedStatementsDoNotCompose},
+      {"short_circuit_shared_follow_virtualization_or_fallback",
+       testShortCircuitSharedFollowVirtualizationOrFallback},
+      {"composed_condition_tree_negative_cfgkat",
+       testComposedConditionTreeNegativeCFGKAT},
+      {"bounded_acyclic_join_duplication_positive",
+       testBoundedAcyclicJoinDuplicationPositive},
+      {"bounded_acyclic_join_duplication_rejects_over_budget",
+       testBoundedAcyclicJoinDuplicationRejectsOverBudget},
+      {"bounded_acyclic_join_duplication_rejects_loop_header",
+       testBoundedAcyclicJoinDuplicationRejectsLoopHeader},
+      {"bounded_acyclic_join_duplication_rejects_nested_loop_header",
+       testBoundedAcyclicJoinDuplicationRejectsNestedLoopHeader},
+      {"bounded_acyclic_join_duplication_rejects_dephication_join",
+       testBoundedAcyclicJoinDuplicationRejectsDephicationJoin},
+      {"bounded_acyclic_join_duplication_rejects_three_pred_join",
+       testBoundedAcyclicJoinDuplicationRejectsThreePredJoin},
       {"structuring_soundness_fixtures",
        testStructuringSoundnessFixtures},
   };

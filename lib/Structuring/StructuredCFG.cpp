@@ -81,6 +81,73 @@ BlockId copyOf(const DuplicatedRegion &Region, BlockId Original) {
 
 } // namespace
 
+StructuredConditionPtr
+makeStructuredConditionLeaf(PayloadRef Payload, BlockId SourceBlock,
+                            bool Negated) {
+  auto Condition = std::make_shared<StructuredCondition>();
+  Condition->NodeKind = StructuredCondition::Kind::Leaf;
+  Condition->Payload = Payload;
+  Condition->SourceBlock = SourceBlock;
+  Condition->Negated = Negated;
+  return Condition;
+}
+
+StructuredConditionPtr
+makeStructuredConditionNot(const StructuredConditionPtr &Condition) {
+  if (Condition == nullptr) {
+    return nullptr;
+  }
+  if (Condition->NodeKind == StructuredCondition::Kind::Not) {
+    return Condition->Left;
+  }
+  auto Result = std::make_shared<StructuredCondition>();
+  Result->NodeKind = StructuredCondition::Kind::Not;
+  Result->Left = Condition;
+  return Result;
+}
+
+StructuredConditionPtr
+negateStructuredCondition(const StructuredConditionPtr &Condition) {
+  if (Condition == nullptr) {
+    return nullptr;
+  }
+  if (Condition->NodeKind == StructuredCondition::Kind::Not) {
+    return Condition->Left;
+  }
+  if (Condition->NodeKind == StructuredCondition::Kind::Leaf) {
+    auto Result = std::make_shared<StructuredCondition>(*Condition);
+    Result->Negated = !Result->Negated;
+    return Result;
+  }
+  return makeStructuredConditionNot(Condition);
+}
+
+StructuredConditionPtr
+makeStructuredConditionAnd(const StructuredConditionPtr &Left,
+                           const StructuredConditionPtr &Right) {
+  if (Left == nullptr || Right == nullptr) {
+    return nullptr;
+  }
+  auto Result = std::make_shared<StructuredCondition>();
+  Result->NodeKind = StructuredCondition::Kind::And;
+  Result->Left = Left;
+  Result->Right = Right;
+  return Result;
+}
+
+StructuredConditionPtr
+makeStructuredConditionOr(const StructuredConditionPtr &Left,
+                          const StructuredConditionPtr &Right) {
+  if (Left == nullptr || Right == nullptr) {
+    return nullptr;
+  }
+  auto Result = std::make_shared<StructuredCondition>();
+  Result->NodeKind = StructuredCondition::Kind::Or;
+  Result->Left = Left;
+  Result->Right = Right;
+  return Result;
+}
+
 BlockId StructuredCFG::addBlock(CFGBlock Block) {
   if (Block.Id == InvalidBlockId) {
     Block.Id = static_cast<BlockId>(Blocks.size());

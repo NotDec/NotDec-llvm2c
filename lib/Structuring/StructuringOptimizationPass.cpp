@@ -92,6 +92,8 @@ StructuringOptimizationPass::analyze(const StructuredCFG &Cfg,
     return Result;
   }
 
+  ActiveStructurer = &Structurer;
+  beginAnalyze(Cfg);
   StructuringEvaluator Evaluator;
   StructuringEvaluation Initial;
 

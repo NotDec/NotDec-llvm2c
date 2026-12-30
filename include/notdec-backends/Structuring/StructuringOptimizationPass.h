@@ -52,6 +52,12 @@ public:
 protected:
   virtual bool runOnGraph(StructuredCFG &Graph,
                           const StructuringEvaluation &Current) = 0;
+  // Called once at the start of analyze() so a pass can reset per-function
+  // clone budgets and rejected-candidate bookkeeping.
+  virtual void beginAnalyze(const StructuredCFG &Cfg) { (void)Cfg; }
+  // The active structurer lets a bounded pass evaluate a candidate CFG and
+  // roll back a rewrite that does not strictly reduce the goto count.
+  RegionStructurer *activeStructurer() const { return ActiveStructurer; }
   // Angr lets a pass override _get_new_gotos() after a successful trial. Future
   // SAILR deoptimization passes need this to ignore gotos they deliberately
   // leave for a later pass while still using the shared safety checks.
@@ -66,6 +72,7 @@ private:
                               const StructuringEvaluation &Current) const;
 
   StructuringOptimizationOptions Options;
+  RegionStructurer *ActiveStructurer = nullptr;
 };
 
 } // namespace notdec::backend::structuring

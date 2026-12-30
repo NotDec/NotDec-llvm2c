@@ -4,6 +4,7 @@
 #include "notdec-backends/Structuring/StructuringOptimizationPipeline.h"
 
 #include <cstddef>
+#include <set>
 
 namespace notdec::backend::structuring {
 
@@ -161,6 +162,65 @@ protected:
 private:
   std::size_t MaxDuplicatedStatements;
   std::size_t MaxDuplicatedCalls;
+};
+
+// Bounded join duplication.  When a goto targets a small join block J with
+// two predecessors, duplicate J for the goto predecessors (or all predecessors
+// when GotoManager names an enclosing source block) so the jump edge
+// disappears while the original J can still serve a fallthrough predecessor.
+// J must be acyclic or a non-header join inside one innermost natural loop;
+// self-loops, natural-loop headers, cross-loop joins, and joins carrying
+// dephication/PHI state are rejected.  Per-function copy, statement and TODO
+// budgets keep code growth bounded, and every candidate is evaluated with the
+// active structurer and rolled back unless it strictly reduces the structured
+// goto count.
+class BoundedAcyclicJoinDuplication : public StructuringOptimizationPass {
+public:
+  static StructuringOptimizationOptions defaultOptions();
+  // Exposed for focused negative tests: whether Join passes the structural
+  // loop/dominance/dephication safety gate without running the full pass.
+  static bool isJoinMergeStructurallySafe(const StructuredCFG &Cfg,
+                                          BlockId Join);
+
+  explicit BoundedAcyclicJoinDuplication(
+      StructuringOptimizationOptions Options = defaultOptions(),
+      std::size_t MaxFunctionBlocks = 200,
+      std::size_t MaxJoinPreds = 2,
+      std::size_t MaxJoinStatements = 8,
+      std::size_t MaxSideEffectJoinStatements = 3,
+      std::size_t MaxJoinCalls = 8,
+      std::size_t MaxClonedBlocks = 8,
+      std::size_t MaxClonedStatements = 40)
+      : StructuringOptimizationPass(Options),
+        MaxFunctionBlocks(MaxFunctionBlocks),
+        MaxJoinPreds(MaxJoinPreds),
+        MaxJoinStatements(MaxJoinStatements),
+        MaxSideEffectJoinStatements(MaxSideEffectJoinStatements),
+        MaxJoinCalls(MaxJoinCalls),
+        MaxClonedBlocks(MaxClonedBlocks),
+        MaxClonedStatements(MaxClonedStatements) {}
+
+  const char *name() const override {
+    return "BoundedAcyclicJoinDuplication";
+  }
+
+protected:
+  bool runOnGraph(StructuredCFG &Graph,
+                  const StructuringEvaluation &Current) override;
+  void beginAnalyze(const StructuredCFG &Cfg) override;
+
+private:
+  std::size_t MaxFunctionBlocks;
+  std::size_t MaxJoinPreds;
+  std::size_t MaxJoinStatements;
+  std::size_t MaxSideEffectJoinStatements;
+  std::size_t MaxJoinCalls;
+  std::size_t MaxClonedBlocks;
+  std::size_t MaxClonedStatements;
+
+  std::size_t ClonedBlocks = 0;
+  std::size_t ClonedStatements = 0;
+  std::set<BlockId> RejectedJoins;
 };
 
 struct SAILRDeoptimizationPipelineOptions {

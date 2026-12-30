@@ -609,7 +609,9 @@ bool tryRewriteIf(const StructuredCFG &Cfg, StructuredTree &Tree, NodeId Id,
   Rewritten.Else = InvalidNodeId;
   Rewritten.Children.clear();
   if (GotoInThen) {
-    Rewritten.ConditionNegated = !Rewritten.ConditionNegated;
+    // Toggle the outer negation so both legacy single-payload conditions and
+    // composed StructuredCondition trees flip together.
+    negateStructuredNodeCondition(Rewritten);
   }
 
   ++Counters.Rewritten;
@@ -832,7 +834,9 @@ bool tryDuplicateExit(const StructuredCFG &Cfg, StructuredTree &Tree, NodeId Id,
   Rewritten.Else = InvalidNodeId;
   Rewritten.Children.clear();
   if (!GotoInThen) {
-    Rewritten.ConditionNegated = !Rewritten.ConditionNegated;
+    // Toggle the outer negation so both legacy single-payload conditions and
+    // composed StructuredCondition trees flip together.
+    negateStructuredNodeCondition(Rewritten);
   }
   ++Counters.ExitCopied;
   return true;

@@ -175,6 +175,88 @@ ExprPtr negateConditionExpr(const ExprPtr &Condition) {
 
 namespace {
 
+ExprPtr cloneConditionPayloadExpr(
+    const std::vector<BodyBuilder::Payload> &Payloads, PayloadRef Ref) {
+  if (const Expression *Condition = payloadExpression(Payloads, Ref)) {
+    ExprPtr Result = std::make_shared<Expression>(*Condition);
+    if (currentContext().ExprRoles != nullptr) {
+      currentContext().ExprRoles->erase(Result.get());
+      if (currentContext().PayloadRootRoles != nullptr) {
+        auto It = currentContext().PayloadRootRoles->find(Ref.Id);
+        if (It != currentContext().PayloadRootRoles->end()) {
+          currentContext().ExprRoles->emplace(Result.get(), It->second);
+        }
+      }
+    }
+    return Result;
+  }
+  std::string Text = payloadDebugText(Payloads, Ref);
+  std::string Comment = Text;
+  std::string::size_type Pos = 0;
+  while ((Pos = Comment.find("*/", Pos)) != std::string::npos) {
+    Comment.replace(Pos, 2, "* /");
+    Pos += 3;
+  }
+  return makeExpr(TodoConditionExpr{Comment});
+}
+
+ExprPtr buildStructuredConditionExpr(
+    const std::vector<BodyBuilder::Payload> &Payloads,
+    const structuring::StructuredCondition &Condition) {
+  using Kind = structuring::StructuredCondition::Kind;
+  switch (Condition.NodeKind) {
+  case Kind::Leaf: {
+    ExprPtr Result = cloneConditionPayloadExpr(Payloads, Condition.Payload);
+    if (!Result) {
+      return nullptr;
+    }
+    return Condition.Negated ? negateConditionExpr(Result) : Result;
+  }
+  case Kind::Not: {
+    if (Condition.Left == nullptr) {
+      return nullptr;
+    }
+    ExprPtr Inner = buildStructuredConditionExpr(Payloads, *Condition.Left);
+    if (!Inner) {
+      return nullptr;
+    }
+    return negateConditionExpr(Inner);
+  }
+  case Kind::And:
+  case Kind::Or: {
+    if (Condition.Left == nullptr || Condition.Right == nullptr) {
+      return nullptr;
+    }
+    ExprPtr Lhs = buildStructuredConditionExpr(Payloads, *Condition.Left);
+    ExprPtr Rhs = buildStructuredConditionExpr(Payloads, *Condition.Right);
+    if (!Lhs || !Rhs) {
+      return nullptr;
+    }
+    const bool IsAnd = Condition.NodeKind == Kind::And;
+    return makeBinaryExpr(std::move(Lhs), IsAnd ? "&&" : "||",
+                          std::move(Rhs), IsAnd ? 2 : 1);
+  }
+  }
+  return nullptr;
+}
+
+ExprPtr structuredConditionExpr(
+    const std::vector<BodyBuilder::Payload> &Payloads,
+    const structuring::StructuredNode &Node) {
+  if (Node.ConditionTree != nullptr) {
+    ExprPtr Result =
+        buildStructuredConditionExpr(Payloads, *Node.ConditionTree);
+    if (Result) {
+      return Node.ConditionNegated ? negateConditionExpr(Result) : Result;
+    }
+  }
+  return conditionExpr(Payloads, Node);
+}
+
+} // namespace
+
+namespace {
+
 bool stmtContainsRole(const Statement &Stmt, ArithExprRole Role);
 
 bool blockPtrContainsRole(const BlockPtr &Body, ArithExprRole Role) {
@@ -302,6 +384,33 @@ struct HoistState {
   std::vector<Statement> Prefix;
 };
 
+void transformBlock(Block &Body, bool InUnchecked);
+
+ExprPtr emitHoistedRoleTemp(const ExprPtr &OpExpr, ArithExprRole Role,
+                            HoistState &State, bool &Changed) {
+  const std::string TempName = allocateUncheckedTempName();
+  TypeRef TempType{"uint256"};
+  if (isSignedIntegerExpr(OpExpr)) {
+    TempType.Name = "int256";
+  }
+  if (Role == ArithExprRole::Checked) {
+    State.Prefix.push_back(makeStmt(VariableDeclarationStatement{
+        std::vector<std::optional<VariableDeclaration>>{
+            VariableDeclaration{TempType, "", TempName}},
+        OpExpr}));
+  } else {
+    State.Prefix.push_back(makeStmt(VariableDeclarationStatement{
+        std::vector<std::optional<VariableDeclaration>>{
+            VariableDeclaration{TempType, "", TempName}},
+        nullptr}));
+    State.Prefix.push_back(makeStmt(ExpressionStatement{
+        makeExpr(AssignmentExpr{makeExpr(IdentifierExpr{TempName}), "=",
+                                OpExpr})}));
+  }
+  Changed = true;
+  return makeExpr(IdentifierExpr{TempName});
+}
+
 ExprPtr hoistMarkedExpr(const ExprPtr &Expr, HoistState &State, bool &Changed) {
   if (Expr == nullptr) {
     Changed = false;
@@ -315,6 +424,279 @@ ExprPtr hoistMarkedExpr(const ExprPtr &Expr, HoistState &State, bool &Changed) {
     }
     bool ChildChanged = false;
     ExprPtr NewChild = hoistMarkedExpr(Child, State, ChildChanged);
+    if (ChildChanged) {
+      Child = std::move(NewChild);
+      AnyChildChanged = true;
+    }
+  };
+  std::visit(
+      [&](auto &Node) {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, IdentifierExpr> ||
+                      std::is_same_v<T, TypeNameExpr> ||
+                      std::is_same_v<T, LiteralExpr> ||
+                      std::is_same_v<T, UnresolvedValueExpr> ||
+                      std::is_same_v<T, TodoConditionExpr> ||
+                      std::is_same_v<T, NewExpr> ||
+                      std::is_same_v<T, MetaTypeExpr>) {
+          return;
+        } else if constexpr (std::is_same_v<T, MemberAccessExpr>) {
+          Process(Node.Base);
+        } else if constexpr (std::is_same_v<T, IndexAccessExpr>) {
+          Process(Node.Base);
+          Process(Node.Index);
+        } else if constexpr (std::is_same_v<T, IndexRangeAccessExpr>) {
+          Process(Node.Base);
+          Process(Node.Start);
+          Process(Node.End);
+        } else if constexpr (std::is_same_v<T, FunctionCallOptionsExpr>) {
+          Process(Node.Callee);
+          for (NamedArgument &Option : Node.Options) {
+            Process(Option.Value);
+          }
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          Process(Node.Operand);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+          if (Node.Operator == "&&" || Node.Operator == "||") {
+            // Short-circuit right operands are lazy: never hoist them into
+            // the unconditional State.Prefix.
+            Process(Node.Left);
+          } else {
+            Process(Node.Left);
+            Process(Node.Right);
+          }
+        } else if constexpr (std::is_same_v<T, ConditionalExpr>) {
+          Process(Node.Condition);
+          // Conditional branches are lazy as well.
+        } else if constexpr (std::is_same_v<T, AssignmentExpr>) {
+          Process(Node.Left);
+          Process(Node.Right);
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+          Process(Node.Callee);
+          for (ExprPtr &Arg : Node.Arguments) {
+            Process(Arg);
+          }
+          for (NamedArgument &Arg : Node.NamedArguments) {
+            Process(Arg.Value);
+          }
+        } else if constexpr (std::is_same_v<T, TupleExpr> ||
+                             std::is_same_v<T, InlineArrayExpr>) {
+          for (ExprPtr &Element : Node.Elements) {
+            Process(Element);
+          }
+        }
+      },
+      NodeCopy);
+  ArithExprRole Role = exprRoleOf(Expr.get());
+  if (Role == ArithExprRole::None) {
+    if (!AnyChildChanged) {
+      Changed = false;
+      return Expr;
+    }
+    Changed = true;
+    return makeExpr(std::move(NodeCopy));
+  }
+  ExprPtr OpExpr;
+  if (AnyChildChanged) {
+    OpExpr = makeExpr(std::move(NodeCopy));
+    setExprRole(OpExpr.get(), Role);
+  } else {
+    OpExpr = Expr;
+  }
+  return emitHoistedRoleTemp(OpExpr, Role, State, Changed);
+}
+
+bool exprHasLazyUnchecked(const ExprPtr &Expr) {
+  if (Expr == nullptr) {
+    return false;
+  }
+  return std::visit(
+      [&](const auto &Node) -> bool {
+        using T = std::decay_t<decltype(Node)>;
+        if constexpr (std::is_same_v<T, IdentifierExpr> ||
+                      std::is_same_v<T, TypeNameExpr> ||
+                      std::is_same_v<T, LiteralExpr> ||
+                      std::is_same_v<T, UnresolvedValueExpr> ||
+                      std::is_same_v<T, TodoConditionExpr> ||
+                      std::is_same_v<T, NewExpr> ||
+                      std::is_same_v<T, MetaTypeExpr>) {
+          return false;
+        } else if constexpr (std::is_same_v<T, MemberAccessExpr>) {
+          return exprHasLazyUnchecked(Node.Base);
+        } else if constexpr (std::is_same_v<T, IndexAccessExpr>) {
+          return exprHasLazyUnchecked(Node.Base) ||
+                 exprHasLazyUnchecked(Node.Index);
+        } else if constexpr (std::is_same_v<T, IndexRangeAccessExpr>) {
+          return exprHasLazyUnchecked(Node.Base) ||
+                 exprHasLazyUnchecked(Node.Start) ||
+                 exprHasLazyUnchecked(Node.End);
+        } else if constexpr (std::is_same_v<T, FunctionCallOptionsExpr>) {
+          if (exprHasLazyUnchecked(Node.Callee)) {
+            return true;
+          }
+          for (const NamedArgument &Option : Node.Options) {
+            if (exprHasLazyUnchecked(Option.Value)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          return exprHasLazyUnchecked(Node.Operand);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+          if (Node.Operator == "&&" || Node.Operator == "||") {
+            return exprHasLazyUnchecked(Node.Left) ||
+                   exprContainsRole(Node.Right, ArithExprRole::Unchecked);
+          }
+          return exprHasLazyUnchecked(Node.Left) ||
+                 exprHasLazyUnchecked(Node.Right);
+        } else if constexpr (std::is_same_v<T, ConditionalExpr>) {
+          return exprHasLazyUnchecked(Node.Condition) ||
+                 exprContainsRole(Node.TrueValue, ArithExprRole::Unchecked) ||
+                 exprContainsRole(Node.FalseValue, ArithExprRole::Unchecked);
+        } else if constexpr (std::is_same_v<T, AssignmentExpr>) {
+          return exprHasLazyUnchecked(Node.Left) ||
+                 exprHasLazyUnchecked(Node.Right);
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+          if (exprHasLazyUnchecked(Node.Callee)) {
+            return true;
+          }
+          for (const ExprPtr &Arg : Node.Arguments) {
+            if (exprHasLazyUnchecked(Arg)) {
+              return true;
+            }
+          }
+          for (const NamedArgument &Arg : Node.NamedArguments) {
+            if (exprHasLazyUnchecked(Arg.Value)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, TupleExpr> ||
+                             std::is_same_v<T, InlineArrayExpr>) {
+          for (const ExprPtr &Element : Node.Elements) {
+            if (exprHasLazyUnchecked(Element)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        return false;
+      },
+      Expr->Node);
+}
+
+ExprPtr lowerLazyUncheckedExpr(const ExprPtr &Expr, HoistState &State,
+                               bool &Changed) {
+  if (Expr == nullptr) {
+    Changed = false;
+    return Expr;
+  }
+  if (!exprHasLazyUnchecked(Expr)) {
+    return hoistMarkedExpr(Expr, State, Changed);
+  }
+  if (const auto *Bin = std::get_if<BinaryExpr>(&Expr->Node);
+      Bin != nullptr && (Bin->Operator == "&&" || Bin->Operator == "||")) {
+    bool LeftChanged = false;
+    ExprPtr NewLeft = lowerLazyUncheckedExpr(Bin->Left, State, LeftChanged);
+    if (!exprContainsRole(Bin->Right, ArithExprRole::Unchecked)) {
+      if (!LeftChanged) {
+        Changed = false;
+        return Expr;
+      }
+      BinaryExpr NewBin = *Bin;
+      NewBin.Left = std::move(NewLeft);
+      ExprPtr Result = makeExpr(std::move(NewBin));
+      copyExprRole(Expr.get(), Result.get());
+      Changed = true;
+      return Result;
+    }
+    const std::string CondName = allocateUncheckedTempName();
+    State.Prefix.push_back(makeStmt(VariableDeclarationStatement{
+        std::vector<std::optional<VariableDeclaration>>{
+            VariableDeclaration{TypeRef{"bool"}, "", CondName}},
+        NewLeft}));
+    HoistState RightState;
+    bool RightChanged = false;
+    ExprPtr LoweredRight =
+        lowerLazyUncheckedExpr(Bin->Right, RightState, RightChanged);
+    Block ThenBlock;
+    ThenBlock.Statements = std::move(RightState.Prefix);
+    ThenBlock.Statements.push_back(makeStmt(ExpressionStatement{
+        makeExpr(AssignmentExpr{makeExpr(IdentifierExpr{CondName}), "=",
+                                LoweredRight})}));
+    transformBlock(ThenBlock, false);
+    IfStatement Guard;
+    Guard.Condition =
+        Bin->Operator == "&&"
+            ? makeExpr(IdentifierExpr{CondName})
+            : makeExpr(UnaryExpr{"!", makeExpr(IdentifierExpr{CondName}), true,
+                                 30});
+    Guard.Then = makeBlock(std::move(ThenBlock));
+    State.Prefix.push_back(makeStmt(std::move(Guard)));
+    Changed = true;
+    return makeExpr(IdentifierExpr{CondName});
+  }
+  if (const auto *Cond = std::get_if<ConditionalExpr>(&Expr->Node)) {
+    bool CondChanged = false;
+    ExprPtr NewCond =
+        lowerLazyUncheckedExpr(Cond->Condition, State, CondChanged);
+    const bool ThenUnchecked =
+        exprContainsRole(Cond->TrueValue, ArithExprRole::Unchecked);
+    const bool ElseUnchecked =
+        exprContainsRole(Cond->FalseValue, ArithExprRole::Unchecked);
+    if (!ThenUnchecked && !ElseUnchecked) {
+      if (!CondChanged) {
+        Changed = false;
+        return Expr;
+      }
+      ConditionalExpr NewNode = *Cond;
+      NewNode.Condition = std::move(NewCond);
+      ExprPtr Result = makeExpr(std::move(NewNode));
+      copyExprRole(Expr.get(), Result.get());
+      Changed = true;
+      return Result;
+    }
+    TypeRef ResultType{"uint256"};
+    if (isBoolValuedExpr(Expr)) {
+      ResultType.Name = "bool";
+    } else if (isSignedIntegerExpr(Expr)) {
+      ResultType.Name = "int256";
+    }
+    const std::string ResultName = allocateUncheckedTempName();
+    State.Prefix.push_back(makeStmt(VariableDeclarationStatement{
+        std::vector<std::optional<VariableDeclaration>>{
+            VariableDeclaration{ResultType, "", ResultName}},
+        nullptr}));
+    auto MakeBranch = [&](const ExprPtr &BranchExpr) -> BlockPtr {
+      HoistState BranchState;
+      bool BranchChanged = false;
+      ExprPtr Lowered =
+          lowerLazyUncheckedExpr(BranchExpr, BranchState, BranchChanged);
+      Block BranchBlock;
+      BranchBlock.Statements = std::move(BranchState.Prefix);
+      BranchBlock.Statements.push_back(makeStmt(ExpressionStatement{
+          makeExpr(AssignmentExpr{makeExpr(IdentifierExpr{ResultName}), "=",
+                                  Lowered})}));
+      transformBlock(BranchBlock, false);
+      return makeBlock(std::move(BranchBlock));
+    };
+    IfStatement Guard;
+    Guard.Condition = NewCond;
+    Guard.Then = MakeBranch(Cond->TrueValue);
+    Guard.Else = MakeBranch(Cond->FalseValue);
+    State.Prefix.push_back(makeStmt(std::move(Guard)));
+    Changed = true;
+    return makeExpr(IdentifierExpr{ResultName});
+  }
+
+  ExpressionNode NodeCopy = Expr->Node;
+  bool AnyChildChanged = false;
+  auto Process = [&](ExprPtr &Child) {
+    if (Child == nullptr) {
+      return;
+    }
+    bool ChildChanged = false;
+    ExprPtr NewChild = lowerLazyUncheckedExpr(Child, State, ChildChanged);
     if (ChildChanged) {
       Child = std::move(NewChild);
       AnyChildChanged = true;
@@ -389,27 +771,7 @@ ExprPtr hoistMarkedExpr(const ExprPtr &Expr, HoistState &State, bool &Changed) {
   } else {
     OpExpr = Expr;
   }
-  const std::string TempName = allocateUncheckedTempName();
-  TypeRef TempType{"uint256"};
-  if (isSignedIntegerExpr(OpExpr)) {
-    TempType.Name = "int256";
-  }
-  if (Role == ArithExprRole::Checked) {
-    State.Prefix.push_back(makeStmt(VariableDeclarationStatement{
-        std::vector<std::optional<VariableDeclaration>>{
-            VariableDeclaration{TempType, "", TempName}},
-        OpExpr}));
-  } else {
-    State.Prefix.push_back(makeStmt(VariableDeclarationStatement{
-        std::vector<std::optional<VariableDeclaration>>{
-            VariableDeclaration{TempType, "", TempName}},
-        nullptr}));
-    State.Prefix.push_back(makeStmt(ExpressionStatement{
-        makeExpr(AssignmentExpr{makeExpr(IdentifierExpr{TempName}), "=",
-                                OpExpr})}));
-  }
-  Changed = true;
-  return makeExpr(IdentifierExpr{TempName});
+  return emitHoistedRoleTemp(OpExpr, Role, State, Changed);
 }
 
 Statement hoistSimpleStatement(const Statement &Stmt, HoistState &State) {
@@ -422,7 +784,7 @@ Statement hoistSimpleStatement(const Statement &Stmt, HoistState &State) {
             return;
           }
           bool Changed = false;
-          ExprPtr NewExpr = hoistMarkedExpr(Expr, State, Changed);
+          ExprPtr NewExpr = lowerLazyUncheckedExpr(Expr, State, Changed);
           if (Changed) {
             Expr = std::move(NewExpr);
           }
@@ -460,8 +822,6 @@ bool isSimpleWrapStatement(const Statement &Stmt) {
          std::holds_alternative<RevertStatement>(Stmt.Node) ||
          std::holds_alternative<EmitStatement>(Stmt.Node);
 }
-
-void transformBlock(Block &Body, bool InUnchecked);
 
 void emitTransformedStatement(const Statement &Stmt,
                               std::vector<Statement> &Expanded,
@@ -636,7 +996,8 @@ void emitTransformedStatement(const Statement &Stmt,
     }
     HoistState State;
     bool Changed = false;
-    ExprPtr NewCondition = hoistMarkedExpr(If->Condition, State, Changed);
+    ExprPtr NewCondition =
+        lowerLazyUncheckedExpr(If->Condition, State, Changed);
     for (Statement &PrefixStmt : State.Prefix) {
       Expanded.push_back(std::move(PrefixStmt));
     }
@@ -700,7 +1061,8 @@ void emitTransformedStatement(const Statement &Stmt,
     } else {
       HoistState State;
       bool Changed = false;
-      ExprPtr NewCondition = hoistMarkedExpr(While->Condition, State, Changed);
+      ExprPtr NewCondition =
+          lowerLazyUncheckedExpr(While->Condition, State, Changed);
       for (Statement &PrefixStmt : State.Prefix) {
         LoopBody.Statements.push_back(std::move(PrefixStmt));
       }
@@ -781,7 +1143,7 @@ void emitTransformedStatement(const Statement &Stmt,
       HoistState State;
       bool Changed = false;
       ExprPtr NewCondition =
-          hoistMarkedExpr(DoWhile->Condition, State, Changed);
+          lowerLazyUncheckedExpr(DoWhile->Condition, State, Changed);
       for (Statement &PrefixStmt : State.Prefix) {
         CheckBlock.Statements.push_back(std::move(PrefixStmt));
       }
@@ -1610,7 +1972,7 @@ void renderStructuredNode(const StructuredTree &Tree,
   case StructuredNodeKind::If:
   {
     IfStatement If;
-    If.Condition = conditionExpr(Payloads, *Node);
+    If.Condition = structuredConditionExpr(Payloads, *Node);
     If.Then = makeBlock(Block{});
     if (Node->Children.empty() &&
         (Node->Then != InvalidNodeId || Node->Else != InvalidNodeId)) {
@@ -1847,7 +2209,7 @@ void renderStructuredNode(const StructuredTree &Tree,
     LoopCtx.InSwitch = false;
     LoopCtx.LoopBreakTarget = Node->BreakTarget;
     WhileStatement While;
-    While.Condition = conditionExpr(Payloads, *Node);
+    While.Condition = structuredConditionExpr(Payloads, *Node);
     While.Body = makeBlock(Block{});
     if (Node->Body != InvalidNodeId) {
       renderStructuredNode(Tree, Payloads, Node->Body, *While.Body, LoopCtx);
@@ -1876,7 +2238,7 @@ void renderStructuredNode(const StructuredTree &Tree,
     }
     DoWhile.Body = std::make_shared<Statement>(
         makeStmt(BlockStatement{makeBlock(std::move(Body))}));
-    DoWhile.Condition = conditionExpr(Payloads, *Node);
+    DoWhile.Condition = structuredConditionExpr(Payloads, *Node);
     Out.Statements.push_back(makeStmt(std::move(DoWhile)));
     break;
   }

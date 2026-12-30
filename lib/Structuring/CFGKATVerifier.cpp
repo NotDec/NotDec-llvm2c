@@ -3383,18 +3383,82 @@ private:
     return true;
   }
 
+  bool translateStructuredCondition(const StructuredCondition &Condition,
+                                    const char *NodeName, BoolExpr &Out) {
+    switch (Condition.NodeKind) {
+    case StructuredCondition::Kind::Leaf: {
+      if (!Condition.Payload.isValid()) {
+        fail(std::string(NodeName) +
+             " condition tree leaf has invalid payload");
+        return false;
+      }
+      auto It = CondIds.find(Condition.Payload.Id);
+      if (It == CondIds.end()) {
+        fail(std::string(NodeName) +
+             " condition tree payload is not in the known condition map");
+        return false;
+      }
+      CondId Id = It->second;
+      BoolExpr Base = BoolExpr::Cond(Id);
+      Out = Condition.Negated ? BoolExpr::Not(Base) : Base;
+      return true;
+    }
+    case StructuredCondition::Kind::Not: {
+      if (Condition.Left == nullptr) {
+        fail(std::string(NodeName) + " condition tree negation is missing operand");
+        return false;
+      }
+      BoolExpr Inner;
+      if (!translateStructuredCondition(*Condition.Left, NodeName, Inner)) {
+        return false;
+      }
+      Out = BoolExpr::Not(Inner);
+      return true;
+    }
+    case StructuredCondition::Kind::And:
+    case StructuredCondition::Kind::Or: {
+      if (Condition.Left == nullptr || Condition.Right == nullptr) {
+        fail(std::string(NodeName) +
+             " condition tree binary operator is missing operand");
+        return false;
+      }
+      BoolExpr Lhs;
+      BoolExpr Rhs;
+      if (!translateStructuredCondition(*Condition.Left, NodeName, Lhs) ||
+          !translateStructuredCondition(*Condition.Right, NodeName, Rhs)) {
+        return false;
+      }
+      Out = Condition.NodeKind == StructuredCondition::Kind::And
+                ? BoolExpr::And(Lhs, Rhs)
+                : BoolExpr::Or(Lhs, Rhs);
+      return true;
+    }
+    }
+    fail(std::string(NodeName) + " condition tree has unknown node kind");
+    return false;
+  }
+
   bool resolveBooleanCondition(const StructuredNode &Node,
                                const char *NodeName, BoolExpr &Out) {
-    PayloadRef Ref;
-    if (!resolveConditionPayload(Node, NodeName, Ref)) {
-      return false;
+    BoolExpr Base;
+    if (Node.ConditionTree != nullptr) {
+      if (!translateStructuredCondition(*Node.ConditionTree, NodeName, Base)) {
+        return false;
+      }
+    } else {
+      PayloadRef Ref;
+      if (!resolveConditionPayload(Node, NodeName, Ref)) {
+        return false;
+      }
+      auto It = CondIds.find(Ref.Id);
+      if (It == CondIds.end()) {
+        fail(std::string(NodeName) +
+             " node condition payload is not in the known condition map");
+        return false;
+      }
+      CondId Id = It->second;
+      Base = BoolExpr::Cond(Id);
     }
-    CondId Id = static_cast<CondId>(Ref.Id);
-    auto It = CondIds.find(Ref.Id);
-    if (It != CondIds.end()) {
-      Id = It->second;
-    }
-    BoolExpr Base = BoolExpr::Cond(Id);
     Out = Node.ConditionNegated ? BoolExpr::Not(Base) : Base;
     return true;
   }
@@ -4154,6 +4218,8 @@ bool scanReachableTree(const StructuredTree &Tree, NodeId Id, unsigned Depth,
     AddPayload(Ref);
   }
   AddPayload(Node->Condition);
+  visitStructuredConditionPayloads(
+      Node->ConditionTree, [&](PayloadRef Ref) { AddPayload(Ref); });
   for (const StructuredSwitchCase &Case : Node->StructuredCases) {
     AddPayload(Case.Value);
   }

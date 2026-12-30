@@ -4497,6 +4497,564 @@ bool CrossJumpReverter::runOnGraph(StructuredCFG &Graph,
   return Changed;
 }
 
+namespace {
+
+struct JoinSccInfo {
+  std::map<BlockId, int> SccIds;
+  std::map<int, std::vector<BlockId>> Components;
+  std::set<std::pair<BlockId, BlockId>> Edges;
+
+  bool isSccCyclic(int SccId) const {
+    auto It = Components.find(SccId);
+    if (It == Components.end()) {
+      return false;
+    }
+    if (It->second.size() > 1) {
+      return true;
+    }
+    BlockId Only = It->second.empty() ? InvalidBlockId : It->second.front();
+    return Only != InvalidBlockId && Edges.count({Only, Only}) != 0;
+  }
+};
+
+JoinSccInfo computeJoinSccInfo(const StructuredCFG &Graph) {
+  JoinSccInfo Info;
+  std::map<BlockId, std::vector<BlockId>> Adj;
+  for (const CFGBlock &Block : Graph.blocks()) {
+    std::vector<BlockId> Succs = Graph.successorsOf(Block.Id);
+    Adj[Block.Id] = Succs;
+    for (BlockId Succ : Succs) {
+      Info.Edges.insert({Block.Id, Succ});
+    }
+  }
+  int NextIndex = 0;
+  int NextScc = 0;
+  std::map<BlockId, int> Index;
+  std::map<BlockId, int> Low;
+  std::vector<BlockId> Stack;
+  std::set<BlockId> OnStack;
+  std::function<void(BlockId)> Visit = [&](BlockId V) {
+    Index[V] = NextIndex;
+    Low[V] = NextIndex;
+    ++NextIndex;
+    Stack.push_back(V);
+    OnStack.insert(V);
+    for (BlockId W : Adj[V]) {
+      if (Index.count(W) == 0) {
+        Visit(W);
+        Low[V] = std::min(Low[V], Low[W]);
+      } else if (OnStack.count(W) != 0) {
+        Low[V] = std::min(Low[V], Index[W]);
+      }
+    }
+    if (Low[V] == Index[V]) {
+      std::vector<BlockId> Component;
+      while (!Stack.empty()) {
+        BlockId W = Stack.back();
+        Stack.pop_back();
+        OnStack.erase(W);
+        Info.SccIds[W] = NextScc;
+        Component.push_back(W);
+        if (W == V) {
+          break;
+        }
+      }
+      Info.Components[NextScc] = std::move(Component);
+      ++NextScc;
+    }
+  };
+  for (const CFGBlock &Block : Graph.blocks()) {
+    if (Index.count(Block.Id) == 0) {
+      Visit(Block.Id);
+    }
+  }
+  return Info;
+}
+
+struct JoinNaturalLoop {
+  BlockId Header = InvalidBlockId;
+  std::set<BlockId> Members;
+};
+
+struct JoinDominatorInfo {
+  BlockId Entry = InvalidBlockId;
+  std::set<BlockId> Reachable;
+  std::map<BlockId, std::set<BlockId>> Dominators;
+  std::vector<JoinNaturalLoop> Loops;
+
+  bool dominates(BlockId Dominator, BlockId Node) const {
+    if (Dominator == InvalidBlockId || Node == InvalidBlockId ||
+        Reachable.count(Dominator) == 0 || Reachable.count(Node) == 0) {
+      return false;
+    }
+    if (Dominator == Node) {
+      return true;
+    }
+    auto It = Dominators.find(Node);
+    return It != Dominators.end() && It->second.count(Dominator) != 0;
+  }
+};
+
+JoinDominatorInfo computeJoinDominatorInfo(const StructuredCFG &Graph) {
+  JoinDominatorInfo Info;
+  if (Graph.blocks().empty()) {
+    return Info;
+  }
+  Info.Entry = Graph.blocks().front().Id;
+  std::set<BlockId> KnownBlocks;
+  std::map<BlockId, std::vector<BlockId>> Adj;
+  std::map<BlockId, std::vector<BlockId>> Preds;
+  for (const CFGBlock &Block : Graph.blocks()) {
+    KnownBlocks.insert(Block.Id);
+  }
+  for (const CFGBlock &Block : Graph.blocks()) {
+    std::vector<BlockId> Succs;
+    for (BlockId Succ : Graph.successorsOf(Block.Id)) {
+      if (KnownBlocks.count(Succ) == 0) {
+        continue;
+      }
+      Succs.push_back(Succ);
+      Preds[Succ].push_back(Block.Id);
+    }
+    Adj[Block.Id] = std::move(Succs);
+  }
+
+  std::vector<BlockId> Worklist = {Info.Entry};
+  Info.Reachable.insert(Info.Entry);
+  while (!Worklist.empty()) {
+    BlockId Current = Worklist.back();
+    Worklist.pop_back();
+    for (BlockId Succ : Adj[Current]) {
+      if (Info.Reachable.insert(Succ).second) {
+        Worklist.push_back(Succ);
+      }
+    }
+  }
+
+  std::vector<BlockId> ReachableOrder(Info.Reachable.begin(),
+                                      Info.Reachable.end());
+  for (BlockId Block : ReachableOrder) {
+    Info.Dominators[Block] =
+        Block == Info.Entry ? std::set<BlockId>{Info.Entry} : Info.Reachable;
+  }
+  bool Changed = true;
+  while (Changed) {
+    Changed = false;
+    for (BlockId Block : ReachableOrder) {
+      if (Block == Info.Entry) {
+        continue;
+      }
+      std::set<BlockId> NewDom;
+      bool HasReachablePred = false;
+      for (BlockId Pred : Preds[Block]) {
+        if (Info.Reachable.count(Pred) == 0) {
+          continue;
+        }
+        auto PredDomIt = Info.Dominators.find(Pred);
+        if (PredDomIt == Info.Dominators.end()) {
+          continue;
+        }
+        if (!HasReachablePred) {
+          NewDom = PredDomIt->second;
+          HasReachablePred = true;
+        } else {
+          std::set<BlockId> Intersection;
+          for (BlockId Candidate : NewDom) {
+            if (PredDomIt->second.count(Candidate) != 0) {
+              Intersection.insert(Candidate);
+            }
+          }
+          NewDom = std::move(Intersection);
+        }
+      }
+      if (!HasReachablePred) {
+        NewDom.clear();
+      }
+      NewDom.insert(Block);
+      if (NewDom != Info.Dominators[Block]) {
+        Info.Dominators[Block] = std::move(NewDom);
+        Changed = true;
+      }
+    }
+  }
+
+  std::map<BlockId, std::set<BlockId>> LoopMembersByHeader;
+  for (BlockId From : ReachableOrder) {
+    for (BlockId To : Adj[From]) {
+      if (!Info.dominates(To, From)) {
+        continue;
+      }
+      std::set<BlockId> &LoopMembers = LoopMembersByHeader[To];
+      LoopMembers.insert(To);
+      if (From == To) {
+        continue;
+      }
+      std::vector<BlockId> BodyWorklist = {From};
+      while (!BodyWorklist.empty()) {
+        BlockId Current = BodyWorklist.back();
+        BodyWorklist.pop_back();
+        if (Current == To || !LoopMembers.insert(Current).second) {
+          continue;
+        }
+        for (BlockId Pred : Preds[Current]) {
+          if (Info.Reachable.count(Pred) != 0 && Pred != To) {
+            BodyWorklist.push_back(Pred);
+          }
+        }
+      }
+    }
+  }
+  for (auto &Entry : LoopMembersByHeader) {
+    JoinNaturalLoop Loop;
+    Loop.Header = Entry.first;
+    Loop.Members = std::move(Entry.second);
+    Info.Loops.push_back(std::move(Loop));
+  }
+  return Info;
+}
+
+bool isJoinDuplicationSafe(const StructuredCFG &Graph, BlockId Join,
+                           const JoinSccInfo &SccInfo,
+                           const JoinDominatorInfo &DomInfo) {
+  auto SccIt = SccInfo.SccIds.find(Join);
+  if (SccIt == SccInfo.SccIds.end()) {
+    return false;
+  }
+  if (!DomInfo.Reachable.count(Join)) {
+    return false;
+  }
+  const int JoinScc = SccIt->second;
+  if (SccInfo.Edges.count({Join, Join}) != 0) {
+    return false;
+  }
+  std::vector<BlockId> Preds = predecessorsOf(Graph, Join);
+  if (Preds.empty()) {
+    return false;
+  }
+  // Any predecessor dominated by Join is a backedge source, which makes Join
+  // a natural-loop header (including nested inner loop headers that share an
+  // SCC with the outer loop).  Never duplicate a loop-header evaluation.
+  for (BlockId Pred : Preds) {
+    if (DomInfo.dominates(Join, Pred)) {
+      return false;
+    }
+  }
+  if (!SccInfo.isSccCyclic(JoinScc)) {
+    return true;
+  }
+  // Inside a cycle, only duplicate a non-header join whose predecessors all
+  // belong to the same innermost natural loop.  This rejects cross-loop and
+  // irreducible joins as well.
+  std::vector<const JoinNaturalLoop *> ContainingLoops;
+  for (const JoinNaturalLoop &Loop : DomInfo.Loops) {
+    if (Loop.Members.count(Join) != 0) {
+      ContainingLoops.push_back(&Loop);
+    }
+  }
+  if (ContainingLoops.empty()) {
+    return false;
+  }
+  const JoinNaturalLoop *Innermost = nullptr;
+  for (const JoinNaturalLoop *Loop : ContainingLoops) {
+    bool IsMinimal = true;
+    for (const JoinNaturalLoop *Other : ContainingLoops) {
+      if (Other == Loop) {
+        continue;
+      }
+      bool IsSubset =
+          std::includes(Other->Members.begin(), Other->Members.end(),
+                        Loop->Members.begin(), Loop->Members.end());
+      if (!IsSubset) {
+        IsMinimal = false;
+        break;
+      }
+    }
+    if (!IsMinimal) {
+      continue;
+    }
+    if (Innermost != nullptr) {
+      // Multiple incomparable innermost loops contain this join.
+      return false;
+    }
+    Innermost = Loop;
+  }
+  if (Innermost == nullptr) {
+    return false;
+  }
+  for (BlockId Pred : Preds) {
+    auto It = SccInfo.SccIds.find(Pred);
+    if (It == SccInfo.SccIds.end() || It->second != JoinScc) {
+      return false;
+    }
+    if (Innermost->Members.count(Pred) == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool joinHasDephicationState(const StructuredCFG &Graph, BlockId JoinId,
+                             const CFGBlock *Body) {
+  auto MatchesBlock = [&](BlockId Block) {
+    return Block != InvalidBlockId &&
+           (Block == JoinId || (Body != nullptr && Block == Body->Id));
+  };
+  std::set<VVarId> MergeVVars;
+  for (const DephicationVVar &VVar : Graph.dephicationVVars()) {
+    if (VVar.Retired) {
+      continue;
+    }
+    if (MatchesBlock(VVar.MergeBlock) ||
+        MatchesBlock(VVar.SourceMergeBlock)) {
+      return true;
+    }
+    if (MatchesBlock(VVar.MergeBlock)) {
+      MergeVVars.insert(VVar.Id);
+    }
+  }
+  for (const DephicationIncoming &Incoming : Graph.dephicationIncomings()) {
+    if (MatchesBlock(Incoming.MergeBlock) ||
+        MatchesBlock(Incoming.SourceMergeBlock) ||
+        MatchesBlock(Incoming.EdgeBlock) ||
+        MatchesBlock(Incoming.IncomingBlock) ||
+        MatchesBlock(Incoming.SourceEdgeBlock) ||
+        MatchesBlock(Incoming.SourceIncomingBlock) ||
+        MergeVVars.count(Incoming.Target) != 0 ||
+        MergeVVars.count(Incoming.SourceTarget) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+StructuringOptimizationOptions
+BoundedAcyclicJoinDuplication::defaultOptions() {
+  StructuringOptimizationOptions Options;
+  Options.RequireStructurableGraph = true;
+  Options.RequireGotos = true;
+  Options.PreventNewGotos = true;
+  Options.StrictlyLessGotos = true;
+  Options.MustImproveRelativeQuality = true;
+  Options.MaxOptIters = 8;
+  Options.MaxInputBlocks = 200;
+  return Options;
+}
+
+bool BoundedAcyclicJoinDuplication::isJoinMergeStructurallySafe(
+    const StructuredCFG &Cfg, BlockId Join) {
+  const CFGBlock *JoinBlock = Cfg.getBlock(Join);
+  if (JoinBlock == nullptr || Cfg.blocks().empty() ||
+      Join == Cfg.blocks().front().Id ||
+      JoinBlock->Origin == CFGBlockOrigin::Synthetic ||
+      JoinBlock->Terminator == TerminatorKind::Switch) {
+    return false;
+  }
+  JoinSccInfo SccInfo = computeJoinSccInfo(Cfg);
+  JoinDominatorInfo DomInfo = computeJoinDominatorInfo(Cfg);
+  if (!isJoinDuplicationSafe(Cfg, Join, SccInfo, DomInfo)) {
+    return false;
+  }
+  const CFGBlock *Body = Cfg.getBodyBlock(Join);
+  if (Body == nullptr) {
+    Body = JoinBlock;
+  }
+  return !joinHasDephicationState(Cfg, Join, Body);
+}
+
+void BoundedAcyclicJoinDuplication::beginAnalyze(const StructuredCFG &Cfg) {
+  (void)Cfg;
+  ClonedBlocks = 0;
+  ClonedStatements = 0;
+  RejectedJoins.clear();
+}
+
+bool BoundedAcyclicJoinDuplication::runOnGraph(
+    StructuredCFG &Graph, const StructuringEvaluation &Current) {
+  if (Graph.blocks().size() > MaxFunctionBlocks ||
+      activeStructurer() == nullptr || Current.Gotos.empty()) {
+    return false;
+  }
+  const BlockId Entry =
+      Graph.blocks().empty() ? InvalidBlockId : Graph.blocks().front().Id;
+
+  std::map<BlockId, std::set<BlockId>> GotoSourcesByTarget;
+  for (const StructuredGoto &Goto : Current.Gotos.gotos()) {
+    if (Goto.Target != InvalidBlockId && Goto.Source != InvalidBlockId) {
+      GotoSourcesByTarget[Goto.Target].insert(Goto.Source);
+    }
+  }
+
+  std::vector<BlockId> BlockIds;
+  BlockIds.reserve(Graph.blocks().size());
+  for (const CFGBlock &Block : Graph.blocks()) {
+    BlockIds.push_back(Block.Id);
+  }
+  std::sort(BlockIds.begin(), BlockIds.end());
+  JoinSccInfo SccInfo = computeJoinSccInfo(Graph);
+  JoinDominatorInfo DomInfo = computeJoinDominatorInfo(Graph);
+
+  for (BlockId JoinId : BlockIds) {
+    if (RejectedJoins.count(JoinId) != 0) {
+      continue;
+    }
+    const CFGBlock *Join = Graph.getBlock(JoinId);
+    if (Join == nullptr || JoinId == Entry ||
+        Join->Origin == CFGBlockOrigin::Synthetic ||
+        Join->Terminator == TerminatorKind::Switch) {
+      continue;
+    }
+    auto GotoIt = GotoSourcesByTarget.find(JoinId);
+    if (GotoIt == GotoSourcesByTarget.end() || GotoIt->second.empty()) {
+      continue;
+    }
+
+    std::vector<BlockId> Preds = predecessorsOf(Graph, JoinId);
+    std::sort(Preds.begin(), Preds.end());
+    Preds.erase(std::unique(Preds.begin(), Preds.end()), Preds.end());
+    if (Preds.size() < 2 || Preds.size() > MaxJoinPreds) {
+      deoptReject("BoundedAcyclicJoinDuplication", "pred-count", JoinId);
+      continue;
+    }
+    if (std::find(Preds.begin(), Preds.end(), JoinId) != Preds.end() ||
+        !isJoinDuplicationSafe(Graph, JoinId, SccInfo, DomInfo)) {
+      deoptReject("BoundedAcyclicJoinDuplication", "unsafe-join-loop", JoinId);
+      continue;
+    }
+    bool HasMissingPred = false;
+    for (BlockId Pred : Preds) {
+      if (Graph.getBlock(Pred) == nullptr) {
+        HasMissingPred = true;
+        break;
+      }
+    }
+    if (HasMissingPred) {
+      deoptReject("BoundedAcyclicJoinDuplication", "missing-pred", JoinId);
+      continue;
+    }
+
+    std::vector<BlockId> CopyPreds;
+    for (BlockId Pred : Preds) {
+      if (GotoIt->second.count(Pred) != 0) {
+        CopyPreds.push_back(Pred);
+      }
+    }
+    // If the goto source metadata names an enclosing block rather than the
+    // immediate CFG predecessor, CopyPreds can be empty; the all-preds fallback
+    // below still tries the candidate and the strict gate decides acceptance.
+
+    const CFGBlock *Body = Graph.getBodyBlock(JoinId);
+    if (Body == nullptr) {
+      Body = Join;
+    }
+    if (joinHasDephicationState(Graph, JoinId, Body)) {
+      deoptReject("BoundedAcyclicJoinDuplication", "dephication-join",
+                  JoinId);
+      continue;
+    }
+    const std::vector<PayloadRef> &Stmts =
+        !Body->Statements.empty() ? Body->Statements : Join->Statements;
+    const std::size_t StatementCount = Stmts.size();
+    if (StatementCount > MaxJoinStatements) {
+      deoptReject("BoundedAcyclicJoinDuplication", "statement-budget", JoinId);
+      continue;
+    }
+    const std::size_t CallCount = std::max(Join->CallCount, Body->CallCount);
+    if (CallCount > MaxJoinCalls) {
+      deoptReject("BoundedAcyclicJoinDuplication", "call-budget", JoinId);
+      continue;
+    }
+    std::size_t SideEffectStatements = 0;
+    std::size_t TodoStatements = 0;
+    for (PayloadRef Ref : Stmts) {
+      if (Graph.payloadHasSideEffect(Ref)) {
+        ++SideEffectStatements;
+      }
+      if (Graph.payloadHasTodo(Ref)) {
+        ++TodoStatements;
+      }
+    }
+    if (TodoStatements > 1) {
+      deoptReject("BoundedAcyclicJoinDuplication", "todo-payload", JoinId);
+      continue;
+    }
+    if (SideEffectStatements > 0 &&
+        StatementCount > MaxSideEffectJoinStatements) {
+      deoptReject("BoundedAcyclicJoinDuplication", "side-effect-budget",
+                  JoinId);
+      continue;
+    }
+    auto TryRedirectPreds =
+        [&](const std::vector<BlockId> &RedirectPreds) -> bool {
+      const std::size_t CopyCount = RedirectPreds.size();
+      if (CopyCount == 0) {
+        return false;
+      }
+      if (ClonedBlocks + CopyCount > MaxClonedBlocks ||
+          ClonedStatements + CopyCount * StatementCount >
+              MaxClonedStatements) {
+        deoptReject("BoundedAcyclicJoinDuplication", "function-budget",
+                    JoinId);
+        return false;
+      }
+
+      StructuredCFG Candidate = Graph;
+      for (BlockId Pred : RedirectPreds) {
+        StructuredCFG Snapshot = Candidate;
+        std::optional<DuplicatedRegion> CopyRegion =
+            Candidate.duplicateRegion({JoinId});
+        if (!CopyRegion.has_value() ||
+            !materializeDuplicatedRegion(Candidate, *CopyRegion, JoinId,
+                                         {Pred})) {
+          Candidate = std::move(Snapshot);
+          deoptReject("BoundedAcyclicJoinDuplication", "copy-failed", JoinId);
+          return false;
+        }
+        BlockId CopyHead = CopyRegion->copyOf(JoinId);
+        if (CopyHead == InvalidBlockId ||
+            !Candidate.redirectPredecessors(JoinId, CopyHead, {Pred})) {
+          Candidate = std::move(Snapshot);
+          deoptReject("BoundedAcyclicJoinDuplication", "redirect-failed",
+                      JoinId);
+          return false;
+        }
+      }
+      if (JoinId != Entry && Candidate.predecessorsOf(JoinId).empty()) {
+        if (!Candidate.removeBlock(JoinId)) {
+          deoptReject("BoundedAcyclicJoinDuplication",
+                      "remove-original-failed", JoinId);
+          return false;
+        }
+      }
+
+      StructuringEvaluator Evaluator;
+      StructuringEvaluation CandidateEvaluation =
+          Evaluator.evaluate(Candidate, *activeStructurer());
+      if (!CandidateEvaluation.Succeeded ||
+          CandidateEvaluation.Gotos.size() >= Current.Gotos.size()) {
+        return false;
+      }
+
+      Graph = std::move(Candidate);
+      ClonedBlocks += CopyCount;
+      ClonedStatements += CopyCount * StatementCount;
+      return true;
+    };
+
+    if (TryRedirectPreds(CopyPreds)) {
+      return true;
+    }
+    if (CopyPreds.size() != Preds.size() &&
+        TryRedirectPreds(Preds)) {
+      return true;
+    }
+    RejectedJoins.insert(JoinId);
+    deoptReject("BoundedAcyclicJoinDuplication", "no-goto-reduction", JoinId);
+  }
+  return false;
+}
+
 SAILRDeoptimizationPipelineOptions &
 defaultSAILRDeoptimizationPipelineOptions() {
   static SAILRDeoptimizationPipelineOptions Options;
@@ -4522,6 +5080,7 @@ StructuringOptimizationPipeline buildSAILRDeoptimizationPipeline(
   Pipeline.addPass(std::make_unique<ReturnDuplicatorLow>());
   Pipeline.addPass(std::make_unique<ReturnDeduplicator>());
   Pipeline.addPass(std::make_unique<CrossJumpReverter>());
+  Pipeline.addPass(std::make_unique<BoundedAcyclicJoinDuplication>());
   return Pipeline;
 }
 
