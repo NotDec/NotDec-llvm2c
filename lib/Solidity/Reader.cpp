@@ -3549,6 +3549,62 @@ Function makeIntrinsicFunction(llvm::StringRef Name) {
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "slot", "", false});
     Fn.Returns.push_back(Parameter{TypeRef{"uint256"}, "value", "", false});
     Asm.Body = "value := sload(slot)";
+  } else if (Name == "__evm_sload_bytes") {
+    Fn.Name = Name.str();
+    // Storage bytes/string getter: reads the length/data words from one slot.
+    Fn.StateMutability = "view";
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "slot", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"bytes"}, "out", "memory", false});
+    Asm.Body =
+        "let raw := sload(slot) "
+        "let isLong := and(raw, 1) "
+        "let len := shr(1, raw) "
+        "if iszero(isLong) { len := and(len, 0x7f) } "
+        "if eq(isLong, lt(len, 32)) { "
+        "mstore(0, shl(224, 0x4e487b71)) "
+        "mstore(4, 0x22) "
+        "revert(0, 0x24) "
+        "} "
+        "if gt(len, 0xffffffffffffffff) { "
+        "mstore(0, shl(224, 0x4e487b71)) "
+        "mstore(4, 0x41) "
+        "revert(0, 0x24) "
+        "} "
+        "out := mload(0x40) "
+        "if lt(out, 0x80) { out := 0x80 } "
+        "let padded := and(add(len, 31), not(31)) "
+        "let end := add(add(out, 32), padded) "
+        "if or(gt(end, 0xffffffffffffffff), lt(end, out)) { "
+        "mstore(0, shl(224, 0x4e487b71)) "
+        "mstore(4, 0x41) "
+        "revert(0, 0x24) "
+        "} "
+        "mstore(0x40, end) "
+        "mstore(out, len) "
+        "if iszero(isLong) { "
+        "if len { mstore(add(out, 32), and(raw, not(0xff))) } "
+        "} "
+        "if isLong { "
+        "mstore(0, slot) "
+        "let dataSlot := keccak256(0, 32) "
+        "for { let i := 0 } lt(i, len) { i := add(i, 32) } { "
+        "mstore(add(add(out, 32), i), sload(add(dataSlot, shr(5, i)))) "
+        "} "
+        "}";
+  } else if (Name == "__evm_sload_string") {
+    Fn.Name = Name.str();
+    Fn.StateMutability = "view";
+    Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "slot", "", false});
+    Fn.Returns.push_back(Parameter{TypeRef{"string"}, "out", "memory", false});
+    ExprPtr BytesCall = detail::makeExpr(CallExpr{
+        detail::makeExpr(IdentifierExpr{"__evm_sload_bytes"}),
+        {detail::makeExpr(IdentifierExpr{"slot"})},
+        {}});
+    ExprPtr StringCast = detail::makeExpr(CallExpr{
+        detail::makeExpr(TypeNameExpr{TypeRef{"string"}}),
+        {std::move(BytesCall)},
+        {}});
+    Body.Statements.push_back(Statement{ReturnStatement{std::move(StringCast)}});
   } else if (Name == "__evm_return") {
     Fn.Name = Name.str();
     Fn.Parameters.push_back(Parameter{TypeRef{"uint256"}, "offset", "", false});
@@ -8583,6 +8639,9 @@ Contract Reader::readContract(const llvm::Module &M,
   std::set<std::string> Intrinsics = BodyBuilder::usedIntrinsics();
   if (Intrinsics.count("__evm_decode_string") != 0) {
     Intrinsics.insert("__evm_decode_bytes");
+  }
+  if (Intrinsics.count("__evm_sload_string") != 0) {
+    Intrinsics.insert("__evm_sload_bytes");
   }
   for (const std::string &Intrinsic : Intrinsics) {
     Function Prelude = makeIntrinsicFunction(Intrinsic);

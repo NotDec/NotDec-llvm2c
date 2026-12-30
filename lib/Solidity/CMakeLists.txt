@@ -18,6 +18,7 @@ add_library(notdec-backend-solidity STATIC
     Body/BodySignatures.cpp
     Body/BodyRevert.cpp
     Body/BodyEvent.cpp
+    Body/BodyStorageBytesFold.cpp
 )
 
 target_link_libraries(notdec-backend-solidity

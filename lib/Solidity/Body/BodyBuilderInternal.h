@@ -439,6 +439,16 @@ std::optional<std::string> decodeConstSingleDynamicEventLiteral(
     std::vector<const llvm::StoreInst *> *UsedStores = nullptr);
 bool isPrintableUtf8EventString(llvm::StringRef Text);
 
+// Match the strict single-slot storage string/bytes getter shapes (solc
+// legacy 2-loop and via-ir 1-loop + outlined ABI helper) and fold them into a
+// clean `return __evm_sload_string(S);` / `return __evm_sload_bytes(S);` body
+// while preserving entry guard requires.  Returns nullopt when any part of the
+// function does not match the strictly verified shape.
+std::optional<Block> tryFoldStorageBytesReturn(
+    const llvm::Function &F,
+    const std::vector<std::string> *ReturnTypes,
+    bool IsPayable);
+
 } // namespace notdec::backend::solidity::detail
 
 #endif // NOTDEC_BACKENDS_SOLIDITY_BODY_BODYBUILDERINTERNAL_H

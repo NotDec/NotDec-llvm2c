@@ -2387,6 +2387,15 @@ Block readBody(const llvm::Function &F,
                             const EventParamTypeMap *EventParamTypes,
                             const HelperRenderMap *Helpers,
                             bool IsPayable) {
+  if (std::optional<Block> Folded =
+          tryFoldStorageBytesReturn(F, ReturnTypes, IsPayable)) {
+    if (const char *Env = std::getenv("NOTDEC_VERIFY_STRUCTURING_CFGKAT");
+        Env != nullptr && Env[0] != '\0' && std::string(Env) != "0") {
+      llvm::errs() << "[cfgkat-verify] SKIP fn=" << F.getName()
+                   << " reason=storage_bytes_fold\n";
+    }
+    return std::move(*Folded);
+  }
   // Decide up front which helper call results have to be cached in a local
   // variable, and reserve a stable name for each.  The C backend puts every
   // cache declaration at the beginning of the function and assigns at the
