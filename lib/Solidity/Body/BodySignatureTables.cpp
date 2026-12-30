@@ -1,5 +1,10 @@
 #include "BodyBuilderInternal.h"
 
+#include <cstring>
+
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/MemoryBuffer.h>
+
 namespace notdec::backend::solidity::detail {
 
 
@@ -417,6 +422,592 @@ std::optional<BodyBuilder::KnownEventSpec> lookupKnownEventTable(
   return std::nullopt;
 }
 
+namespace {
+
+constexpr std::size_t kExternalFactsSmallFileThreshold = 256 * 1024;
+constexpr std::size_t kNormalizedTopicHexSize = 64;
+constexpr std::size_t kCanonicalSortedKeySize = 66; // "0x" + 64 lower hex
+constexpr std::size_t kSortedProbeSamples = 128;
+constexpr std::size_t kMaxProbeLineBytes = 4096;
+
+// Normalize an event topic into the canonical 64-character uppercase hex key
+// used by both the small-file Map and large sorted-file paths.  An optional
+// leading "0x"/"0X" is stripped; empty, overlong (>64 hex chars) or non-hex
+// inputs are rejected by returning an empty string.
+std::string normalizeTopicHex(llvm::StringRef TopicHex) {
+  if (TopicHex.size() >= 2 && TopicHex[0] == '0' &&
+      (TopicHex[1] == 'x' || TopicHex[1] == 'X')) {
+    TopicHex = TopicHex.drop_front(2);
+  }
+  if (TopicHex.empty() || TopicHex.size() > kNormalizedTopicHexSize) {
+    return {};
+  }
+  std::string Normalized(kNormalizedTopicHexSize - TopicHex.size(), '0');
+  Normalized.reserve(kNormalizedTopicHexSize);
+  for (char C : TopicHex) {
+    if (C >= '0' && C <= '9') {
+      Normalized.push_back(C);
+    } else if (C >= 'a' && C <= 'f') {
+      Normalized.push_back(static_cast<char>(C - 'a' + 'A'));
+    } else if (C >= 'A' && C <= 'F') {
+      Normalized.push_back(C);
+    } else {
+      return {};
+    }
+  }
+  return Normalized;
+}
+
+bool isLowerHexDigit(char C) {
+  return (C >= '0' && C <= '9') || (C >= 'a' && C <= 'f');
+}
+
+bool isCanonicalSortedLine(llvm::StringRef Line, llvm::StringRef &Key) {
+  if (Line.size() < kCanonicalSortedKeySize + 1) {
+    return false;
+  }
+  if (Line[0] != '0' || Line[1] != 'x') {
+    return false;
+  }
+  for (std::size_t I = 2; I < kCanonicalSortedKeySize; ++I) {
+    if (!isLowerHexDigit(Line[I])) {
+      return false;
+    }
+  }
+  if (Line[kCanonicalSortedKeySize] != '\t') {
+    return false;
+  }
+  Key = Line.take_front(kCanonicalSortedKeySize);
+  return true;
+}
+
+std::size_t findNewlineFrom(llvm::StringRef Data, std::size_t From) {
+  if (From >= Data.size()) {
+    return llvm::StringRef::npos;
+  }
+  const void *Found =
+      std::memchr(Data.data() + From, '\n', Data.size() - From);
+  if (Found == nullptr) {
+    return llvm::StringRef::npos;
+  }
+  return static_cast<const char *>(Found) - Data.data();
+}
+
+std::size_t findNewlineBounded(llvm::StringRef Data, std::size_t From,
+                               std::size_t Limit) {
+  if (From >= Data.size() || Limit == 0) {
+    return llvm::StringRef::npos;
+  }
+  const std::size_t Span = std::min(Limit, Data.size() - From);
+  const void *Found = std::memchr(Data.data() + From, '\n', Span);
+  if (Found == nullptr) {
+    return llvm::StringRef::npos;
+  }
+  return static_cast<const char *>(Found) - Data.data();
+}
+
+std::size_t findLastNewlineBefore(llvm::StringRef Data, std::size_t End) {
+  for (std::size_t I = End; I > 0; --I) {
+    if (Data[I - 1] == '\n') {
+      return I - 1;
+    }
+  }
+  return llvm::StringRef::npos;
+}
+
+llvm::StringRef lineAt(llvm::StringRef Data, std::size_t Start,
+                       std::size_t &LineEnd, std::size_t &Next) {
+  std::size_t NL = findNewlineFrom(Data, Start);
+  if (NL == llvm::StringRef::npos) {
+    LineEnd = Data.size();
+    Next = Data.size();
+  } else {
+    LineEnd = NL;
+    Next = NL + 1;
+  }
+  return Data.slice(Start, LineEnd);
+}
+
+std::string extractSignatureValue(llvm::StringRef Line) {
+  llvm::StringRef Value = Line.drop_front(kCanonicalSortedKeySize + 1);
+  while (!Value.empty() && (Value.back() == '\r' || Value.back() == '\n' ||
+                            Value.back() == ' ')) {
+    Value = Value.drop_back();
+  }
+  return Value.str();
+}
+
+bool probeCanonicalSortedFile(llvm::StringRef Data) {
+  if (Data.empty()) {
+    return false;
+  }
+  // Large (>256 KiB) files are mmap-backed and use binary search only when
+  // they satisfy the canonical sorted contract: every line is
+  // "0x<64 lowercase hex>\t<signature>" in nondecreasing key order, with each
+  // line bounded to <4 KiB.  The probe samples the first/last lines and 128
+  // bounded offsets; any detected anomaly falls back to the full Map parser.
+  // Sampling is only an optimization: at runtime binary search validates every
+  // visited/neighbouring/scanned line and returns NeedFallback on any
+  // canonical-form or ordering violation, atomically downgrading the file to
+  // the full Map parser, so probe false negatives/positives never affect
+  // lookup correctness.
+  std::size_t FirstEnd = findNewlineBounded(Data, 0, kMaxProbeLineBytes);
+  if (FirstEnd == llvm::StringRef::npos) {
+    // Single-line file: accept only a bounded, canonical line.
+    if (Data.size() >= kMaxProbeLineBytes) {
+      return false;
+    }
+    llvm::StringRef FirstKey;
+    if (!isCanonicalSortedLine(Data, FirstKey)) {
+      return false;
+    }
+    return true;
+  }
+  llvm::StringRef FirstKey;
+  if (!isCanonicalSortedLine(Data.slice(0, FirstEnd), FirstKey)) {
+    return false;
+  }
+
+  std::size_t LastEnd = Data.size();
+  if (Data.back() == '\n') {
+    if (LastEnd <= 1) {
+      return false;
+    }
+    --LastEnd;
+  }
+  if (LastEnd == 0) {
+    return false;
+  }
+  std::size_t LastPrevNL = llvm::StringRef::npos;
+  const std::size_t LastSearchBegin =
+      LastEnd > kMaxProbeLineBytes ? LastEnd - kMaxProbeLineBytes : 0;
+  for (std::size_t I = LastEnd; I > LastSearchBegin; --I) {
+    if (Data[I - 1] == '\n') {
+      LastPrevNL = I - 1;
+      break;
+    }
+  }
+  if (LastPrevNL == llvm::StringRef::npos && LastSearchBegin > 0) {
+    return false;
+  }
+  std::size_t LastStart =
+      (LastPrevNL == llvm::StringRef::npos) ? 0 : LastPrevNL + 1;
+  llvm::StringRef LastKey;
+  if (!isCanonicalSortedLine(Data.slice(LastStart, LastEnd), LastKey)) {
+    return false;
+  }
+  if (FirstKey > LastKey) {
+    return false;
+  }
+
+  llvm::StringRef PrevKey = FirstKey;
+  const std::size_t Size = Data.size();
+  for (std::size_t I = 0; I < kSortedProbeSamples; ++I) {
+    std::size_t Offset =
+        (Size / kSortedProbeSamples) * I +
+        ((Size % kSortedProbeSamples) * I) / kSortedProbeSamples;
+    std::size_t Start = 0;
+    if (Offset > 0) {
+      std::size_t NL = findNewlineBounded(Data, Offset, kMaxProbeLineBytes);
+      if (NL == llvm::StringRef::npos) {
+        if (Size - Offset > kMaxProbeLineBytes) {
+          return false;
+        }
+        continue;
+      }
+      if (NL + 1 >= Size) {
+        continue;
+      }
+      Start = NL + 1;
+    }
+    if (Start >= Size) {
+      continue;
+    }
+    std::size_t LineEnd = findNewlineBounded(Data, Start, kMaxProbeLineBytes);
+    if (LineEnd == llvm::StringRef::npos) {
+      if (Size - Start > kMaxProbeLineBytes) {
+        return false;
+      }
+      LineEnd = Size;
+    }
+    llvm::StringRef Line = Data.slice(Start, LineEnd);
+    llvm::StringRef Key;
+    if (!isCanonicalSortedLine(Line, Key)) {
+      return false;
+    }
+    if (PrevKey > Key) {
+      return false;
+    }
+    PrevKey = Key;
+  }
+  if (PrevKey > LastKey) {
+    return false;
+  }
+  return true;
+}
+
+void loadSignaturesMap(llvm::StringRef Data,
+                       std::unordered_map<std::string, std::string> &Map) {
+  std::size_t Pos = 0;
+  while (Pos < Data.size()) {
+    std::size_t LineEnd = findNewlineFrom(Data, Pos);
+    bool HasNewline = LineEnd != llvm::StringRef::npos;
+    if (!HasNewline) {
+      LineEnd = Data.size();
+    }
+    llvm::StringRef Line = Data.slice(Pos, LineEnd);
+    std::size_t Tab = Line.find('\t');
+    if (Tab != llvm::StringRef::npos) {
+      std::string NormalizedKey = normalizeTopicHex(Line.take_front(Tab));
+      if (!NormalizedKey.empty()) {
+        std::string EntrySig = Line.drop_front(Tab + 1).str();
+        while (!EntrySig.empty() &&
+               (EntrySig.back() == '\r' || EntrySig.back() == '\n' ||
+                EntrySig.back() == ' ')) {
+          EntrySig.pop_back();
+        }
+        // First line wins per topic within a file, matching unordered_map
+        // emplace across files in priority order.
+        Map.emplace(std::move(NormalizedKey), std::move(EntrySig));
+      }
+    }
+    if (!HasNewline) {
+      break;
+    }
+    Pos = LineEnd + 1;
+  }
+}
+
+std::string makeSortedLookupTarget(llvm::StringRef NormalizedTopicHex) {
+  std::string Target(kCanonicalSortedKeySize, '0');
+  Target[0] = '0';
+  Target[1] = 'x';
+  if (NormalizedTopicHex.size() != kNormalizedTopicHexSize) {
+    return {};
+  }
+  for (std::size_t I = 0; I < kNormalizedTopicHexSize; ++I) {
+    char C = NormalizedTopicHex[I];
+    if (C >= 'A' && C <= 'F') {
+      C = static_cast<char>(C - 'A' + 'a');
+    }
+    Target[2 + I] = C;
+  }
+  return Target;
+}
+
+enum class SortedLookupKind { Found, NotFound, NeedFallback };
+
+struct SortedLookupResult {
+  SortedLookupKind Kind = SortedLookupKind::NotFound;
+  std::string Value;
+};
+
+SortedLookupResult findFirstDuplicate(
+    llvm::StringRef Data, std::size_t LineStart, std::size_t LineEnd,
+    llvm::StringRef TargetKey, const std::string &LowerKey, bool HasLower,
+    const std::string &UpperKey, bool HasUpper) {
+  (void)LineEnd;
+  std::size_t CurStart = LineStart;
+  std::string Value;
+  {
+    std::size_t StartEnd = 0;
+    std::size_t Next = 0;
+    llvm::StringRef Line = lineAt(Data, CurStart, StartEnd, Next);
+    Value = extractSignatureValue(Line);
+  }
+  while (CurStart > 0) {
+    if (Data[CurStart - 1] != '\n') {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    std::size_t PrevEnd = CurStart - 1;
+    std::size_t PrevNL = findLastNewlineBefore(Data, PrevEnd);
+    std::size_t PrevStart =
+        (PrevNL == llvm::StringRef::npos) ? 0 : PrevNL + 1;
+    llvm::StringRef PrevLine = Data.slice(PrevStart, PrevEnd);
+    llvm::StringRef PrevKey;
+    if (!isCanonicalSortedLine(PrevLine, PrevKey)) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    if (PrevKey > TargetKey) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    if (HasLower && PrevKey < LowerKey) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    if (HasUpper && PrevKey > UpperKey) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    if (PrevKey < TargetKey) {
+      break;
+    }
+    Value = extractSignatureValue(PrevLine);
+    CurStart = PrevStart;
+  }
+  return {SortedLookupKind::Found, std::move(Value)};
+}
+
+SortedLookupResult linearScanSortedRange(
+    llvm::StringRef Data, std::size_t Lo, std::size_t Hi,
+    llvm::StringRef TargetKey, const std::string &LowerKey, bool HasLower,
+    const std::string &UpperKey, bool HasUpper) {
+  std::size_t Start = Lo;
+  std::string PrevScannedKey;
+  bool HasPrevScanned = false;
+  while (Start < Hi) {
+    if (Start >= Data.size()) {
+      break;
+    }
+    std::size_t LineEnd = 0;
+    std::size_t Next = 0;
+    llvm::StringRef Line = lineAt(Data, Start, LineEnd, Next);
+    llvm::StringRef Key;
+    if (!isCanonicalSortedLine(Line, Key)) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    if (HasLower && Key < LowerKey) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    if (HasUpper && Key > UpperKey) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    if (HasPrevScanned && Key < PrevScannedKey) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    PrevScannedKey = Key.str();
+    HasPrevScanned = true;
+    if (Key == TargetKey) {
+      return findFirstDuplicate(Data, Start, LineEnd, TargetKey, LowerKey,
+                                HasLower, UpperKey, HasUpper);
+    }
+    if (Next <= Start) {
+      break;
+    }
+    Start = Next;
+  }
+  return {SortedLookupKind::NotFound, {}};
+}
+
+SortedLookupResult binarySearchSortedFile(llvm::StringRef Data,
+                                          llvm::StringRef TargetKey) {
+  if (TargetKey.empty()) {
+    return {SortedLookupKind::NotFound, {}};
+  }
+  std::size_t Lo = 0;
+  std::size_t Hi = Data.size();
+  std::string LowerKey;
+  std::string UpperKey;
+  bool HasLower = false;
+  bool HasUpper = false;
+  while (Lo < Hi) {
+    std::size_t Mid = Lo + (Hi - Lo) / 2;
+    std::size_t Aligned = 0;
+    if (Mid > 0) {
+      std::size_t NL = findNewlineFrom(Data, Mid);
+      Aligned = (NL == llvm::StringRef::npos) ? Data.size() : NL + 1;
+    }
+    if (Aligned >= Hi) {
+      return linearScanSortedRange(Data, Lo, Hi, TargetKey, LowerKey,
+                                   HasLower, UpperKey, HasUpper);
+    }
+    std::size_t LineEnd = 0;
+    std::size_t Next = 0;
+    llvm::StringRef Line = lineAt(Data, Aligned, LineEnd, Next);
+    llvm::StringRef Key;
+    if (!isCanonicalSortedLine(Line, Key)) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    if (HasLower && Key < LowerKey) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    if (HasUpper && Key > UpperKey) {
+      return {SortedLookupKind::NeedFallback, {}};
+    }
+    int Cmp = Key.compare(TargetKey);
+    if (Cmp == 0) {
+      return findFirstDuplicate(Data, Aligned, LineEnd, TargetKey, LowerKey,
+                                HasLower, UpperKey, HasUpper);
+    }
+    if (Cmp < 0) {
+      if (Next <= Aligned) {
+        break;
+      }
+      LowerKey = Key.str();
+      HasLower = true;
+      Lo = Next;
+    } else {
+      UpperKey = Key.str();
+      HasUpper = true;
+      Hi = Aligned;
+    }
+  }
+  return {SortedLookupKind::NotFound, {}};
+}
+
+} // namespace
+
+struct ExternalEventSignatureFile {
+  std::string Path;
+  std::unique_ptr<llvm::MemoryBuffer> Buffer;
+  bool SortedBinarySearch = false;
+  bool MapLoaded = false;
+  std::unordered_map<std::string, std::string> Map;
+};
+
+struct PathStatFingerprint {
+  bool Exists = false;
+  llvm::sys::fs::UniqueID UniqueID{0, 0};
+  std::uint64_t Size = 0;
+  llvm::sys::TimePoint<> LastModificationTime{};
+
+  bool operator==(const PathStatFingerprint &Other) const {
+    return Exists == Other.Exists && UniqueID == Other.UniqueID &&
+           Size == Other.Size &&
+           LastModificationTime == Other.LastModificationTime;
+  }
+};
+
+PathStatFingerprint statPathFingerprint(const std::string &Path) {
+  PathStatFingerprint Fingerprint;
+  llvm::sys::fs::file_status Status;
+  std::error_code EC = llvm::sys::fs::status(Path, Status);
+  if (EC || Status.type() == llvm::sys::fs::file_type::status_error ||
+      Status.type() == llvm::sys::fs::file_type::file_not_found) {
+    return Fingerprint;
+  }
+  Fingerprint.Exists = true;
+  Fingerprint.UniqueID = Status.getUniqueID();
+  Fingerprint.Size = Status.getSize();
+  Fingerprint.LastModificationTime = Status.getLastModificationTime();
+  return Fingerprint;
+}
+
+std::optional<std::string> lookupExternalEventSignatureValue(
+    const std::vector<std::string> &ResolvedPaths, const std::string &TopicHex) {
+  const std::string NormalizedTopicHex = normalizeTopicHex(TopicHex);
+  if (NormalizedTopicHex.empty()) {
+    return std::nullopt;
+  }
+
+  struct ExternalEventSignaturesCache {
+    std::mutex Mutex;
+    std::vector<std::string> Paths;
+    std::vector<PathStatFingerprint> Fingerprints;
+    std::vector<std::shared_ptr<ExternalEventSignatureFile>> Files;
+  };
+  static ExternalEventSignaturesCache Cache;
+
+  auto BuildFile =
+      [](const std::string &Path) -> std::shared_ptr<ExternalEventSignatureFile> {
+    llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> BufferOrError =
+        llvm::MemoryBuffer::getFile(Path, /*IsText=*/false,
+                                    /*RequiresNullTerminator=*/false);
+    if (!BufferOrError || !*BufferOrError) {
+      return nullptr;
+    }
+    auto File = std::make_shared<ExternalEventSignatureFile>();
+    File->Path = Path;
+    File->Buffer = std::move(*BufferOrError);
+    llvm::StringRef Data = File->Buffer->getBuffer();
+    if (Data.size() <= kExternalFactsSmallFileThreshold) {
+      loadSignaturesMap(Data, File->Map);
+      File->MapLoaded = true;
+      File->SortedBinarySearch = false;
+    } else if (probeCanonicalSortedFile(Data)) {
+      File->SortedBinarySearch = true;
+      File->MapLoaded = false;
+    } else {
+      loadSignaturesMap(Data, File->Map);
+      File->MapLoaded = true;
+      File->SortedBinarySearch = false;
+    }
+    return File;
+  };
+
+  std::vector<PathStatFingerprint> CurrentFingerprints;
+  CurrentFingerprints.reserve(ResolvedPaths.size());
+  for (const std::string &Path : ResolvedPaths) {
+    CurrentFingerprints.push_back(statPathFingerprint(Path));
+  }
+
+  std::vector<std::shared_ptr<ExternalEventSignatureFile>> Files;
+  bool PathsMatch = false;
+  {
+    std::lock_guard<std::mutex> Lock(Cache.Mutex);
+    PathsMatch = (Cache.Paths == ResolvedPaths &&
+                  Cache.Fingerprints == CurrentFingerprints);
+    if (PathsMatch) {
+      Files = Cache.Files;
+    }
+  }
+  if (!PathsMatch) {
+    std::vector<std::shared_ptr<ExternalEventSignatureFile>> Loaded;
+    Loaded.reserve(ResolvedPaths.size());
+    for (const std::string &Path : ResolvedPaths) {
+      if (auto File = BuildFile(Path)) {
+        Loaded.push_back(std::move(File));
+      }
+    }
+    {
+      std::lock_guard<std::mutex> Lock(Cache.Mutex);
+      if (Cache.Paths != ResolvedPaths ||
+          Cache.Fingerprints != CurrentFingerprints) {
+        Cache.Paths = ResolvedPaths;
+        Cache.Fingerprints = CurrentFingerprints;
+        Cache.Files = std::move(Loaded);
+      }
+      Files = Cache.Files;
+    }
+  }
+
+  std::string SortedTarget;
+  bool SortedTargetReady = false;
+  for (const std::shared_ptr<ExternalEventSignatureFile> &File : Files) {
+    bool UseSorted = false;
+    {
+      std::lock_guard<std::mutex> Lock(Cache.Mutex);
+      UseSorted = File->SortedBinarySearch;
+      if (!UseSorted) {
+        auto It = File->Map.find(NormalizedTopicHex);
+        if (It != File->Map.end()) {
+          return It->second;
+        }
+        continue;
+      }
+    }
+    if (!SortedTargetReady) {
+      SortedTarget = makeSortedLookupTarget(NormalizedTopicHex);
+      SortedTargetReady = true;
+    }
+    if (SortedTarget.empty()) {
+      // TopicHex longer than 64 chars cannot match any 64-hex fact key.
+      continue;
+    }
+    SortedLookupResult Result =
+        binarySearchSortedFile(File->Buffer->getBuffer(), SortedTarget);
+    if (Result.Kind == SortedLookupKind::Found) {
+      return std::move(Result.Value);
+    }
+    if (Result.Kind == SortedLookupKind::NotFound) {
+      continue;
+    }
+    // NeedFallback: parse this file into a full map without holding the cache
+    // lock for the heavy work, then atomically downgrade this file and retry.
+    std::unordered_map<std::string, std::string> LoadedMap;
+    loadSignaturesMap(File->Buffer->getBuffer(), LoadedMap);
+    std::lock_guard<std::mutex> Lock(Cache.Mutex);
+    if (!File->MapLoaded) {
+      File->Map = std::move(LoadedMap);
+      File->MapLoaded = true;
+    }
+    File->SortedBinarySearch = false;
+    auto It = File->Map.find(NormalizedTopicHex);
+    if (It != File->Map.end()) {
+      return It->second;
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<BodyBuilder::KnownEventSpec> lookupExternalEventSignature(
     const std::string &TopicHex, unsigned IndexedCount,
     std::optional<unsigned> ConstDataWords) {
@@ -425,75 +1016,13 @@ std::optional<BodyBuilder::KnownEventSpec> lookupExternalEventSignature(
   // NOTDEC_EVENT_SIGNATURES (colon-separated list with explicit OFF
   // semantics) or auto-detected relative to the executable.  Earlier paths
   // override later paths (Extra before Base).  Cached per resolved path list
-  // with a mutex.
-  struct ExternalEventSignaturesCache {
-    std::mutex Mutex;
-    std::vector<std::string> Paths;
-    std::unordered_map<std::string, std::string> Signatures;
-  };
-  static ExternalEventSignaturesCache Cache;
+  // and per-path stat fingerprints (existence/UniqueID/size/mtime) with a
+  // mutex; cache is rebuilt when the path list or any file fingerprint changes.
   std::vector<std::string> ResolvedPaths = resolveEventSignaturesPaths();
-  std::string Sig;
-  bool Found = false;
-  bool PathsMatch = false;
-  {
-    std::lock_guard<std::mutex> Lock(Cache.Mutex);
-    PathsMatch = (Cache.Paths == ResolvedPaths);
-    if (PathsMatch) {
-      auto It = Cache.Signatures.find(TopicHex);
-      if (It != Cache.Signatures.end()) {
-        Sig = It->second;
-        Found = true;
-      }
-    }
-  }
-  if (!PathsMatch) {
-    std::unordered_map<std::string, std::string> Loaded;
-    for (const std::string &Path : ResolvedPaths) {
-      std::ifstream In(Path);
-      if (!In) {
-        continue;
-      }
-      std::string Line;
-      while (std::getline(In, Line)) {
-        std::size_t Tab = Line.find('\t');
-        if (Tab == std::string::npos) {
-          continue;
-        }
-        std::string Key = Line.substr(0, Tab);
-        if (Key.size() >= 2 && Key[0] == '0' &&
-            (Key[1] == 'x' || Key[1] == 'X')) {
-          Key = Key.substr(2);
-        }
-        if (Key.size() > 64) {
-          continue;
-        }
-        std::string Padded(64 - Key.size(), '0');
-        for (char C : Key) {
-          Padded.push_back(static_cast<char>(
-              std::toupper(static_cast<unsigned char>(C))));
-        }
-        std::string EntrySig = Line.substr(Tab + 1);
-        while (!EntrySig.empty() &&
-               (EntrySig.back() == '\r' || EntrySig.back() == '\n' ||
-                EntrySig.back() == ' ')) {
-          EntrySig.pop_back();
-        }
-        // First file in priority order wins per topic.
-        Loaded.emplace(std::move(Padded), std::move(EntrySig));
-      }
-    }
-    std::lock_guard<std::mutex> Lock(Cache.Mutex);
-    Cache.Signatures = std::move(Loaded);
-    Cache.Paths = ResolvedPaths;
-    auto It = Cache.Signatures.find(TopicHex);
-    if (It != Cache.Signatures.end()) {
-      Sig = It->second;
-      Found = true;
-    }
-  }
-  if (Found) {
-    llvm::StringRef SigRef(Sig);
+  std::optional<std::string> Sig =
+      lookupExternalEventSignatureValue(ResolvedPaths, TopicHex);
+  if (Sig.has_value()) {
+    llvm::StringRef SigRef(*Sig);
     std::size_t LParen = SigRef.find('(');
     if (LParen != llvm::StringRef::npos && SigRef.ends_with(")")) {
       llvm::StringRef EvName = SigRef.take_front(LParen);

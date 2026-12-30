@@ -394,6 +394,11 @@ std::optional<std::string>
 getStringMetadata(const llvm::Instruction &I,
                                llvm::StringRef Kind);
 std::vector<std::string> resolveEventSignaturesPaths();
+// Query an explicit priority-ordered list of external .facts files and return
+// the raw signature value (e.g. "Name(type1,type2)") before parsing.
+std::optional<std::string> lookupExternalEventSignatureValue(
+    const std::vector<std::string> &ResolvedPaths,
+    const std::string &TopicHex);
 bool isFixedScalarAbiType(llvm::StringRef Type);
 bool isDynamicAbiType(llvm::StringRef Type);
 bool isSupportedDynamicEventAbiType(llvm::StringRef Type);

@@ -257,3 +257,19 @@ add_test(NAME s16-lowering-regressions
 
 add_subdirectory(sysy)
 add_subdirectory(structuring)
+
+add_executable(solidity-event-table-test
+  solidity_event_table_test.cpp
+)
+target_include_directories(solidity-event-table-test
+  PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR}/../lib/Solidity/Body
+)
+target_link_libraries(solidity-event-table-test
+  PRIVATE
+  notdec-backend-c
+  notdec-backend-solidity
+)
+add_test(NAME solidity-event-table-test
+  COMMAND solidity-event-table-test
+)
