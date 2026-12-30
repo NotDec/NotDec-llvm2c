@@ -412,7 +412,7 @@ void DeclPrinter::printDeclComments(Decl *D) {
   if (CT) {
     std::string Comment = CT->getComment(D);
     if (!Comment.empty()) {
-      Out << " /* " << Comment << " */ ";
+      Out << " /* " << Comment << " */";
     }
   }
 }

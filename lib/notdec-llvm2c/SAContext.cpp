@@ -365,6 +365,40 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
     return NewDecl;
   };
 
+  // Scalar 16/32/64-bit llvm.bswap lowers to the Clang/GCC builtin
+  // __builtin_bswap{16,32,64}.  The FunctionDecl is synthetic and is
+  // intentionally not added to TUD so no redundant extern llvm_bswap_*
+  // declaration is printed.  Other widths (e.g. i128) and vector forms fall
+  // through to the generic intrinsic declaration path below.
+  QualType BswapIntTy;
+  const char *BswapBuiltinName = nullptr;
+  if (F.getIntrinsicID() == llvm::Intrinsic::bswap && F.arg_size() == 1) {
+    auto *RetIntTy = llvm::dyn_cast<llvm::IntegerType>(F.getReturnType());
+    if (RetIntTy != nullptr &&
+        F.getArg(0)->getType() == F.getReturnType()) {
+      switch (RetIntTy->getBitWidth()) {
+      case 16:
+        BswapBuiltinName = "__builtin_bswap16";
+        break;
+      case 32:
+        BswapBuiltinName = "__builtin_bswap32";
+        break;
+      case 64:
+        BswapBuiltinName = "__builtin_bswap64";
+        break;
+      default:
+        break;
+      }
+      if (BswapBuiltinName != nullptr) {
+        BswapIntTy = getASTContext().getIntTypeForBitwidth(
+            RetIntTy->getBitWidth(), /*Signed=*/false);
+        if (BswapIntTy.isNull()) {
+          BswapBuiltinName = nullptr;
+        }
+      }
+    }
+  }
+
   if (F.getIntrinsicID() == llvm::Intrinsic::memset) {
     // void * memset ( void * ptr, int value, size_t num );
     FD = resolveMemDecl("memset", llvm::Intrinsic::memset);
@@ -417,6 +451,14 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
     FD = clang::FunctionDecl::Create(
         getASTContext(), TUD, clang::SourceLocation(), clang::SourceLocation(),
         II, FnTy, nullptr, clang::SC_Extern);
+  } else if (BswapBuiltinName != nullptr) {
+    // Lower llvm.bswap directly to the Clang/GCC builtin
+    // __builtin_bswap{16,32,64}.  The FunctionDecl is synthetic and
+    // intentionally not added to TUD so no redundant external declaration is
+    // printed.
+    const char *Names[] = {"value"};
+    QualType ParamTys[1] = {BswapIntTy};
+    FD = createFunctionDecl(TUD, BswapBuiltinName, Names, ParamTys, BswapIntTy);
   } else if (F.getIntrinsicID() == llvm::Intrinsic::abs) {
     if (auto F1 = AM->getFuncDeclaration("abs")) {
       return F1;

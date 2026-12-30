@@ -18,6 +18,39 @@
 
 namespace notdec::llvm2c {
 
+namespace {
+
+const clang::Expr *stripParensAndImplicitCasts(const clang::Expr *E) {
+  while (E != nullptr) {
+    if (const auto *PE = llvm::dyn_cast<clang::ParenExpr>(E)) {
+      E = PE->getSubExpr();
+      continue;
+    }
+    if (const auto *ICE = llvm::dyn_cast<clang::ImplicitCastExpr>(E)) {
+      E = ICE->getSubExpr();
+      continue;
+    }
+    break;
+  }
+  return E;
+}
+
+// Match a C-style pointer cast of a zero integer literal, e.g.
+// `(struct S *)0L` or `(void *)0L`.  Used only to simplify pointer ==/!=
+// null comparisons at print time.
+bool isNullPointerLiteralCast(const clang::Expr *E) {
+  E = stripParensAndImplicitCasts(E);
+  const auto *Cast = llvm::dyn_cast_or_null<clang::CStyleCastExpr>(E);
+  if (Cast == nullptr || !Cast->getType()->isPointerType()) {
+    return false;
+  }
+  const clang::Expr *Inner = stripParensAndImplicitCasts(Cast->getSubExpr());
+  const auto *Literal = llvm::dyn_cast_or_null<clang::IntegerLiteral>(Inner);
+  return Literal != nullptr && Literal->getValue().isZero();
+}
+
+} // namespace
+
 //===----------------------------------------------------------------------===//
 //  Stmt printing methods.
 //===----------------------------------------------------------------------===//
@@ -2063,8 +2096,29 @@ void StmtPrinter::VisitImplicitCastExpr(ImplicitCastExpr *Node) {
 }
 
 void StmtPrinter::VisitBinaryOperator(BinaryOperator *Node) {
+  const clang::BinaryOperatorKind Op = Node->getOpcode();
+  if (Op == clang::BO_EQ || Op == clang::BO_NE) {
+    clang::Expr *LHS = Node->getLHS();
+    clang::Expr *RHS = Node->getRHS();
+    const bool LHSIsNullCast = isNullPointerLiteralCast(LHS);
+    const bool RHSIsNullCast = isNullPointerLiteralCast(RHS);
+    const bool LHSIsNonNullPointer =
+        !LHSIsNullCast && LHS->getType()->isPointerType();
+    const bool RHSIsNonNullPointer =
+        !RHSIsNullCast && RHS->getType()->isPointerType();
+    if (LHSIsNonNullPointer && RHSIsNullCast) {
+      PrintExpr(LHS);
+      OS << " " << BinaryOperator::getOpcodeStr(Op) << " 0";
+      return;
+    }
+    if (RHSIsNonNullPointer && LHSIsNullCast) {
+      OS << "0 " << BinaryOperator::getOpcodeStr(Op) << " ";
+      PrintExpr(RHS);
+      return;
+    }
+  }
   PrintExpr(Node->getLHS());
-  OS << " " << BinaryOperator::getOpcodeStr(Node->getOpcode()) << " ";
+  OS << " " << BinaryOperator::getOpcodeStr(Op) << " ";
   PrintExpr(Node->getRHS());
 }
 

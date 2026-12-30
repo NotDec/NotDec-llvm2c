@@ -250,6 +250,27 @@ add_test(NAME s18-c1-6b-trap-and-paren
           --clang "${NOTDEC_TEST_LOCAL_CLANG}"
 )
 
+add_test(NAME s19-c1-2-bswap-and-readability
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/s19_c1_2_bswap_and_readability_test.py
+          --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
+          --notdec $<TARGET_FILE:notdec>
+          --clang "${NOTDEC_TEST_LOCAL_CLANG}"
+)
+
+add_executable(s19-c1-2-readability-test
+  s19_c1_2_readability_test.cpp
+)
+target_link_libraries(s19-c1-2-readability-test
+  PRIVATE
+  notdec-backend-c
+)
+target_compile_definitions(s19-c1-2-readability-test PRIVATE
+  NOTDEC_TEST_CLANG_PATH="${NOTDEC_TEST_LOCAL_CLANG}"
+)
+add_test(NAME s19-c1-2-readability
+  COMMAND s19-c1-2-readability-test
+)
+
 add_test(NAME s16-lowering-regressions
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/s16_lowering_regressions.py
           --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
