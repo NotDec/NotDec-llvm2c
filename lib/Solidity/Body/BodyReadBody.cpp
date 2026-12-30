@@ -1,5 +1,6 @@
 #include "BodyBuilderInternal.h"
 #include "notdec-backends/Structuring/CFGKATVerifier.h"
+#include "notdec-backends/Structuring/SAILRStructurer.h"
 
 #include <llvm/ADT/DenseMap.h>
 #include <functional>
@@ -3916,8 +3917,20 @@ Block readBody(const llvm::Function &F,
   if (VerifyStructuring) {
     PreCfg.emplace(Cfg);
   }
-  std::unique_ptr<structuring::Structurer> Structurer =
-      structuring::createStructurer(StructurerName);
+  const std::string_view CanonicalStructurerName =
+      structuring::canonicalStructurerName(StructurerName);
+  std::unique_ptr<structuring::Structurer> Structurer = [&]() {
+    if (CanonicalStructurerName == "sailr") {
+      structuring::SAILRDeoptimizationPipelineOptions DeoptOptions =
+          structuring::defaultSAILRDeoptimizationPipelineOptions();
+      DeoptOptions.BoundedJoinMaxPreds = 3;
+      return std::unique_ptr<structuring::Structurer>(
+          std::make_unique<structuring::SAILRStructurer>(
+              /*ImprovePhoenix=*/true, /*PostDomMaxEdges=*/10,
+              /*PostDomMaxGraphSize=*/50, DeoptOptions));
+    }
+    return structuring::createStructurer(StructurerName);
+  }();
   std::optional<structuring::StructuredCFG> PostCfg;
   StructuredTree Tree = [&]() {
     if (VerifyStructuring) {

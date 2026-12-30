@@ -112,8 +112,12 @@ std::string_view resolveStructurerName(std::string_view Name) {
   return resolveAlias(Name, CLIStructurerAliases);
 }
 
+std::string_view canonicalStructurerName(std::string_view Name) {
+  return resolveAlias(Name, StructurerAliases);
+}
+
 std::unique_ptr<Structurer> createStructurer(std::string_view Name) {
-  std::string_view CanonicalName = resolveAlias(Name, StructurerAliases);
+  std::string_view CanonicalName = canonicalStructurerName(Name);
   if (CanonicalName.empty()) {
     return nullptr;
   }

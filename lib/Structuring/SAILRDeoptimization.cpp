@@ -4991,6 +4991,25 @@ bool BoundedAcyclicJoinDuplication::runOnGraph(
       if (CopyCount == 0) {
         return false;
       }
+      std::set<BlockId> RedirectSet(RedirectPreds.begin(),
+                                    RedirectPreds.end());
+      bool OriginalJoinHasRemainingPred = false;
+      for (BlockId Pred : Graph.predecessorsOf(JoinId)) {
+        if (RedirectSet.count(Pred) == 0) {
+          OriginalJoinHasRemainingPred = true;
+          break;
+        }
+      }
+      const bool RemovesOriginalJoin =
+          JoinId != Entry && !OriginalJoinHasRemainingPred;
+      const std::size_t ExpectedOutputBlocks =
+          Graph.blocks().size() + CopyCount -
+          (RemovesOriginalJoin ? std::size_t{1} : std::size_t{0});
+      if (ExpectedOutputBlocks > MaxFunctionBlocks) {
+        deoptReject("BoundedAcyclicJoinDuplication", "function-block-budget",
+                    JoinId);
+        return false;
+      }
       if (ClonedBlocks + CopyCount > MaxClonedBlocks ||
           ClonedStatements + CopyCount * StatementCount >
               MaxClonedStatements) {
@@ -5080,7 +5099,9 @@ StructuringOptimizationPipeline buildSAILRDeoptimizationPipeline(
   Pipeline.addPass(std::make_unique<ReturnDuplicatorLow>());
   Pipeline.addPass(std::make_unique<ReturnDeduplicator>());
   Pipeline.addPass(std::make_unique<CrossJumpReverter>());
-  Pipeline.addPass(std::make_unique<BoundedAcyclicJoinDuplication>());
+  Pipeline.addPass(std::make_unique<BoundedAcyclicJoinDuplication>(
+      BoundedAcyclicJoinDuplication::defaultOptions(),
+      /*MaxFunctionBlocks=*/200, Options.BoundedJoinMaxPreds));
   return Pipeline;
 }
 

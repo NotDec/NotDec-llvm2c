@@ -1,6 +1,7 @@
 #include "notdec-backends/Structuring/CFGKATVerifier.h"
 #include "notdec-backends/Structuring/GotoManager.h"
 #include "notdec-backends/Structuring/PhoenixStructurer.h"
+#include "notdec-backends/Structuring/RegionIdentifier.h"
 #include "notdec-backends/Structuring/SAILRDeoptimization.h"
 #include "notdec-backends/Structuring/RegionSimplifier.h"
 #include "notdec-backends/Structuring/SAILRStructurer.h"
@@ -3734,6 +3735,686 @@ void testBoundedAcyclicJoinDuplicationRejectsThreePredJoin() {
         "bounded_join_three_preds: join was copied despite MaxJoinPreds=2");
 }
 
+const Region *findNaturalLoopRegion(const RegionTree &Regions,
+                                    BlockId Head) {
+  for (const Region &R : Regions.regions()) {
+    if (R.Kind == RegionKind::NaturalLoop && R.Head == Head) {
+      return &R;
+    }
+  }
+  return nullptr;
+}
+
+bool regionBlocksContain(const Region &R, BlockId Block) {
+  return std::find(R.Blocks.begin(), R.Blocks.end(), Block) != R.Blocks.end();
+}
+
+void checkLaminarRegionSubtree(const RegionTree &Regions, RegionId Id,
+                               const std::string &Name) {
+  const Region *Parent = Regions.getRegion(Id);
+  check(Parent != nullptr, Name + ": missing region in tree");
+  if (Parent == nullptr) {
+    return;
+  }
+  for (std::size_t I = 0; I < Parent->Children.size(); ++I) {
+    RegionId ChildId = Parent->Children[I];
+    const Region *Child = Regions.getRegion(ChildId);
+    check(Child != nullptr, Name + ": missing child region");
+    if (Child == nullptr) {
+      continue;
+    }
+    for (BlockId Block : Child->Blocks) {
+      check(regionBlocksContain(*Parent, Block),
+            Name + ": child region block not contained in parent");
+    }
+    for (std::size_t J = I + 1; J < Parent->Children.size(); ++J) {
+      const Region *Sibling = Regions.getRegion(Parent->Children[J]);
+      if (Sibling == nullptr) {
+        continue;
+      }
+      for (BlockId Block : Child->Blocks) {
+        check(!regionBlocksContain(*Sibling, Block),
+              Name + ": sibling regions have overlapping blocks");
+      }
+    }
+    checkLaminarRegionSubtree(Regions, ChildId, Name);
+  }
+}
+
+void checkLaminarRegionTree(const RegionTree &Regions,
+                            const std::string &Name) {
+  check(Regions.root() != InvalidRegionId &&
+            Regions.getRegion(Regions.root()) != nullptr,
+        Name + ": missing region tree root");
+  if (Regions.root() == InvalidRegionId ||
+      Regions.getRegion(Regions.root()) == nullptr) {
+    return;
+  }
+  std::map<RegionId, unsigned> ParentCounts;
+  for (const Region &R : Regions.regions()) {
+    for (RegionId Child : R.Children) {
+      ++ParentCounts[Child];
+    }
+  }
+  for (const Region &R : Regions.regions()) {
+    if (R.Id == Regions.root()) {
+      check(ParentCounts[R.Id] == 0, Name + ": root region has a parent");
+    } else {
+      check(ParentCounts[R.Id] == 1,
+            Name + ": non-root region must have exactly one parent");
+    }
+  }
+  checkLaminarRegionSubtree(Regions, Regions.root(), Name);
+}
+
+bool regionTreeContainsDescendant(const RegionTree &Regions, RegionId Ancestor,
+                                  RegionId Descendant) {
+  const Region *Region = Regions.getRegion(Ancestor);
+  if (Region == nullptr) {
+    return false;
+  }
+  for (RegionId Child : Region->Children) {
+    if (Child == Descendant ||
+        regionTreeContainsDescendant(Regions, Child, Descendant)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void testExitBridgeLoopInlinePositive() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 5}, 4101, true));
+  Cfg.addBlock(makeBranchBlock(2, {3, 4}, 4102, false));
+  Cfg.addBlock(makeCFGBlock(3, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(4, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(5, {6, 7}, 4103, false));
+  Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(7, {}, TerminatorKind::Return, true));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Loop = findNaturalLoopRegion(Regions, 1);
+  check(Loop != nullptr, "exit_bridge_positive: missing natural loop region");
+  if (Loop != nullptr) {
+    check(regionBlocksContain(*Loop, 3),
+          "exit_bridge_positive: bridge block was not absorbed into loop");
+    check(Loop->Successors.size() == 1 && Loop->Successors.front() == 5,
+          "exit_bridge_positive: loop should have single follow block 5");
+  }
+
+  checkStructuringSoundnessFixture("exit_bridge_loop_inline_positive", Cfg);
+  for (std::string_view StructurerName : {"phoenix", "sailr"}) {
+    const std::string Name =
+        "exit_bridge_positive_" + std::string(StructurerName);
+    std::unique_ptr<Structurer> Structurer =
+        createStructurer(StructurerName);
+    check(Structurer != nullptr, Name + ": missing structurer");
+    if (!Structurer) {
+      continue;
+    }
+    StructuredCFG PostCfg;
+    StructuredTree Tree = Structurer->structure(Cfg, &PostCfg);
+    runRegionSimplifiers(PostCfg, Tree, Tree.root());
+    check(GotoManager::collect(Tree).empty(),
+          Name + ": bridge layout must eliminate gotos");
+  }
+}
+
+void testExitBridgeLoopInlineRejectsMultiPred() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {1, 8}, 4111, false));
+  Cfg.addBlock(makeBranchBlock(1, {2, 5}, 4112, true));
+  Cfg.addBlock(makeBranchBlock(2, {3, 4}, 4113, false));
+  Cfg.addBlock(makeCFGBlock(3, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(4, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(5, {6, 7}, 4114, false));
+  Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(7, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(8, {3}, TerminatorKind::Fallthrough, true));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Loop = findNaturalLoopRegion(Regions, 1);
+  check(Loop != nullptr,
+        "exit_bridge_multipred: missing natural loop region");
+  if (Loop != nullptr) {
+    check(!regionBlocksContain(*Loop, 3),
+          "exit_bridge_multipred: multi-predecessor bridge must not be "
+          "absorbed into loop");
+  }
+  checkStructuringSoundnessFixture("exit_bridge_loop_inline_multipred", Cfg);
+}
+
+StructuredCFG makeClosedTerminalSubLoopCfg(bool EscapeSubloop) {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 9}, 4201, false));
+  Cfg.addBlock(makeBranchBlock(2, {3, 8}, 4202, false));
+  Cfg.addBlock(makeBranchBlock(3, {4, 5}, 4203, false));
+  Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Unreachable, true));
+  Cfg.addBlock(makeBranchBlock(5, {6, 7}, 4204, false));
+  if (EscapeSubloop) {
+    Cfg.addBlock(makeCFGBlock(6, {10}, TerminatorKind::Fallthrough, true));
+  } else {
+    Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Unreachable, true));
+  }
+  Cfg.addBlock(makeCFGBlock(7, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(8, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(9, {}, TerminatorKind::Return, true));
+  if (EscapeSubloop) {
+    Cfg.addBlock(makeCFGBlock(10, {}, TerminatorKind::Return, true));
+  }
+  return Cfg;
+}
+
+void testLoopPrivateTerminalsClosedSubloopPositive() {
+  StructuredCFG Cfg = makeClosedTerminalSubLoopCfg(false);
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Outer = findNaturalLoopRegion(Regions, 1);
+  const Region *Inner = findNaturalLoopRegion(Regions, 5);
+  check(Outer != nullptr && Inner != nullptr,
+        "closed_terminal_subloop_positive: missing loop region");
+  if (Outer != nullptr) {
+    for (BlockId Block : {3, 4, 5, 6, 7}) {
+      check(regionBlocksContain(*Outer, Block),
+            "closed_terminal_subloop_positive: outer loop missing terminal "
+            "subgraph block");
+    }
+    check(Outer->Successors.size() == 1 && Outer->Successors.front() == 9,
+          "closed_terminal_subloop_positive: outer loop should follow block 9");
+  }
+  if (Inner != nullptr) {
+    for (BlockId Block : {5, 6, 7}) {
+      check(regionBlocksContain(*Inner, Block),
+            "closed_terminal_subloop_positive: inner loop missing block");
+    }
+  }
+  checkStructuringSoundnessFixture("closed_terminal_subloop_positive", Cfg);
+  for (std::string_view StructurerName : {"phoenix", "sailr"}) {
+    const std::string Name =
+        "closed_terminal_subloop_positive_" + std::string(StructurerName);
+    std::unique_ptr<Structurer> Structurer =
+        createStructurer(StructurerName);
+    check(Structurer != nullptr, Name + ": missing structurer");
+    if (!Structurer) {
+      continue;
+    }
+    StructuredCFG PostCfg;
+    StructuredTree Tree = Structurer->structure(Cfg, &PostCfg);
+    runRegionSimplifiers(PostCfg, Tree, Tree.root());
+    check(GotoManager::collect(Tree).empty(),
+          Name + ": absorbed terminal subloop should not leave gotos");
+  }
+}
+
+void testLoopPrivateTerminalsClosedSubloopRejectsEscape() {
+  StructuredCFG Cfg = makeClosedTerminalSubLoopCfg(true);
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Outer = findNaturalLoopRegion(Regions, 1);
+  const Region *Inner = findNaturalLoopRegion(Regions, 5);
+  check(Outer != nullptr && Inner != nullptr,
+        "closed_terminal_subloop_escape: missing loop region");
+  if (Outer != nullptr) {
+    for (BlockId Block : {3, 4, 5, 6, 7}) {
+      check(!regionBlocksContain(*Outer, Block),
+            "closed_terminal_subloop_escape: escaping subloop blocks must not "
+            "be absorbed into outer loop");
+    }
+  }
+  if (Inner != nullptr) {
+    check(regionBlocksContain(*Inner, 5) &&
+              regionBlocksContain(*Inner, 7) &&
+              !regionBlocksContain(*Inner, 6),
+          "closed_terminal_subloop_escape: inner loop must keep only its "
+          "cycle blocks");
+  }
+  checkStructuringSoundnessFixture("closed_terminal_subloop_escape", Cfg);
+}
+
+void testBoundedAcyclicJoinDuplicationThreePredOption() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 3}, 4301, false));
+  Cfg.addBlock(makeBranchBlock(2, {4, 5}, 4302, false));
+  Cfg.addBlock(makeBranchBlock(3, {5, 6}, 4303, false));
+  Cfg.addBlock(makeBranchBlock(4, {5, 7}, 4304, false));
+  CFGBlock Join;
+  Join.Id = 5;
+  Join.Terminator = TerminatorKind::Return;
+  Join.Statements.push_back(PayloadRef{1005});
+  // Keep ReturnDuplicatorLow from absorbing this join so the test exercises
+  // BoundedAcyclicJoinDuplication's MaxJoinPreds gate directly.
+  Join.CallCount = 3;
+  Cfg.addBlock(std::move(Join));
+  Cfg.addBlock(makeCFGBlock(6, {7}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(7, {}, TerminatorKind::Return, true));
+
+  SAILRDeoptimizationPipelineOptions DefaultOptions;
+  check(DefaultOptions.BoundedJoinMaxPreds == 2,
+        "bounded_join_option: shared default MaxJoinPreds must stay 2");
+
+  PhoenixStructurer Phoenix;
+  StructuringEvaluator Evaluator;
+  StructuringEvaluation Initial = Evaluator.evaluate(Cfg, Phoenix);
+  check(Initial.Succeeded && !Initial.Gotos.empty(),
+        "bounded_join_option: expected initial goto");
+  BoundedAcyclicJoinDuplication DefaultPass;
+  StructuringOptimizationResult DefaultResult =
+      DefaultPass.analyze(Cfg, Phoenix);
+  check(!DefaultResult.Changed,
+        "bounded_join_option: default MaxJoinPreds=2 must reject 3-pred join");
+
+  BoundedAcyclicJoinDuplication Pass(
+      BoundedAcyclicJoinDuplication::defaultOptions(),
+      /*MaxFunctionBlocks=*/200, /*MaxJoinPreds=*/3);
+  StructuringOptimizationResult Result = Pass.analyze(Cfg, Phoenix);
+  check(Result.Succeeded && Result.Changed,
+        "bounded_join_option: MaxJoinPreds=3 should accept 3-pred join");
+  check(Result.Evaluation.Gotos.empty(),
+        "bounded_join_option: 3-pred join copy should remove goto");
+  check(countCopiedBlocksFromSource(Result.Output, 5) >= 1,
+        "bounded_join_option: expected copied join block");
+  runRegionSimplifiers(Result.Output, Result.Evaluation.Tree,
+                       Result.Evaluation.Tree.root());
+  expectStructuredTreeEquivalent("bounded_join_option_manual_equiv", Cfg, 0,
+                                 Result.Output, Result.Evaluation.Tree);
+
+  SAILRStructurer DefaultSailr;
+  StructuredCFG DefaultPostCfg;
+  StructuredTree DefaultTree = DefaultSailr.structure(Cfg, &DefaultPostCfg);
+  runRegionSimplifiers(DefaultPostCfg, DefaultTree, DefaultTree.root());
+  check(countCopiedBlocksFromSource(DefaultPostCfg, 5) == 0,
+        "bounded_join_option: default SAILR must not copy 3-pred join");
+  expectStructuredTreeEquivalent("bounded_join_option_default_reject_equiv",
+                                 Cfg, 0, DefaultPostCfg, DefaultTree);
+
+  SAILRDeoptimizationPipelineOptions EVMOptions = DefaultOptions;
+  EVMOptions.BoundedJoinMaxPreds = 3;
+  SAILRStructurer EVMSailr(/*ImprovePhoenix=*/true, /*PostDomMaxEdges=*/10,
+                           /*PostDomMaxGraphSize=*/50, EVMOptions);
+  StructuredCFG EVMPostCfg;
+  StructuredTree EVMTree = EVMSailr.structure(Cfg, &EVMPostCfg);
+  check(countCopiedBlocksFromSource(EVMPostCfg, 5) >= 1,
+        "bounded_join_option: EVM structurer should copy 3-pred join");
+  check(GotoManager::collect(EVMTree).empty(),
+        "bounded_join_option: EVM structurer should eliminate goto");
+  runRegionSimplifiers(EVMPostCfg, EVMTree, EVMTree.root());
+  expectStructuredTreeEquivalent("bounded_join_option_evm_equiv", Cfg, 0,
+                                 EVMPostCfg, EVMTree);
+  SAILRDeoptimizationPipelineOptions GlobalDefault =
+      defaultSAILRDeoptimizationPipelineOptions();
+  check(GlobalDefault.BoundedJoinMaxPreds == 2,
+        "bounded_join_option: global default options were mutated");
+}
+
+void expectSoundAndZeroGotoForStructurers(const std::string &Name,
+                                          const StructuredCFG &Cfg) {
+  for (std::string_view StructurerName : {"phoenix", "sailr"}) {
+    const std::string FullName =
+        Name + "_" + std::string(StructurerName);
+    std::unique_ptr<Structurer> Structurer =
+        createStructurer(StructurerName);
+    check(Structurer != nullptr, FullName + ": failed to create structurer");
+    if (!Structurer) {
+      continue;
+    }
+    StructuredCFG PostCfg;
+    StructuredTree Tree = Structurer->structure(Cfg, &PostCfg);
+    check(Tree.root() != InvalidNodeId &&
+              Tree.getNode(Tree.root()) != nullptr,
+          FullName + ": structurer returned no root");
+    if (Tree.root() == InvalidNodeId ||
+        Tree.getNode(Tree.root()) == nullptr) {
+      continue;
+    }
+    runRegionSimplifiers(PostCfg, Tree, Tree.root());
+    check(GotoManager::collect(Tree).empty(),
+          FullName + ": expected zero gotos");
+    expectStructuredTreeEquivalent(FullName, Cfg, 0, PostCfg, Tree,
+                                   VerifyMode::WholeFunction);
+  }
+}
+
+void testLaminarOuterLoopCoveringRoot() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeBranchBlock(0, {2, 1}, 4401, true));
+  Cfg.addBlock(makeBranchBlock(1, {1, 3}, 4402, true));
+  Cfg.addBlock(makeBranchBlock(2, {0, 3}, 4403, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Unreachable, true));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Outer = findNaturalLoopRegion(Regions, 0);
+  const Region *Inner = findNaturalLoopRegion(Regions, 1);
+  const Region *Root = Regions.getRegion(Regions.root());
+  check(Outer != nullptr && Inner != nullptr && Root != nullptr,
+        "critical_laminar_outer_root: missing loop/root region");
+  if (Outer != nullptr) {
+    for (BlockId Block : {0, 1, 2, 3}) {
+      check(regionBlocksContain(*Outer, Block),
+            "critical_laminar_outer_root: outer loop missing block");
+    }
+    check(Outer->Successors.empty(),
+          "critical_laminar_outer_root: outer loop covers whole CFG");
+  }
+  if (Inner != nullptr) {
+    check(regionBlocksContain(*Inner, 1),
+          "critical_laminar_outer_root: inner loop missing head");
+  }
+  if (Outer != nullptr && Inner != nullptr && Root != nullptr) {
+    check(Root->Children.size() == 1 && Root->Children.front() == Outer->Id,
+          "critical_laminar_outer_root: outer loop must be sole root child");
+    check(std::find(Outer->Children.begin(), Outer->Children.end(),
+                    Inner->Id) != Outer->Children.end(),
+          "critical_laminar_outer_root: inner loop must be child of outer");
+  }
+  checkLaminarRegionTree(Regions, "critical_laminar_outer_root");
+  checkStructuringSoundnessFixture("critical_laminar_outer_root", Cfg);
+}
+
+StructuredCFG makeLatchPrivateTerminalCfg(bool HeaderHasStatements) {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 5}, 4411, HeaderHasStatements));
+  Cfg.addBlock(makeBranchBlock(2, {1, 3}, 4412, HeaderHasStatements));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Unreachable, true));
+  Cfg.addBlock(makeCFGBlock(5, {}, TerminatorKind::Return, true));
+  return Cfg;
+}
+
+void testLatchPrivateTerminalLoopExit() {
+  for (bool HeaderHasStatements : {true, false}) {
+    StructuredCFG Cfg = makeLatchPrivateTerminalCfg(HeaderHasStatements);
+    const std::string Name =
+        std::string("latch_private_terminal_") +
+        (HeaderHasStatements ? "statementful" : "statementless");
+    RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+    const Region *Loop = findNaturalLoopRegion(Regions, 1);
+    check(Loop != nullptr, Name + ": missing natural loop region");
+    if (Loop != nullptr) {
+      check(regionBlocksContain(*Loop, 3),
+            Name + ": private terminal was not absorbed into loop");
+      check(Loop->Successors.size() == 1 && Loop->Successors.front() == 5,
+            Name + ": loop follow must stay external block 5");
+    }
+    checkStructuringSoundnessFixture(Name, Cfg);
+  }
+}
+
+StructuredCFG makeNestedClosedTerminalSubloopCfg() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 12}, 4421, true));
+  Cfg.addBlock(makeBranchBlock(2, {3, 11}, 4422, true));
+  Cfg.addBlock(makeBranchBlock(3, {4, 9}, 4423, true));
+  Cfg.addBlock(makeCFGBlock(4, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(5, {6, 10}, 4424, true));
+  Cfg.addBlock(makeCFGBlock(6, {7}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(7, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(9, {3}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(10, {}, TerminatorKind::Unreachable, true));
+  Cfg.addBlock(makeCFGBlock(11, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(12, {}, TerminatorKind::Return, true));
+  return Cfg;
+}
+
+void testNestedClosedTerminalSubloops() {
+  StructuredCFG Cfg = makeNestedClosedTerminalSubloopCfg();
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Outer = findNaturalLoopRegion(Regions, 1);
+  const Region *Middle = findNaturalLoopRegion(Regions, 3);
+  const Region *Inner = findNaturalLoopRegion(Regions, 5);
+  check(Outer != nullptr && Middle != nullptr && Inner != nullptr,
+        "nested_closed_subloops: missing nested loop region");
+  if (Outer != nullptr) {
+    for (BlockId Block : {1, 2, 3, 4, 5, 6, 7, 9, 10, 11}) {
+      check(regionBlocksContain(*Outer, Block),
+            "nested_closed_subloops: outer loop missing absorbed block");
+    }
+    check(Outer->Successors.size() == 1 && Outer->Successors.front() == 12,
+          "nested_closed_subloops: outer loop follow must be block 12");
+  }
+  if (Middle != nullptr) {
+    for (BlockId Block : {3, 4, 5, 6, 7, 9, 10}) {
+      check(regionBlocksContain(*Middle, Block),
+            "nested_closed_subloops: middle loop missing absorbed block");
+    }
+  }
+  if (Inner != nullptr) {
+    for (BlockId Block : {5, 6, 7, 10}) {
+      check(regionBlocksContain(*Inner, Block),
+            "nested_closed_subloops: inner loop missing absorbed block");
+    }
+  }
+  if (Outer != nullptr && Middle != nullptr && Inner != nullptr) {
+    check(regionTreeContainsDescendant(Regions, Outer->Id, Middle->Id),
+          "nested_closed_subloops: middle loop must be child of outer");
+    check(regionTreeContainsDescendant(Regions, Middle->Id, Inner->Id),
+          "nested_closed_subloops: inner loop must be child of middle");
+  }
+  checkLaminarRegionTree(Regions, "nested_closed_subloops");
+  expectSoundAndZeroGotoForStructurers("nested_closed_subloops", Cfg);
+}
+
+StructuredCFG makeThreePredStatementJoinCfg() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 3}, 4301, true));
+  Cfg.addBlock(makeBranchBlock(2, {4, 5}, 4302, true));
+  Cfg.addBlock(makeBranchBlock(3, {5, 6}, 4303, true));
+  Cfg.addBlock(makeBranchBlock(4, {5, 7}, 4304, true));
+  CFGBlock Join;
+  Join.Id = 5;
+  Join.Terminator = TerminatorKind::Return;
+  Join.Statements.push_back(PayloadRef{1005});
+  Join.CallCount = 3;
+  Cfg.addBlock(std::move(Join));
+  Cfg.addBlock(makeCFGBlock(6, {7}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(7, {}, TerminatorKind::Return, true));
+  return Cfg;
+}
+
+void testBoundedAcyclicJoinDuplicationFunctionBlockBudget() {
+  StructuredCFG Cfg = makeThreePredStatementJoinCfg();
+  PhoenixStructurer Phoenix;
+  StructuringEvaluator Evaluator;
+  StructuringEvaluation Initial = Evaluator.evaluate(Cfg, Phoenix);
+  check(Initial.Succeeded && !Initial.Gotos.empty(),
+        "bounded_join_block_budget: expected initial structured goto");
+  check(Cfg.blocks().size() == 8,
+        "bounded_join_block_budget: fixture must have 8 blocks");
+
+  for (std::size_t MaxBlocks : {std::size_t{8}, std::size_t{9}}) {
+    const std::string Name =
+        "bounded_join_block_budget_reject_" + std::to_string(MaxBlocks);
+    BoundedAcyclicJoinDuplication GuardPass(
+        BoundedAcyclicJoinDuplication::defaultOptions(), MaxBlocks,
+        /*MaxJoinPreds=*/3);
+    StructuringOptimizationResult GuardResult =
+        GuardPass.analyze(Cfg, Phoenix);
+    check(!GuardResult.Changed && !GuardResult.Succeeded,
+          Name + ": copy must be rejected when output would exceed budget");
+    check(GuardResult.Output.blocks().size() <= MaxBlocks,
+          Name + ": output block count exceeded MaxFunctionBlocks");
+    check(countCopiedBlocksFromSource(GuardResult.Output, 5) == 0,
+          Name + ": join must not be copied over budget");
+    for (const CFGBlock &Block : GuardResult.Output.blocks()) {
+      check(Block.Origin == CFGBlockOrigin::Original,
+            Name + ": rejected budget case mutated output");
+    }
+  }
+
+  BoundedAcyclicJoinDuplication Pass(
+      BoundedAcyclicJoinDuplication::defaultOptions(),
+      /*MaxFunctionBlocks=*/10, /*MaxJoinPreds=*/3);
+  StructuringOptimizationResult Result = Pass.analyze(Cfg, Phoenix);
+  check(Result.Succeeded && Result.Changed,
+        "bounded_join_block_budget: exact budget should be accepted");
+  check(Result.Output.blocks().size() <= 10,
+        "bounded_join_block_budget: accepted output exceeded budget");
+  check(Result.Output.blocks().size() == Cfg.blocks().size() + 2,
+        "bounded_join_block_budget: expected two new join copies");
+  check(countCopiedBlocksFromSource(Result.Output, 5) >= 2,
+        "bounded_join_block_budget: CopyPreds >= 2 not exercised");
+  check(Result.Evaluation.Gotos.empty(),
+        "bounded_join_block_budget: copied joins should remove goto");
+  runRegionSimplifiers(Result.Output, Result.Evaluation.Tree,
+                       Result.Evaluation.Tree.root());
+  expectStructuredTreeEquivalent("bounded_join_block_budget_equiv", Cfg, 0,
+                                 Result.Output, Result.Evaluation.Tree);
+}
+
+void testExitBridgeLoopInlinePolarityReversed() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {5, 2}, 4501, true));
+  Cfg.addBlock(makeBranchBlock(2, {3, 4}, 4502, true));
+  Cfg.addBlock(makeCFGBlock(3, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(4, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(5, {6, 7}, 4503, false));
+  Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(7, {}, TerminatorKind::Return, true));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Loop = findNaturalLoopRegion(Regions, 1);
+  check(Loop != nullptr,
+        "exit_bridge_polarity_reversed: missing natural loop");
+  if (Loop != nullptr) {
+    check(regionBlocksContain(*Loop, 3),
+          "exit_bridge_polarity_reversed: bridge was not absorbed");
+    check(Loop->Successors.size() == 1 && Loop->Successors.front() == 5,
+          "exit_bridge_polarity_reversed: loop follow must be block 5");
+  }
+  expectSoundAndZeroGotoForStructurers("exit_bridge_polarity_reversed", Cfg);
+}
+
+void testExitBridgeHeaderDirectBranch() {
+  for (bool BridgeIsTrue : {false, true}) {
+    StructuredCFG Cfg;
+    Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+    if (BridgeIsTrue) {
+      Cfg.addBlock(makeBranchBlock(1, {3, 2}, 4511, true));
+    } else {
+      Cfg.addBlock(makeBranchBlock(1, {2, 3}, 4511, true));
+    }
+    Cfg.addBlock(makeBranchBlock(2, {1, 4}, 4512, true));
+    Cfg.addBlock(makeCFGBlock(3, {4}, TerminatorKind::Fallthrough, true));
+    Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Return, true));
+    const std::string Name =
+        std::string("exit_bridge_header_direct_") +
+        (BridgeIsTrue ? "true" : "false");
+    RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+    const Region *Loop = findNaturalLoopRegion(Regions, 1);
+    check(Loop != nullptr, Name + ": missing natural loop");
+    if (Loop != nullptr) {
+      check(regionBlocksContain(*Loop, 3),
+            Name + ": header-direct bridge was not absorbed");
+      check(Loop->Successors.size() == 1 && Loop->Successors.front() == 4,
+            Name + ": loop follow must be block 4");
+    }
+    expectSoundAndZeroGotoForStructurers(Name, Cfg);
+  }
+
+  // Negative: the loop header directly branches to a Return terminal that
+  // does not forward to the loop's other exit; it must not be absorbed.
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 3}, 4521, true));
+  Cfg.addBlock(makeBranchBlock(2, {1, 4}, 4522, true));
+  Cfg.addBlock(makeCFGBlock(3, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(4, {}, TerminatorKind::Return, true));
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Loop = findNaturalLoopRegion(Regions, 1);
+  check(Loop != nullptr,
+        "exit_bridge_header_direct_terminal: missing natural loop");
+  if (Loop != nullptr) {
+    check(!regionBlocksContain(*Loop, 3),
+          "exit_bridge_header_direct_terminal: terminal must not be absorbed");
+    check(Loop->Successors.size() == 2 &&
+              std::find(Loop->Successors.begin(), Loop->Successors.end(),
+                        3) != Loop->Successors.end() &&
+              std::find(Loop->Successors.begin(), Loop->Successors.end(),
+                        4) != Loop->Successors.end(),
+          "exit_bridge_header_direct_terminal: both exits must remain");
+  }
+  checkStructuringSoundnessFixture("exit_bridge_header_direct_terminal", Cfg);
+}
+
+void testExitBridgeLoopInlineRejectsSwitchPred() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 5}, 4531, true));
+  CFGBlock Switch;
+  Switch.Id = 2;
+  Switch.Terminator = TerminatorKind::Switch;
+  Switch.Condition = PayloadRef{4532};
+  Switch.Statements.push_back(PayloadRef{1002});
+  Switch.Successors = {3, 4};
+  Switch.Cases.push_back({PayloadRef{4533}, 4, std::int64_t{1}});
+  Cfg.addBlock(std::move(Switch));
+  Cfg.addBlock(makeCFGBlock(3, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(4, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeCFGBlock(5, {}, TerminatorKind::Return, true));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Loop = findNaturalLoopRegion(Regions, 1);
+  check(Loop != nullptr, "exit_bridge_switch_pred: missing natural loop");
+  if (Loop != nullptr) {
+    check(!regionBlocksContain(*Loop, 4),
+          "exit_bridge_switch_pred: switch-pred bridge must not be absorbed");
+    check(Loop->Successors.size() == 2 &&
+              std::find(Loop->Successors.begin(), Loop->Successors.end(),
+                        4) != Loop->Successors.end() &&
+              std::find(Loop->Successors.begin(), Loop->Successors.end(),
+                        5) != Loop->Successors.end(),
+          "exit_bridge_switch_pred: both exits must remain");
+  }
+  checkStructuringSoundnessFixture("exit_bridge_switch_pred", Cfg);
+}
+
+void testExitBridgeLoopInlineRejectsDuplicateBridgeEdges() {
+  StructuredCFG Cfg;
+  Cfg.addBlock(makeCFGBlock(0, {1}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(1, {2, 4}, 4541, true));
+  Cfg.addBlock(makeBranchBlock(2, {3, 3}, 4542, true));
+  Cfg.addBlock(makeCFGBlock(3, {5}, TerminatorKind::Fallthrough, true));
+  Cfg.addBlock(makeBranchBlock(4, {1, 6}, 4543, true));
+  Cfg.addBlock(makeCFGBlock(5, {}, TerminatorKind::Return, true));
+  Cfg.addBlock(makeCFGBlock(6, {}, TerminatorKind::Return, true));
+
+  RegionTree Regions = RegionIdentifier::identifyRoot(Cfg);
+  const Region *Loop = findNaturalLoopRegion(Regions, 1);
+  check(Loop != nullptr,
+        "exit_bridge_duplicate_edges: missing natural loop");
+  if (Loop != nullptr) {
+    check(!regionBlocksContain(*Loop, 3),
+          "exit_bridge_duplicate_edges: bridge must not be absorbed");
+    check(Loop->Successors.size() == 2 &&
+              std::find(Loop->Successors.begin(), Loop->Successors.end(),
+                        2) != Loop->Successors.end() &&
+              std::find(Loop->Successors.begin(), Loop->Successors.end(),
+                        6) != Loop->Successors.end(),
+          "exit_bridge_duplicate_edges: loop exits must stay {2, 6}");
+  }
+  checkLaminarRegionTree(Regions, "exit_bridge_duplicate_edges");
+  checkStructuringSoundnessFixture("exit_bridge_duplicate_edges", Cfg);
+}
+
+void testStructurerRegistryCanonicalNames() {
+  for (std::string_view Name : {"sailr", "structured-sailr", "SAILR",
+                                "Structured-Sailr"}) {
+    check(canonicalStructurerName(Name) == "sailr",
+          "structurer_registry: alias/case did not canonicalize to sailr");
+  }
+  check(canonicalStructurerName("structured-phoenix") == "phoenix",
+        "structurer_registry: structured-phoenix canonical name");
+  check(canonicalStructurerName("structured-goto") == "goto",
+        "structurer_registry: structured-goto canonical name");
+  check(canonicalStructurerName("missing").empty(),
+        "structurer_registry: unknown name must canonicalize to empty");
+  check(resolveStructurerName("phoenix").empty(),
+        "structurer_registry: CLI alias resolver must keep its contract");
+}
+
 // ---------------------------------------------------------------------------
 // Test runner
 // ---------------------------------------------------------------------------
@@ -3875,6 +4556,34 @@ int main() {
        testBoundedAcyclicJoinDuplicationRejectsDephicationJoin},
       {"bounded_acyclic_join_duplication_rejects_three_pred_join",
        testBoundedAcyclicJoinDuplicationRejectsThreePredJoin},
+      {"bounded_acyclic_join_duplication_three_pred_option",
+       testBoundedAcyclicJoinDuplicationThreePredOption},
+      {"bounded_acyclic_join_duplication_function_block_budget",
+       testBoundedAcyclicJoinDuplicationFunctionBlockBudget},
+      {"exit_bridge_loop_inline_positive",
+       testExitBridgeLoopInlinePositive},
+      {"exit_bridge_loop_inline_rejects_multi_pred",
+       testExitBridgeLoopInlineRejectsMultiPred},
+      {"exit_bridge_loop_inline_polarity_reversed",
+       testExitBridgeLoopInlinePolarityReversed},
+      {"exit_bridge_header_direct_branch",
+       testExitBridgeHeaderDirectBranch},
+      {"exit_bridge_loop_inline_rejects_switch_pred",
+       testExitBridgeLoopInlineRejectsSwitchPred},
+      {"exit_bridge_loop_inline_rejects_duplicate_edges",
+       testExitBridgeLoopInlineRejectsDuplicateBridgeEdges},
+      {"laminar_outer_loop_covering_root",
+       testLaminarOuterLoopCoveringRoot},
+      {"latch_private_terminal_loop_exit",
+       testLatchPrivateTerminalLoopExit},
+      {"nested_two_level_closed_terminal_subloops",
+       testNestedClosedTerminalSubloops},
+      {"loop_private_terminals_closed_subloop_positive",
+       testLoopPrivateTerminalsClosedSubloopPositive},
+      {"loop_private_terminals_closed_subloop_rejects_escape",
+       testLoopPrivateTerminalsClosedSubloopRejectsEscape},
+      {"structurer_registry_canonical_names",
+       testStructurerRegistryCanonicalNames},
       {"structuring_soundness_fixtures",
        testStructuringSoundnessFixtures},
   };

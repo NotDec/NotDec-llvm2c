@@ -295,11 +295,46 @@ void sortLoopBlocksById(std::vector<BlockId> &Blocks,
 std::set<BlockId> computeLoopPrivateFixedPoint(
     const StructuredCFG &Cfg,
     const std::map<BlockId, std::set<BlockId>> &Preds,
-    const std::set<BlockId> &LoopSet, const std::set<BlockId> &CandidatesSet) {
+    const std::set<BlockId> &LoopSet, const std::set<BlockId> &CandidatesSet,
+    const std::vector<std::set<BlockId>> &AtomicLoopGroups) {
   auto IsTerminalLeaf = [&](BlockId Id) {
     const CFGBlock *Block = Cfg.getBlock(Id);
     return Block != nullptr && Block->Successors.empty() &&
            isLoopPrivateTerminalLeaf(*Block);
+  };
+  // Closed natural subloops admitted as candidates must stay atomic: as soon
+  // as any block of such a loop is dropped from the fixed point the whole
+  // loop is dropped.  This keeps the absorbed candidate set laminar: a loop
+  // is either wholly absorbed as a child region or left entirely outside.
+  auto EnforceAtomicLoopGroups = [&](std::set<BlockId> &Kept) {
+    bool RemovedAny = false;
+    bool Changed = true;
+    while (Changed) {
+      Changed = false;
+      for (const std::set<BlockId> &Group : AtomicLoopGroups) {
+        bool HasCandidate = false;
+        bool HasMissing = false;
+        for (BlockId Id : Group) {
+          if (!contains(CandidatesSet, Id)) {
+            continue;
+          }
+          HasCandidate = true;
+          if (!contains(Kept, Id)) {
+            HasMissing = true;
+          }
+        }
+        if (!HasCandidate || !HasMissing) {
+          continue;
+        }
+        for (BlockId Id : Group) {
+          if (Kept.erase(Id) != 0) {
+            RemovedAny = true;
+            Changed = true;
+          }
+        }
+      }
+    }
+    return RemovedAny;
   };
   auto IsClosureValid = [&](BlockId Id, const std::set<BlockId> &Kept) {
     const CFGBlock *Block = Cfg.getBlock(Id);
@@ -345,6 +380,9 @@ std::set<BlockId> computeLoopPrivateFixedPoint(
         Changed = true;
       }
     }
+    if (EnforceAtomicLoopGroups(Kept)) {
+      Changed = true;
+    }
     if (Kept.empty()) {
       break;
     }
@@ -381,6 +419,9 @@ std::set<BlockId> computeLoopPrivateFixedPoint(
           Kept.erase(Id);
           Changed = true;
         }
+      }
+      if (EnforceAtomicLoopGroups(Kept)) {
+        Changed = true;
       }
       if (Kept.empty()) {
         break;
@@ -429,6 +470,9 @@ std::set<BlockId> computeLoopPrivateFixedPoint(
           Changed = true;
         }
       }
+      if (EnforceAtomicLoopGroups(Kept)) {
+        Changed = true;
+      }
     }
   }
   return Kept;
@@ -437,13 +481,17 @@ std::set<BlockId> computeLoopPrivateFixedPoint(
 // H1-a: absorb a loop-private terminal sub-DAG into its innermost natural
 // loop.  Candidates must be dominated by the loop head and not owned by any
 // other natural loop that does not contain this loop (which preserves laminar
-// nesting).  Starting from the candidate superset we compute a greatest fixed
-// point: every kept block has all predecessors either in the loop or in the
-// kept set, and is either a terminal leaf (Unreachable/empty Fallthrough) or a
-// non-terminal block whose successors all stay in the kept set.  Iterating
-// removal from the outside in closes the entire private terminal DAG
-// (including prep -> revert chains) and drops anything with an external
-// predecessor or a successor leaving the private subgraph.
+// nesting).  A closed natural subloop disjoint from the current loop but
+// wholly dominated by its head is admitted as an atomic block group so the
+// terminal sub-DAG may contain nested loops; if any block of that subloop is
+// rejected the entire subloop is rejected together.  Starting from the
+// candidate superset we compute a greatest fixed point: every kept block has
+// all predecessors either in the loop or in the kept set, and is either a
+// terminal leaf (Unreachable/empty Fallthrough) or a non-terminal block whose
+// successors all stay in the kept set.  Iterating removal from the outside in
+// closes the entire private terminal DAG (including prep -> revert chains)
+// and drops anything with an external predecessor or a successor leaving the
+// private subgraph.
 //
 // Return boundary: Return leaves are deliberately kept in the parent region.
 // Both absorbing all private Return exits and absorbing them only when a
@@ -465,6 +513,57 @@ bool absorbLoopPrivateTerminalSubgraph(
   const BlockId Head = Loop.Head;
 
   std::set<BlockId> CandidatesSet;
+  std::vector<std::set<BlockId>> AtomicLoopGroups;
+  // A closed natural subloop that is disjoint from this loop but wholly
+  // dominated by its head may be absorbed together with the private terminal
+  // subgraph that reaches it (H1-a extension).  Admit all of its blocks as an
+  // atomic group; the fixed point below drops the whole group if it cannot be
+  // kept completely inside the enclosing loop.
+  for (std::size_t OtherIndex = 0; OtherIndex < Candidates.size();
+       ++OtherIndex) {
+    if (OtherIndex == LoopIndex) {
+      continue;
+    }
+    const LoopCandidate &Other = Candidates[OtherIndex];
+    if (Other.Blocks.empty()) {
+      continue;
+    }
+    bool DisjointFromLoop = true;
+    for (BlockId Id : Other.Blocks) {
+      if (contains(LoopSet, Id)) {
+        DisjointFromLoop = false;
+        break;
+      }
+    }
+    if (!DisjointFromLoop) {
+      continue;
+    }
+    bool Eligible = true;
+    std::set<BlockId> Group;
+    for (BlockId Id : Other.Blocks) {
+      const CFGBlock *Block = Cfg.getBlock(Id);
+      if (Block == nullptr || Id == RootHead || Id == Head) {
+        Eligible = false;
+        break;
+      }
+      auto PredIt = Preds.find(Id);
+      if (PredIt == Preds.end() || PredIt->second.empty()) {
+        Eligible = false;
+        break;
+      }
+      auto DomIt = Dom.find(Id);
+      if (DomIt == Dom.end() || !contains(DomIt->second, Head)) {
+        Eligible = false;
+        break;
+      }
+      Group.insert(Id);
+    }
+    if (!Eligible) {
+      continue;
+    }
+    CandidatesSet.insert(Group.begin(), Group.end());
+    AtomicLoopGroups.push_back(std::move(Group));
+  }
   for (BlockId Id : BlockOrder) {
     const CFGBlock *Block = Cfg.getBlock(Id);
     if (Block == nullptr || contains(LoopSet, Id) || Id == RootHead ||
@@ -502,10 +601,111 @@ bool absorbLoopPrivateTerminalSubgraph(
   }
 
   std::set<BlockId> Kept =
-      computeLoopPrivateFixedPoint(Cfg, Preds, LoopSet, CandidatesSet);
+      computeLoopPrivateFixedPoint(Cfg, Preds, LoopSet, CandidatesSet,
+                                   AtomicLoopGroups);
 
   OutAbsorbed = std::move(Kept);
   return !OutAbsorbed.empty();
+}
+
+// J1-a-1: a natural loop with exactly two external successors {Bridge, Target}
+// can absorb a single-predecessor unconditional exit bridge into the loop
+// region.  The bridge is entered only from one block inside the loop, has no
+// side exits, and unconditionally forwards to Target (the loop's other exit).
+// Moving the bridge into the loop makes Target the sole follow block; the
+// Phoenix loop reducer then inlines the bridge body into the exiting branch
+// and emits a plain break instead of a goto, without copying any statement.
+bool isSinglePredExitBridge(const StructuredCFG &Cfg,
+                            const std::map<BlockId, std::set<BlockId>> &Preds,
+                            const std::map<BlockId, std::set<BlockId>> &Dom,
+                            const std::vector<LoopCandidate> &Candidates,
+                            std::size_t LoopIndex,
+                            const std::set<BlockId> &LoopSet, BlockId RootHead,
+                            BlockId Bridge, BlockId Target) {
+  if (Bridge == Target || Bridge == RootHead || contains(LoopSet, Bridge)) {
+    return false;
+  }
+  if (!Cfg.blocks().empty() && Bridge == Cfg.blocks().front().Id) {
+    return false;
+  }
+  const LoopCandidate &Loop = Candidates[LoopIndex];
+  if (Bridge == Loop.Head) {
+    return false;
+  }
+  for (std::size_t OtherIndex = 0; OtherIndex < Candidates.size();
+       ++OtherIndex) {
+    if (OtherIndex == LoopIndex) {
+      continue;
+    }
+    if (contains(Candidates[OtherIndex].Blocks, Bridge)) {
+      return false;
+    }
+  }
+  const CFGBlock *BridgeBlock = Cfg.getBlock(Bridge);
+  if (BridgeBlock == nullptr ||
+      BridgeBlock->Terminator != TerminatorKind::Fallthrough ||
+      BridgeBlock->Successors.size() != 1 ||
+      BridgeBlock->Successors.front() != Target) {
+    return false;
+  }
+  auto PredIt = Preds.find(Bridge);
+  if (PredIt == Preds.end() || PredIt->second.size() != 1) {
+    return false;
+  }
+  const BlockId Pred = *PredIt->second.begin();
+  if (!contains(LoopSet, Pred)) {
+    return false;
+  }
+  const CFGBlock *PredBlock = Cfg.getBlock(Pred);
+  if (PredBlock == nullptr || PredBlock->Terminator == TerminatorKind::Switch) {
+    return false;
+  }
+  if (std::count(PredBlock->Successors.begin(), PredBlock->Successors.end(),
+                 Bridge) != 1) {
+    return false;
+  }
+  // A switch anywhere else must not reach the bridge through a case edge
+  // that is not represented in the predecessor set.
+  for (const CFGBlock &Block : Cfg.blocks()) {
+    if (Block.Terminator != TerminatorKind::Switch) {
+      continue;
+    }
+    for (const SwitchCase &Case : Block.Cases) {
+      if (Case.Target == Bridge) {
+        return false;
+      }
+    }
+  }
+  auto DomIt = Dom.find(Bridge);
+  if (DomIt == Dom.end() || !contains(DomIt->second, Loop.Head)) {
+    return false;
+  }
+  return true;
+}
+
+std::optional<BlockId> findSinglePredExitBridge(
+    const StructuredCFG &Cfg, const std::map<BlockId, std::set<BlockId>> &Preds,
+    const std::map<BlockId, std::set<BlockId>> &Dom,
+    const std::vector<LoopCandidate> &Candidates, std::size_t LoopIndex,
+    BlockId RootHead) {
+  const LoopCandidate &Loop = Candidates[LoopIndex];
+  std::set<BlockId> LoopSet(Loop.Blocks.begin(), Loop.Blocks.end());
+  std::vector<BlockId> Successors = collectSuccessors(Cfg, LoopSet);
+  if (Successors.size() != 2) {
+    return std::nullopt;
+  }
+  const BlockId First = Successors[0];
+  const BlockId Second = Successors[1];
+  const bool FirstIsBridge =
+      isSinglePredExitBridge(Cfg, Preds, Dom, Candidates, LoopIndex, LoopSet,
+                             RootHead, First, Second);
+  const bool SecondIsBridge =
+      isSinglePredExitBridge(Cfg, Preds, Dom, Candidates, LoopIndex, LoopSet,
+                             RootHead, Second, First);
+  if (FirstIsBridge == SecondIsBridge) {
+    return std::nullopt;
+  }
+  return FirstIsBridge ? First : Second;
 }
 
 void identifyNaturalLoopChildren(const StructuredCFG &Cfg, RegionTree &Tree,
@@ -536,6 +736,34 @@ void identifyNaturalLoopChildren(const StructuredCFG &Cfg, RegionTree &Tree,
                    });
   for (std::size_t LoopIndex = 0; LoopIndex < Candidates.size();
        ++LoopIndex) {
+    if (std::optional<BlockId> Bridge = findSinglePredExitBridge(
+            Cfg, Preds, Dom, Candidates, LoopIndex, Root->Head)) {
+      const std::vector<BlockId> BaseLoopBlocks =
+          Candidates[LoopIndex].Blocks;
+      std::vector<std::size_t> OuterLoops;
+      for (std::size_t OtherIndex = 0; OtherIndex < Candidates.size();
+           ++OtherIndex) {
+        if (OtherIndex == LoopIndex) {
+          continue;
+        }
+        const std::vector<BlockId> &OtherBlocks =
+            Candidates[OtherIndex].Blocks;
+        if (OtherBlocks.size() > BaseLoopBlocks.size() &&
+            isSubset(BaseLoopBlocks, OtherBlocks)) {
+          OuterLoops.push_back(OtherIndex);
+        }
+      }
+      auto InsertBridge = [&](std::vector<BlockId> &Blocks) {
+        if (std::find(Blocks.begin(), Blocks.end(), *Bridge) == Blocks.end()) {
+          Blocks.push_back(*Bridge);
+          sortLoopBlocksById(Blocks, BlockOrder);
+        }
+      };
+      InsertBridge(Candidates[LoopIndex].Blocks);
+      for (std::size_t OuterIndex : OuterLoops) {
+        InsertBridge(Candidates[OuterIndex].Blocks);
+      }
+    }
     const std::vector<BlockId> OriginalLoopBlocks =
         Candidates[LoopIndex].Blocks;
     std::set<BlockId> Absorbed;
@@ -582,17 +810,31 @@ void identifyNaturalLoopChildren(const StructuredCFG &Cfg, RegionTree &Tree,
   }
 
   for (RegionId ChildId : LoopRegionIds) {
+    const std::vector<BlockId> &ChildBlocks = RegionBlocks[ChildId];
     RegionId ParentId = RootId;
+    std::size_t ParentSize = RegionBlocks.count(RootId) != 0
+                                 ? RegionBlocks[RootId].size()
+                                 : 0;
+    bool HasNonRootParent = false;
     for (RegionId CandidateParent : LoopRegionIds) {
       if (CandidateParent == ChildId) {
         continue;
       }
-      if (!isSubset(RegionBlocks[ChildId], RegionBlocks[CandidateParent])) {
+      const std::vector<BlockId> &CandidateBlocks =
+          RegionBlocks[CandidateParent];
+      // A parent region must strictly contain the child.  Do not compare
+      // against Root's block count: a non-Root loop may cover exactly all
+      // blocks of Root (for example when J1-a-2 atomic loop-group absorption
+      // pulls an inner loop and its private terminal exits into the outer
+      // loop), yet it is still the proper, innermost parent of the child.
+      if (CandidateBlocks.size() <= ChildBlocks.size() ||
+          !isSubset(ChildBlocks, CandidateBlocks)) {
         continue;
       }
-      if (RegionBlocks[CandidateParent].size() <
-          RegionBlocks[ParentId].size()) {
+      if (!HasNonRootParent || CandidateBlocks.size() < ParentSize) {
         ParentId = CandidateParent;
+        ParentSize = CandidateBlocks.size();
+        HasNonRootParent = true;
       }
     }
 

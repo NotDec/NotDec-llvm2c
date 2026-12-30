@@ -226,6 +226,10 @@ private:
 struct SAILRDeoptimizationPipelineOptions {
   SwitchDefaultCaseDuplicator::SharedDefaultRewriteMode SharedDefaultMode =
       SwitchDefaultCaseDuplicator::SharedDefaultRewriteMode::SyntheticGoto;
+  // Backend-specific bound for BoundedAcyclicJoinDuplication. The shared
+  // default stays at 2 so C/Wasm structuring behavior is unchanged; the
+  // Solidity backend opts into 3 when it constructs its SAILR structurer.
+  std::size_t BoundedJoinMaxPreds = 2;
 };
 
 SAILRDeoptimizationPipelineOptions &

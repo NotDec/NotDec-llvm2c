@@ -1353,6 +1353,7 @@ struct LoopBreakSite {
   bool NegateCondition = false;
   bool InlineTerminal = false;
   bool EmitGoto = false;
+  bool InlineBridge = false;
 };
 
 bool isTerminalGraphNode(const StructuredCFG &Cfg,
@@ -1399,6 +1400,71 @@ bool isInlineTerminalLoopExit(const StructuredCFG &Cfg,
             Tail->Terminator == TerminatorKind::Unreachable);
   }
   return isTerminalGraphNode(Cfg, Graph, CandidateId);
+}
+
+// J1-a-1: a single-predecessor exit bridge is a real CFG block whose only
+// entry is the current loop branch, whose only successor is the loop's follow
+// target, and whose terminator is an unconditional fallthrough.  It has no
+// internal loop or side exit, so the loop reducer may execute its body inside
+// the exiting branch and emit `break` to the follow block instead of a goto.
+bool isInlineBridgeLoopExit(const StructuredCFG &Cfg,
+                            const MutableRegionGraph &Graph,
+                            GraphNodeId CandidateId, GraphNodeId FollowId,
+                            GraphNodeId FromId) {
+  if (CandidateId == FollowId || CandidateId == FromId) {
+    return false;
+  }
+  const MutableRegionNode *Candidate = Graph.getNode(CandidateId);
+  const MutableRegionNode *From = Graph.getNode(FromId);
+  const MutableRegionNode *FollowNode = Graph.getNode(FollowId);
+  if (Candidate == nullptr || From == nullptr || FollowNode == nullptr ||
+      Candidate->ExternalPlaceholder || FollowNode->Blocks.empty() ||
+      Candidate->Preds.size() != 1 ||
+      Candidate->Preds[0] != FromId || Candidate->Succs.size() != 1 ||
+      Candidate->Succs[0] != FollowId) {
+    return false;
+  }
+  const BlockId FollowBlock = FollowNode->Blocks.front();
+  for (BlockId ExternalSucc : Candidate->ExternalSuccs) {
+    if (ExternalSucc != FollowBlock) {
+      return false;
+    }
+  }
+  if (Candidate->StructuredRoot != InvalidNodeId ||
+      Candidate->Blocks.size() != 1) {
+    return false;
+  }
+  const BlockId BridgeBlock = Candidate->Blocks.front();
+  const CFGBlock *Bridge = Cfg.getBlock(BridgeBlock);
+  if (Bridge == nullptr ||
+      Bridge->Terminator != TerminatorKind::Fallthrough ||
+      Bridge->Successors.size() != 1 ||
+      Bridge->Successors.front() != FollowBlock) {
+    return false;
+  }
+  // Re-check against the whole CFG: the bridge must be entered by exactly one
+  // edge from the current loop branch, never from outside the loop.
+  std::size_t PredEdgeCount = 0;
+  BlockId PredBlock = InvalidBlockId;
+  for (const CFGBlock &Block : Cfg.blocks()) {
+    for (BlockId Succ : Block.Successors) {
+      if (Succ == BridgeBlock) {
+        ++PredEdgeCount;
+        PredBlock = Block.Id;
+      }
+    }
+    if (Block.Terminator == TerminatorKind::Switch) {
+      for (const SwitchCase &Case : Block.Cases) {
+        if (Case.Target == BridgeBlock) {
+          return false;
+        }
+      }
+    }
+  }
+  if (PredEdgeCount != 1 || PredBlock != From->TailBlock) {
+    return false;
+  }
+  return true;
 }
 
 // Placeholder terminal exits live in the parent region.  The loop reducer
@@ -1505,6 +1571,42 @@ NodeId buildLoopInlineExitIfNode(const StructuredCFG &Cfg,
   return Tree.addNode(std::move(IfNode));
 }
 
+NodeId buildLoopBridgeExitBody(const StructuredCFG &Cfg,
+                               const MutableRegionNode &ExitNode,
+                               StructuredTree &Tree) {
+  StructuredNode Body;
+  Body.Kind = StructuredNodeKind::Sequence;
+  if (ExitNode.StructuredRoot != InvalidNodeId) {
+    Body.Children.push_back(ExitNode.StructuredRoot);
+  } else {
+    for (BlockId BlockId : ExitNode.Blocks) {
+      appendBlockLabel(BlockId, Body, Tree);
+      appendBlockBody(Cfg, BlockId, Body, Tree);
+    }
+  }
+  Body.Children.push_back(Tree.addNode(makeBreak()));
+  return Tree.addNode(std::move(Body));
+}
+
+NodeId buildLoopBridgeExitIfNode(const StructuredCFG &Cfg,
+                                 const MutableRegionNode &ExitNode,
+                                 const CFGBlock &Block, bool NegateCondition,
+                                 StructuredTree &Tree) {
+  StructuredNode IfNode;
+  IfNode.Kind = StructuredNodeKind::If;
+  IfNode.Block = Block.Id;
+  IfNode.Condition = Block.Condition;
+  IfNode.ConditionNegated = NegateCondition;
+  if (!Block.Successors.empty()) {
+    IfNode.TrueTarget = Block.Successors[0];
+  }
+  if (Block.Successors.size() > 1) {
+    IfNode.FalseTarget = Block.Successors[1];
+  }
+  IfNode.Then = buildLoopBridgeExitBody(Cfg, ExitNode, Tree);
+  return Tree.addNode(std::move(IfNode));
+}
+
 NodeId buildLoopGotoIfNode(const MutableRegionGraph &Graph,
                            const LoopBreakSite &Site, const CFGBlock &Block,
                            StructuredTree &Tree) {
@@ -1531,9 +1633,21 @@ NodeId buildLoopBodyWithBreak(const StructuredCFG &Cfg,
                               const MutableRegionGraph &Graph,
                               const std::vector<GraphNodeId> &BodyIds,
                               const std::vector<LoopBreakSite> &BreakSites,
-                              StructuredTree &Tree) {
+                              StructuredTree &Tree,
+                              const std::vector<BlockId> *HeaderBlocks = nullptr,
+                              const CFGBlock *HeaderTail = nullptr,
+                              bool HeaderBreakNegate = false) {
   StructuredNode Sequence;
   Sequence.Kind = StructuredNodeKind::Sequence;
+
+  if (HeaderBlocks != nullptr && HeaderTail != nullptr) {
+    for (BlockId Block : *HeaderBlocks) {
+      appendBlockLabel(Block, Sequence, Tree);
+      appendBlockBody(Cfg, Block, Sequence, Tree);
+    }
+    Sequence.Children.push_back(
+        buildBreakIfNode(*HeaderTail, HeaderBreakNegate, Tree));
+  }
 
   std::map<GraphNodeId, const LoopBreakSite *> SiteByNode;
   for (const LoopBreakSite &Site : BreakSites) {
@@ -1558,6 +1672,12 @@ NodeId buildLoopBodyWithBreak(const StructuredCFG &Cfg,
         const MutableRegionNode *ExitNode = Graph.getNode(BreakSite.ExitNode);
         if (ExitNode != nullptr) {
           Sequence.Children.push_back(buildLoopInlineExitIfNode(
+              Cfg, *ExitNode, *Tail, BreakSite.NegateCondition, Tree));
+        }
+      } else if (BreakSite.InlineBridge) {
+        const MutableRegionNode *ExitNode = Graph.getNode(BreakSite.ExitNode);
+        if (ExitNode != nullptr) {
+          Sequence.Children.push_back(buildLoopBridgeExitIfNode(
               Cfg, *ExitNode, *Tail, BreakSite.NegateCondition, Tree));
         }
       } else if (BreakSite.EmitGoto) {
@@ -1634,6 +1754,10 @@ bool collectLinearLoopBodyWithBreak(
         isInlineTerminalLoopExit(Cfg, Graph, TrueId, FollowId, CurrentId);
     const bool FalseInline =
         isInlineTerminalLoopExit(Cfg, Graph, FalseId, FollowId, CurrentId);
+    const bool TrueBridge =
+        isInlineBridgeLoopExit(Cfg, Graph, TrueId, FollowId, CurrentId);
+    const bool FalseBridge =
+        isInlineBridgeLoopExit(Cfg, Graph, FalseId, FollowId, CurrentId);
     const bool TrueGoto =
         isPlaceholderTerminalLoopExit(Cfg, Graph, TrueId, FollowId, CurrentId);
     const bool FalseGoto = isPlaceholderTerminalLoopExit(
@@ -1644,20 +1768,24 @@ bool collectLinearLoopBodyWithBreak(
     const bool FalseLegacy =
         isPlaceholderTerminalReturnLoopExit(Cfg, Graph, FalseId, FollowId,
                                             CurrentId);
-    const bool TrueExit = TrueBreak || TrueInline || TrueGoto;
-    const bool FalseExit = FalseBreak || FalseInline || FalseGoto;
+    const bool TrueExit = TrueBreak || TrueInline || TrueBridge || TrueGoto;
+    const bool FalseExit = FalseBreak || FalseInline || FalseBridge || FalseGoto;
     if (TrueExit == FalseExit) {
       return false;
     }
     if (TrueExit) {
       bool Inline = TrueInline;
+      bool Bridge = TrueBridge;
       bool Goto = TrueGoto && !TrueLegacy;
-      BreakSites.push_back({CurrentId, TrueId, false, Inline, Goto});
+      BreakSites.push_back(
+          {CurrentId, TrueId, false, Inline, Goto, Bridge});
       CurrentId = FalseId;
     } else {
       bool Inline = FalseInline;
+      bool Bridge = FalseBridge;
       bool Goto = FalseGoto && !FalseLegacy;
-      BreakSites.push_back({CurrentId, FalseId, true, Inline, Goto});
+      BreakSites.push_back(
+          {CurrentId, FalseId, true, Inline, Goto, Bridge});
       CurrentId = TrueId;
     }
 
@@ -1792,7 +1920,8 @@ bool reduceLinearWhileOnce(const StructuredCFG &Cfg, const Region &R,
 bool reduceLinearWhileWithBreakOnce(const StructuredCFG &Cfg, const Region &R,
                                     MutableRegionGraph &Graph,
                                     StructuredTree &Tree,
-                                    RegionOverlay *Overlay) {
+                                    RegionOverlay *Overlay,
+                                    bool AllowNonBridge) {
   for (GraphNodeId HeaderId : Graph.activeNodes()) {
     const MutableRegionNode *Header = Graph.getNode(HeaderId);
     if (Header == nullptr || Header->Blocks.size() != 1 ||
@@ -1802,7 +1931,7 @@ bool reduceLinearWhileWithBreakOnce(const StructuredCFG &Cfg, const Region &R,
 
     const CFGBlock *Tail = Cfg.getBlock(Header->Blocks.back());
     if (Tail == nullptr || Tail->Terminator != TerminatorKind::Branch ||
-        !Tail->Statements.empty() || Tail->Successors.size() != 2) {
+        Tail->Successors.size() != 2) {
       continue;
     }
 
@@ -1835,6 +1964,19 @@ bool reduceLinearWhileWithBreakOnce(const StructuredCFG &Cfg, const Region &R,
     if (BodyEntryId == InvalidGraphNodeId || FollowId == InvalidGraphNodeId) {
       continue;
     }
+    const bool HasHeaderStatements = !Tail->Statements.empty();
+    const bool HasInlineBridge = std::any_of(
+        BreakSites.begin(), BreakSites.end(),
+        [](const LoopBreakSite &Site) { return Site.InlineBridge; });
+    if (!AllowNonBridge && !HasInlineBridge) {
+      continue;
+    }
+    if (HasHeaderStatements && !HasInlineBridge) {
+      // Preserve the established statementless-header while schema; only the
+      // new exit-bridge inlining path may lower a statementful header into an
+      // explicit infinite loop with a break guard below.
+      continue;
+    }
 
     std::vector<GraphNodeId> Members;
     Members.push_back(HeaderId);
@@ -1847,8 +1989,10 @@ bool reduceLinearWhileWithBreakOnce(const StructuredCFG &Cfg, const Region &R,
       const MutableRegionNode *ExitNode = Graph.getNode(BreakSite.ExitNode);
       bool LegacyPlaceholderBreak =
           ExitNode != nullptr && ExitNode->ExternalPlaceholder &&
-          !BreakSite.EmitGoto && !BreakSite.InlineTerminal;
-      if ((BreakSite.InlineTerminal || LegacyPlaceholderBreak) &&
+          !BreakSite.EmitGoto && !BreakSite.InlineTerminal &&
+          !BreakSite.InlineBridge;
+      if ((BreakSite.InlineTerminal || BreakSite.InlineBridge ||
+           LegacyPlaceholderBreak) &&
           std::find(Members.begin(), Members.end(), BreakSite.ExitNode) ==
               Members.end()) {
         Members.push_back(BreakSite.ExitNode);
@@ -1858,17 +2002,26 @@ bool reduceLinearWhileWithBreakOnce(const StructuredCFG &Cfg, const Region &R,
       continue;
     }
 
-    StructuredNode WhileNode;
-    WhileNode.Kind = StructuredNodeKind::While;
-    WhileNode.Block = Tail->Id;
-    WhileNode.BreakTarget = graphNodeEntryBlock(Graph, FollowId);
-    WhileNode.Condition = Tail->Condition;
-    WhileNode.ConditionNegated = NegateCondition;
-    WhileNode.Body =
-        buildLoopBodyWithBreak(Cfg, Graph, BodyIds, BreakSites, Tree);
+    StructuredNode LoopNode;
+    if (HasHeaderStatements) {
+      LoopNode.Kind = StructuredNodeKind::InfiniteLoop;
+      LoopNode.Block = Header->Blocks.front();
+      LoopNode.BreakTarget = graphNodeEntryBlock(Graph, FollowId);
+      LoopNode.Body = buildLoopBodyWithBreak(
+          Cfg, Graph, BodyIds, BreakSites, Tree, &Header->Blocks, Tail,
+          /*HeaderBreakNegate=*/FollowId == FalseId);
+    } else {
+      LoopNode.Kind = StructuredNodeKind::While;
+      LoopNode.Block = Tail->Id;
+      LoopNode.BreakTarget = graphNodeEntryBlock(Graph, FollowId);
+      LoopNode.Condition = Tail->Condition;
+      LoopNode.ConditionNegated = NegateCondition;
+      LoopNode.Body =
+          buildLoopBodyWithBreak(Cfg, Graph, BodyIds, BreakSites, Tree);
+    }
 
     collapseNodesAndSyncOverlay(Cfg, Graph, Overlay, Members, Header->Block,
-                                Tree.addNode(std::move(WhileNode)),
+                                Tree.addNode(std::move(LoopNode)),
                                 /*SelfLoop=*/true,
                                 /*DropRefinementMarks=*/true);
     return true;
@@ -8454,6 +8607,21 @@ BlockId chooseNaturalLoopSuccessor(const MutableRegionGraph &Graph,
       });
 }
 
+bool isBlockInGraphMembers(const MutableRegionGraph &Graph,
+                           const std::set<GraphNodeId> &MemberSet,
+                           BlockId Block) {
+  if (Block == InvalidBlockId) {
+    return false;
+  }
+  for (GraphNodeId MemberId : MemberSet) {
+    const MutableRegionNode *Node = Graph.getNode(MemberId);
+    if (Node != nullptr && containsBlock(Node->Blocks, Block)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 BlockId findGraphWhileSuccessor(const StructuredCFG &Cfg,
                                 const MutableRegionGraph &Graph,
                                 const std::set<GraphNodeId> &MemberSet,
@@ -8483,11 +8651,17 @@ BlockId findGraphWhileSuccessor(const StructuredCFG &Cfg,
   if (TrueInLoop == FalseInLoop) {
     return InvalidBlockId;
   }
-  return TrueInLoop ? HeadBlock->Successors[1] : HeadBlock->Successors[0];
+  BlockId ExitBlock =
+      TrueInLoop ? HeadBlock->Successors[1] : HeadBlock->Successors[0];
+  if (isBlockInGraphMembers(Graph, MemberSet, ExitBlock)) {
+    return InvalidBlockId;
+  }
+  return ExitBlock;
 }
 
 BlockId findGraphDoWhileSuccessor(const StructuredCFG &Cfg,
                                   const MutableRegionGraph &Graph,
+                                  const std::set<GraphNodeId> &MemberSet,
                                   BlockId LatchBlockId,
                                   GraphNodeId HeadId) {
   if (LatchBlockId == InvalidBlockId) {
@@ -8507,7 +8681,12 @@ BlockId findGraphDoWhileSuccessor(const StructuredCFG &Cfg,
   if (TrueIsHead == FalseIsHead) {
     return InvalidBlockId;
   }
-  return TrueIsHead ? LatchBlock->Successors[1] : LatchBlock->Successors[0];
+  BlockId ExitBlock =
+      TrueIsHead ? LatchBlock->Successors[1] : LatchBlock->Successors[0];
+  if (isBlockInGraphMembers(Graph, MemberSet, ExitBlock)) {
+    return InvalidBlockId;
+  }
+  return ExitBlock;
 }
 
 struct NonFollowExitVirtualizationResult {
@@ -9094,6 +9273,10 @@ bool makeGraphDoWhileLoop(const StructuredCFG &Cfg,
   }
   BlockId ExitBlock =
       TrueIsHead ? LatchBlock->Successors[1] : LatchBlock->Successors[0];
+  if (std::find(LoopRegion.Blocks.begin(), LoopRegion.Blocks.end(),
+                ExitBlock) != LoopRegion.Blocks.end()) {
+    return false;
+  }
   if (ExitBlock != LoopRegion.Successors.front()) {
     return false;
   }
@@ -9319,14 +9502,24 @@ bool reduceGraphNaturalLoopOnce(const StructuredCFG &Cfg, const Region &R,
         findGraphWhileSuccessor(Cfg, Graph, MemberSet, HeadId);
     BlockId DoWhileFollowBlock =
         BackEdgeCount == 1
-            ? findGraphDoWhileSuccessor(Cfg, Graph, LatchBlock, HeadId)
+            ? findGraphDoWhileSuccessor(Cfg, Graph, MemberSet, LatchBlock,
+                                        HeadId)
             : InvalidBlockId;
+    if (isBlockInGraphMembers(Graph, MemberSet, WhileFollowBlock)) {
+      WhileFollowBlock = InvalidBlockId;
+    }
+    if (isBlockInGraphMembers(Graph, MemberSet, DoWhileFollowBlock)) {
+      DoWhileFollowBlock = InvalidBlockId;
+    }
     bool PreferDoWhile = WhileFollowBlock == InvalidBlockId &&
                          DoWhileFollowBlock != InvalidBlockId;
 
     BlockId FollowBlock = PreferDoWhile ? DoWhileFollowBlock : WhileFollowBlock;
     if (FollowBlock == InvalidBlockId) {
       FollowBlock = chooseNaturalLoopSuccessor(Graph, MemberSet, Successors);
+    }
+    if (isBlockInGraphMembers(Graph, MemberSet, FollowBlock)) {
+      FollowBlock = InvalidBlockId;
     }
 
     Region LoopRegion;
@@ -9410,7 +9603,9 @@ bool reduceGraphNaturalLoopOnce(const StructuredCFG &Cfg, const Region &R,
                                  Graph, Tree, Overlay);
 
     StructuredNode LoopNode;
-    bool CanTryDoWhile = PreferDoWhile || Successors.size() <= 1;
+    bool CanTryDoWhile =
+        PreferDoWhile ||
+        (Successors.size() <= 1 && DoWhileFollowBlock != InvalidBlockId);
     if ((!PreferDoWhile &&
          makeGraphWhileLoop(Cfg, Graph, Members, MemberSet, LoopRegion, HeadId,
                             Tree, LoopNode)) ||
@@ -9744,8 +9939,8 @@ bool PhoenixStructurer::analyzeCyclic(const StructuredCFG &Cfg,
   if (reduceLinearWhileOnce(Cfg, R, Graph, Tree, Overlay)) {
     return true;
   }
-  if (useImprovedCyclicSchemas() &&
-      reduceLinearWhileWithBreakOnce(Cfg, R, Graph, Tree, Overlay)) {
+  if (reduceLinearWhileWithBreakOnce(Cfg, R, Graph, Tree, Overlay,
+                                     useImprovedCyclicSchemas())) {
     return true;
   }
   if (reduceLinearDoWhileOnce(Cfg, R, Graph, Tree, Overlay)) {
