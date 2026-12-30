@@ -176,6 +176,8 @@ void renderStructuredNode(const StructuredTree &Tree,
                           const IndicatorVarNameMap *IndicatorNames = nullptr);
 std::string llvmValueDebugName(const llvm::Value &V, llvm::StringRef Prefix);
 std::optional<llvm::APInt> constantIntValue(const llvm::Value *V);
+std::optional<llvm::APInt>
+uniformCallsiteConstantArg(const llvm::Value *V);
 bool isAllOnesConstant(const llvm::Value *V);
 bool isZeroConstant(const llvm::Value *V);
 std::optional<llvm::APInt> constantIntToPtrValue(const llvm::Value *V);
@@ -197,6 +199,7 @@ const llvm::Value *bitwiseNotOperand(const llvm::BinaryOperator &Op);
 bool rightOperandNeedsSamePrecedenceParentheses(llvm::StringRef Operator);
 bool leftOperandNeedsSamePrecedenceParentheses(llvm::StringRef Operator);
 bool isRenderedHelperCall(const llvm::CallBase &Call);
+bool isTraceNonClobberingCall(const llvm::CallBase &Call);
 bool isStorageReadCall(const llvm::CallBase &Call);
 bool isStateReadIntrinsic(const llvm::CallBase &Call);
 bool isSideEffectingEvmIntrinsic(const llvm::CallBase &Call);
@@ -407,6 +410,14 @@ bool isDynamicAbiType(llvm::StringRef Type);
 bool isSupportedDynamicEventAbiType(llvm::StringRef Type);
 bool knownEventHasDynamicData(const BodyBuilder::KnownEventSpec &Spec);
 bool eventTypeNeedsMemoryLocation(llvm::StringRef Type);
+std::optional<unsigned> eventDataWordCount(const llvm::CallBase &Call);
+enum class ConstSlotOverlap { ExactMatch, Disjoint, Clobber };
+ConstSlotOverlap classifyConstSlotStore(const llvm::StoreInst &Store,
+                                        std::uint64_t SlotStart,
+                                        std::uint64_t SlotBytes);
+bool isFreeMemoryPointerDerived(const llvm::Value *V, unsigned Depth = 0);
+std::optional<const llvm::Value *>
+resolveConst64LoadStoredValue(const llvm::LoadInst &Load);
 bool resolveEventDataRange(const llvm::Instruction &I,
                            ExprPtr &OffsetExpr, ExprPtr &LengthExpr,
                            bool PreserveState = false);
