@@ -2018,6 +2018,11 @@ void renderStructuredNode(const StructuredTree &Tree,
       }
       break;
     }
+    // A rendered empty continuation branch (`else { }`) carries no statements
+    // and no block/goto anchors; omit it instead of printing a no-op else.
+    if (If.Else != nullptr && If.Else->Statements.empty()) {
+      If.Else.reset();
+    }
     Out.Statements.push_back(makeStmt(std::move(If)));
     break;
   }
@@ -2105,6 +2110,9 @@ void renderStructuredNode(const StructuredTree &Tree,
                 If.Else = makeBlock(Block{});
                 renderStructuredNode(Tree, Payloads, Node->Default,
                                      *If.Else, SwitchCtx);
+                if (If.Else != nullptr && If.Else->Statements.empty()) {
+                  If.Else.reset();
+                }
               }
             } else {
               If.Else = makeBlock(Block{});
