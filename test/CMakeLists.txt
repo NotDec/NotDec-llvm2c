@@ -271,6 +271,27 @@ add_test(NAME s19-c1-2-readability
   COMMAND s19-c1-2-readability-test
 )
 
+add_executable(s20-c1-1-intrinsics-and-member-paren-test
+  s20_c1_1_intrinsics_and_member_paren_test.cpp
+)
+target_link_libraries(s20-c1-1-intrinsics-and-member-paren-test
+  PRIVATE
+  notdec-backend-c
+)
+target_compile_definitions(s20-c1-1-intrinsics-and-member-paren-test PRIVATE
+  NOTDEC_TEST_CLANG_PATH="${NOTDEC_TEST_LOCAL_CLANG}"
+)
+add_test(NAME s20-c1-1-intrinsics-and-member-paren
+  COMMAND s20-c1-1-intrinsics-and-member-paren-test
+)
+
+add_test(NAME s20-c1-1-e2e
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/s20_c1_1_intrinsics_and_member_paren_test.py
+          --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>
+          --notdec $<TARGET_FILE:notdec>
+          --clang "${NOTDEC_TEST_LOCAL_CLANG}"
+)
+
 add_test(NAME s16-lowering-regressions
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/s16_lowering_regressions.py
           --notdec-llvm2c $<TARGET_FILE:notdec-llvm2c-exe>

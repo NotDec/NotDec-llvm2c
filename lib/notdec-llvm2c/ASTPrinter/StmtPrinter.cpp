@@ -1956,9 +1956,34 @@ static bool isImplicitThis(const Expr *E) {
 
 void StmtPrinter::VisitMemberExpr(MemberExpr *Node) {
   if (!Policy.SuppressImplicitBase || !isImplicitThis(Node->getBase())) {
-    PrintExpr(Node->getBase());
+    // Drop redundant parentheses around simple postfix/atomic member bases:
+    // `(p)->f` -> `p->f`, `((p))->f` -> `p->f`, and
+    // `ParenExpr(ImplicitCastExpr(DeclRefExpr))` -> `p->f`.  Parentheses around
+    // casts, unary/binary/conditional expressions and literals are required
+    // for precedence/semantics and must be preserved.
+    Expr *UnwrappedBase = Node->getBase();
+    while (UnwrappedBase != nullptr) {
+      if (auto *PE = dyn_cast<ParenExpr>(UnwrappedBase)) {
+        UnwrappedBase = PE->getSubExpr();
+        continue;
+      }
+      if (auto *ICE = dyn_cast<ImplicitCastExpr>(UnwrappedBase)) {
+        UnwrappedBase = ICE->getSubExpr();
+        continue;
+      }
+      break;
+    }
+    const bool CanDropParens =
+        UnwrappedBase != nullptr &&
+        (isa<DeclRefExpr>(UnwrappedBase) ||
+         isa<MemberExpr>(UnwrappedBase) ||
+         isa<ArraySubscriptExpr>(UnwrappedBase) ||
+         isa<CallExpr>(UnwrappedBase));
+    PrintExpr(CanDropParens ? UnwrappedBase : Node->getBase());
 
-    auto *ParentMember = dyn_cast<MemberExpr>(Node->getBase());
+    auto *ParentMember =
+        UnwrappedBase != nullptr ? dyn_cast<MemberExpr>(UnwrappedBase)
+                                 : nullptr;
     FieldDecl *ParentDecl =
         ParentMember ? dyn_cast<FieldDecl>(ParentMember->getMemberDecl())
                      : nullptr;

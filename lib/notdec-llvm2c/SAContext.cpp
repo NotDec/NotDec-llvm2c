@@ -11,6 +11,7 @@
 #include <clang/Analysis/CFG.h>
 #include <clang/Basic/TargetInfo.h>
 #include <clang/Basic/TokenKinds.h>
+#include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -79,13 +80,12 @@ SAContext::createFunctionDecl(TranslationUnitDecl *TUD, const char *Name,
   }
   clang::FunctionDecl *FD = nullptr;
   // create function type
-  auto FTy = getASTContext().getFunctionType(
-      RetTy, ParamTys, clang::FunctionProtoType::ExtProtoInfo());
+  clang::FunctionProtoType::ExtProtoInfo EPI;
+  EPI.Variadic = isVariadic;
+  auto FTy = getASTContext().getFunctionType(RetTy, ParamTys, EPI);
 
   // create function decl
   clang::IdentifierInfo *II = getIdentifierInfo(Name);
-  clang::FunctionProtoType::ExtProtoInfo EPI;
-  EPI.Variadic = isVariadic;
   FD = clang::FunctionDecl::Create(
       getASTContext(), TUD, clang::SourceLocation(), clang::SourceLocation(),
       II, FTy, nullptr, clang::SC_Extern);
@@ -305,6 +305,10 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
       Intrinsic::maxnum,   Intrinsic::minnum,    Intrinsic::maximum,
       Intrinsic::minimum,  Intrinsic::nearbyint, Intrinsic::smin,
       Intrinsic::smax,     Intrinsic::umin,      Intrinsic::umax,
+      Intrinsic::ucmp,     Intrinsic::scmp,      Intrinsic::vastart,
+      Intrinsic::vaend,    Intrinsic::vacopy,    Intrinsic::sqrt,
+      Intrinsic::round,    Intrinsic::floor,     Intrinsic::ceil,
+      Intrinsic::trunc,    Intrinsic::rint,      Intrinsic::fabs,
   };
 
   auto *TUD = AM->getFunctionDeclarations();
@@ -365,6 +369,141 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
     return NewDecl;
   };
 
+  auto getMathBaseName = [](llvm::Intrinsic::ID ID) -> const char * {
+    switch (ID) {
+    case llvm::Intrinsic::sqrt:
+      return "sqrt";
+    case llvm::Intrinsic::round:
+      return "round";
+    case llvm::Intrinsic::floor:
+      return "floor";
+    case llvm::Intrinsic::ceil:
+      return "ceil";
+    case llvm::Intrinsic::trunc:
+      return "trunc";
+    case llvm::Intrinsic::rint:
+      return "rint";
+    case llvm::Intrinsic::fabs:
+      return "fabs";
+    default:
+      return nullptr;
+    }
+  };
+
+  // Shared fallback for general/unsupported intrinsic declarations: reuse a
+  // compatible escaped-name declaration or synthesize one from the IR
+  // signature. TypeBuilder lowering diagnostics are preserved so degraded
+  // signatures (e.g. vector types lowered to byte arrays) remain visible.
+  // Incompatible existing names get a `_1`, `_2`, ... suffix so we never emit
+  // duplicate C declarations or an unhandled-intrinsic warning.
+  auto getOrCreateGenericIntrinsicDecl =
+      [&](llvm::Function &F) -> clang::FunctionDecl * {
+    clang::ASTContext &Ctx = getASTContext();
+    QualType RetTy = getTypeBuilder().visitType(*F.getReturnType());
+    llvm::SmallVector<QualType, 4> ParamTys;
+    for (auto &Arg : F.args()) {
+      QualType ParamTy = getTypeBuilder().visitType(*Arg.getType());
+      if (ParamTy.isNull()) {
+        ParamTy = Ctx.VoidPtrTy;
+      }
+      ParamTys.push_back(ParamTy);
+    }
+    if (RetTy.isNull()) {
+      RetTy = Ctx.VoidTy;
+    }
+    // createFunctionDecl rewrites array/function return types to void* and
+    // emits a warning for them.  Signature matching must compare against that
+    // effective return type, while createFunctionDecl still receives the
+    // original RetTy so it can report the downgrade exactly once.
+    const bool RetRewritten =
+        RetTy->isArrayType() || RetTy->isFunctionType();
+    QualType EffectiveRetTy = RetRewritten ? Ctx.VoidPtrTy : RetTy;
+
+    auto SameTy = [&](QualType A, QualType B) -> bool {
+      if (Ctx.hasSameUnqualifiedType(A, B)) {
+        return true;
+      }
+      QualType DA = A->isArrayType() ? Ctx.getDecayedType(A) : A;
+      QualType DB = B->isArrayType() ? Ctx.getDecayedType(B) : B;
+      return Ctx.hasSameUnqualifiedType(DA, DB);
+    };
+    auto SameSignature = [&](clang::FunctionDecl *Existing) -> bool {
+      if (Existing == nullptr || Existing->isVariadic() != F.isVarArg() ||
+          Existing->getNumParams() != ParamTys.size()) {
+        return false;
+      }
+      if (!SameTy(Existing->getReturnType(), EffectiveRetTy)) {
+        return false;
+      }
+      for (unsigned I = 0; I < ParamTys.size(); ++I) {
+        if (!SameTy(Existing->getParamDecl(I)->getType(), ParamTys[I])) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    std::string BaseName = escapeName(F.getName().str());
+    std::string Candidate = BaseName;
+    for (unsigned Suffix = 1;; ++Suffix) {
+      clang::FunctionDecl *Existing =
+          AM->getFuncDeclaration(Candidate.c_str());
+      if (Existing == nullptr) {
+        break;
+      }
+      if (SameSignature(Existing)) {
+        return Existing;
+      }
+      Candidate = BaseName + "_" + std::to_string(Suffix);
+    }
+
+    llvm::SmallVector<std::string, 4> NameStorage;
+    llvm::SmallVector<const char *, 4> Names;
+    NameStorage.reserve(ParamTys.size());
+    Names.reserve(ParamTys.size());
+    for (unsigned I = 0; I < ParamTys.size(); ++I) {
+      NameStorage.push_back("a" + std::to_string(I));
+      Names.push_back(NameStorage.back().c_str());
+    }
+    auto *NewDecl = createFunctionDecl(TUD, Candidate.c_str(), Names, ParamTys,
+                                       RetTy, F.isVarArg());
+    TUD->addDecl(NewDecl);
+    return NewDecl;
+  };
+
+  // Scalar C99 math intrinsics map to the standard libm entry points:
+  // float -> <base>f, double -> <base>, and x86_fp80 -> <base>l only when
+  // the target ABI's long double is x87 80-bit extended.  Vector/half/
+  // bfloat/fp128, x86_fp80 on targets with a different long double format,
+  // or mismatched signatures fall through to the generic escaped-name
+  // declaration path (GeneralHandlingIntrinsicID).
+  std::string MathCName;
+  QualType MathTy;
+  if (const char *MathBase = getMathBaseName(F.getIntrinsicID())) {
+    if (F.arg_size() == 1 && !F.isVarArg() &&
+        F.getArg(0)->getType() == F.getReturnType()) {
+      llvm::Type *RetTy = F.getReturnType();
+      clang::ASTContext &Ctx = getASTContext();
+      const char *Suffix = nullptr;
+      if (RetTy->isFloatTy()) {
+        MathTy = Ctx.FloatTy;
+        Suffix = "f";
+      } else if (RetTy->isDoubleTy()) {
+        MathTy = Ctx.DoubleTy;
+        Suffix = "";
+      } else if (RetTy->isX86_FP80Ty()) {
+        if (&Ctx.getTargetInfo().getLongDoubleFormat() ==
+            &llvm::APFloat::x87DoubleExtended()) {
+          MathTy = Ctx.LongDoubleTy;
+          Suffix = "l";
+        }
+      }
+      if (Suffix != nullptr && !MathTy.isNull()) {
+        MathCName = std::string(MathBase) + Suffix;
+      }
+    }
+  }
+
   // Scalar 16/32/64-bit llvm.bswap lowers to the Clang/GCC builtin
   // __builtin_bswap{16,32,64}.  The FunctionDecl is synthetic and is
   // intentionally not added to TUD so no redundant extern llvm_bswap_*
@@ -412,15 +551,20 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
     //                                   i1 false)
     // void *memmove(void *destination, const void *source, size_t num);
     FD = resolveMemDecl("memmove", llvm::Intrinsic::memmove);
-  } else if (F.getIntrinsicID() == llvm::Intrinsic::fabs) {
-    if (auto F1 = AM->getFuncDeclaration("fabs")) {
-      return F1;
+  } else if (!MathCName.empty()) {
+    clang::ASTContext &Ctx = getASTContext();
+    if (auto *F1 = AM->getFuncDeclaration(MathCName.c_str())) {
+      if (!F1->isVariadic() && F1->getNumParams() == 1 &&
+          Ctx.hasSameUnqualifiedType(F1->getReturnType(), MathTy) &&
+          Ctx.hasSameUnqualifiedType(F1->getParamDecl(0)->getType(),
+                                     MathTy)) {
+        return F1;
+      }
+      return getOrCreateGenericIntrinsicDecl(F);
     }
     const char *Names[] = {"x"};
-    QualType RetTy = getTypeBuilder().visitType(*F.getReturnType());
-    QualType ParamTys[1] = {RetTy};
-
-    FD = createFunctionDecl(TUD, "fabs", Names, ParamTys, RetTy);
+    QualType ParamTys[1] = {MathTy};
+    FD = createFunctionDecl(TUD, MathCName.c_str(), Names, ParamTys, MathTy);
     TUD->addDecl(FD);
   } else if (F.getIntrinsicID() == llvm::Intrinsic::stacksave) {
     // clang emits the stack save/restore pair for VLA-like allocations; map it
@@ -471,29 +615,7 @@ clang::FunctionDecl *SAContext::getIntrinsic(llvm::Function &F) {
     FD = createFunctionDecl(TUD, "abs", Names, ParamTys, RetTy);
     TUD->addDecl(FD);
   } else if (GeneralHandlingIntrinsicID.count(F.getIntrinsicID())) {
-    // general handling
-    auto CFName = escapeName(F.getName().str());
-    if (auto F1 = AM->getFuncDeclaration(CFName.c_str())) {
-      return F1;
-    }
-    QualType RetTy = getTypeBuilder().visitType(*F.getReturnType());
-    std::list<std::array<char, 3>> NamesBuf;
-    llvm::SmallVector<const char *> Names;
-    llvm::SmallVector<QualType> ParamTys;
-    long i = 1;
-    for (auto &Arg : F.args()) {
-      assert(i <= 9);
-      NamesBuf.emplace_back();
-      NamesBuf.back()[0] = 'a';
-      NamesBuf.back()[1] = static_cast<char>(('0' + i));
-      NamesBuf.back()[2] = '\x00';
-      Names.push_back(NamesBuf.back().data());
-      ParamTys.push_back(getTypeBuilder().visitType(*Arg.getType()));
-      i++;
-    }
-
-    FD = createFunctionDecl(TUD, CFName.c_str(), Names, ParamTys, RetTy);
-    TUD->addDecl(FD);
+    FD = getOrCreateGenericIntrinsicDecl(F);
   } else if (F.getIntrinsicID() == llvm::Intrinsic::fmuladd) {
     // clang contracts `a * b + c` into llvm.fmuladd by default.  A fused call
     // is a legal choice for fmuladd (LangRef allows either), and fma/fmaf are
