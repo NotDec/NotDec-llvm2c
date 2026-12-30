@@ -6,7 +6,19 @@
 #include "notdec-backends/Structuring/SAILRDeoptimization.h"
 #include "notdec-backends/Structuring/RegionSimplifier.h"
 #include "notdec-backends/Structuring/SAILRStructurer.h"
+#include "notdec-backends/Structuring/StructuralKey.h"
 #include "notdec-backends/Structuring/StructurerRegistry.h"
+
+#include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
 
 #include <algorithm>
 #include <chrono>
@@ -15,6 +27,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -5203,6 +5216,313 @@ void testIndicatorFallbackDepthAndStateLimits() {
   }
 }
 
+std::uint64_t naiveStructuralKey(
+    const llvm::Value *V, unsigned Depth,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &Active) {
+  constexpr unsigned MaxDepth = 32;
+  constexpr std::uint64_t CycleKey = 0x9e3779b97f4a7c15ULL;
+  constexpr std::uint64_t DepthKey = 0xbf58476d1ce4e5b9ULL;
+  constexpr std::uint64_t NullKey = 0x94d049bb133111ebULL;
+  auto TypeKind = [](const llvm::Value *Val, llvm::StringRef Kind) {
+    return llvm::hash_combine(
+        Kind, Val->getType()->getTypeID(),
+        Val->getType()->isSized()
+            ? Val->getType()->getPrimitiveSizeInBits().getFixedValue()
+            : 0);
+  };
+  if (V == nullptr) {
+    return NullKey;
+  }
+  if (Depth >= MaxDepth) {
+    return llvm::hash_combine(TypeKind(V, "depth"), DepthKey);
+  }
+  if (!Active.insert(V).second) {
+    return CycleKey;
+  }
+  auto Key = [&](const llvm::Value *Operand) {
+    return naiveStructuralKey(Operand, Depth + 1, Active);
+  };
+  std::uint64_t Result = NullKey;
+  if (const auto *Int = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    Result = llvm::hash_combine("const", Int->getType()->getIntegerBitWidth(),
+                                llvm::hash_value(Int->getValue()));
+  } else if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(V)) {
+    Result =
+        llvm::hash_combine("arg", Arg->getArgNo(), Arg->getType()->getTypeID());
+  } else if (const auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    std::uint64_t L = Key(Op->getOperand(0));
+    std::uint64_t R = Key(Op->getOperand(1));
+    const unsigned Opcode = Op->getOpcode();
+    const bool Commutative = Opcode == llvm::Instruction::Add ||
+                             Opcode == llvm::Instruction::Mul ||
+                             Opcode == llvm::Instruction::And ||
+                             Opcode == llvm::Instruction::Or ||
+                             Opcode == llvm::Instruction::Xor;
+    Result = Commutative
+                 ? llvm::hash_combine("binop", Opcode, std::min(L, R),
+                                      std::max(L, R))
+                 : llvm::hash_combine("binop", Opcode, L, R);
+  } else if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    Result = llvm::hash_combine("phi", Phi->getNumIncomingValues());
+    for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I) {
+      Result = llvm::hash_combine(Result, Key(Phi->getIncomingValue(I)));
+    }
+  } else {
+    Result = TypeKind(V, "value");
+  }
+  Active.erase(V);
+  return Result;
+}
+
+void testStructuralKeySharedDagCache() {
+  llvm::LLVMContext Context;
+  auto Module = std::make_unique<llvm::Module>("m", Context);
+  llvm::Type *I256 = llvm::Type::getIntNTy(Context, 256);
+  llvm::FunctionType *FnTy =
+      llvm::FunctionType::get(I256, {I256}, false);
+  llvm::Function *F = llvm::Function::Create(
+      FnTy, llvm::GlobalValue::ExternalLinkage, "dag", Module.get());
+  llvm::BasicBlock *BB = llvm::BasicBlock::Create(Context, "entry", F);
+  llvm::IRBuilder<> Builder(BB);
+  std::vector<llvm::Value *> Layers;
+  Layers.push_back(F->getArg(0));
+  const unsigned LayerCount = 30;
+  for (unsigned I = 1; I <= LayerCount; ++I) {
+    Layers.push_back(Builder.CreateAdd(Layers.back(), Layers.back(),
+                                       "x" + std::to_string(I)));
+  }
+  Builder.CreateRet(Layers.back());
+
+  StructuralKeyCache Cache;
+  const std::uint64_t CachedKey = Cache.key(Layers.back());
+  check(Cache.key(Layers.back()) == CachedKey,
+        "shared 30-layer DAG repeated query returns stable cached key");
+  check(Cache.size() == LayerCount + 1,
+        "shared 30-layer DAG caches every layer exactly once");
+
+  std::uint64_t Expected = llvm::hash_combine(
+      "arg", F->getArg(0)->getArgNo(), F->getArg(0)->getType()->getTypeID());
+  const unsigned AddOpcode =
+      llvm::cast<llvm::BinaryOperator>(Layers[1])->getOpcode();
+  for (unsigned I = 1; I <= LayerCount; ++I) {
+    const std::uint64_t L = Expected;
+    const std::uint64_t R = Expected;
+    Expected = llvm::hash_combine("binop", AddOpcode, std::min(L, R),
+                                  std::max(L, R));
+  }
+  check(CachedKey == Expected,
+        "shared 30-layer DAG key matches bitwise reference hash");
+
+  llvm::SmallPtrSet<const llvm::Value *, 32> Active;
+  const std::uint64_t NaiveSmallDepth =
+      naiveStructuralKey(Layers[10], 0, Active);
+  check(Cache.key(Layers[10]) == NaiveSmallDepth,
+        "cached key matches naive uncached computation at small depth");
+}
+
+void testStructuralKeyCyclicPhiStability() {
+  llvm::LLVMContext Context;
+  auto Module = std::make_unique<llvm::Module>("m", Context);
+  llvm::Type *I256 = llvm::Type::getIntNTy(Context, 256);
+  llvm::FunctionType *FnTy =
+      llvm::FunctionType::get(I256, {I256}, false);
+  llvm::Function *F = llvm::Function::Create(
+      FnTy, llvm::GlobalValue::ExternalLinkage, "loop", Module.get());
+  llvm::BasicBlock *Entry =
+      llvm::BasicBlock::Create(Context, "entry", F);
+  llvm::BasicBlock *Loop = llvm::BasicBlock::Create(Context, "loop", F);
+  llvm::BasicBlock *Exit = llvm::BasicBlock::Create(Context, "exit", F);
+  llvm::IRBuilder<> EntryBuilder(Entry);
+  EntryBuilder.CreateBr(Loop);
+  llvm::IRBuilder<> LoopBuilder(Loop);
+  llvm::PHINode *Phi = LoopBuilder.CreatePHI(I256, 2, "p");
+  Phi->addIncoming(llvm::ConstantInt::get(I256, 0), Entry);
+  llvm::Value *Next =
+      LoopBuilder.CreateAdd(Phi, llvm::ConstantInt::get(I256, 1), "next");
+  Phi->addIncoming(Next, Loop);
+  llvm::Value *Cond = LoopBuilder.CreateICmpEQ(
+      Next, llvm::ConstantInt::get(I256, 0), "cond");
+  LoopBuilder.CreateCondBr(Cond, Loop, Exit);
+  llvm::IRBuilder<> ExitBuilder(Exit);
+  ExitBuilder.CreateRet(Next);
+
+  StructuralKeyCache Cache;
+  std::uint64_t NaivePhi = 0;
+  {
+    llvm::SmallPtrSet<const llvm::Value *, 32> Active;
+    NaivePhi = naiveStructuralKey(Phi, 0, Active);
+  }
+  check(Cache.key(Phi) == NaivePhi,
+        "cyclic phi structural key matches naive recursion");
+  check(Cache.key(Phi) == NaivePhi,
+        "cyclic phi structural key stays stable without caching");
+  llvm::SmallPtrSet<const llvm::Value *, 32> Active;
+  const std::uint64_t NaiveNext = naiveStructuralKey(Next, 0, Active);
+  check(Cache.key(Next) == NaiveNext,
+        "cyclic add structural key matches naive recursion");
+}
+
+void testStructuralKeyCyclicTruncatedCacheOrder() {
+  llvm::LLVMContext Context;
+  auto Module = std::make_unique<llvm::Module>("h1", Context);
+  llvm::Type *I256 = llvm::Type::getIntNTy(Context, 256);
+  llvm::FunctionType *FnTy =
+      llvm::FunctionType::get(I256, {I256}, false);
+  llvm::Function *F = llvm::Function::Create(
+      FnTy, llvm::GlobalValue::ExternalLinkage, "h1", Module.get());
+  llvm::BasicBlock *Entry =
+      llvm::BasicBlock::Create(Context, "entry", F);
+  llvm::BasicBlock *Loop = llvm::BasicBlock::Create(Context, "loop", F);
+  llvm::IRBuilder<> EntryBuilder(Entry);
+  EntryBuilder.CreateRet(llvm::ConstantInt::get(I256, 0));
+  llvm::IRBuilder<> LoopBuilder(Loop);
+  llvm::PHINode *X = LoopBuilder.CreatePHI(I256, 1, "X");
+  llvm::Value *C = llvm::ConstantInt::get(I256, 1);
+  llvm::Value *Y = LoopBuilder.CreateAdd(X, C, "Y");
+  X->addIncoming(Y, Loop);
+  // L1 -> ... -> L30 -> X (X sits at depth 30 when queried from L1).
+  std::vector<llvm::Value *> L(31, nullptr);
+  L[30] = LoopBuilder.CreateAdd(X, C, "L30");
+  for (unsigned I = 30; I > 1; --I) {
+    L[I - 1] =
+        LoopBuilder.CreateAdd(L[I], C, "L" + std::to_string(I - 1));
+  }
+  // M1 -> ... -> M29 -> Y (Y sits at depth 29 when queried from M1).
+  std::vector<llvm::Value *> M(30, nullptr);
+  M[29] = LoopBuilder.CreateAdd(Y, C, "M29");
+  for (unsigned I = 29; I > 1; --I) {
+    M[I - 1] =
+        LoopBuilder.CreateAdd(M[I], C, "M" + std::to_string(I - 1));
+  }
+  LoopBuilder.CreateBr(Loop);
+
+  std::vector<const llvm::Value *> Values;
+  for (unsigned I = 1; I <= 30; ++I) {
+    Values.push_back(L[I]);
+  }
+  for (unsigned I = 1; I <= 29; ++I) {
+    Values.push_back(M[I]);
+  }
+  Values.push_back(X);
+  Values.push_back(Y);
+
+  auto QueryAll = [&](const std::vector<const llvm::Value *> &Order) {
+    StructuralKeyCache Cache;
+    std::map<const llvm::Value *, std::uint64_t> Keys;
+    for (const llvm::Value *V : Order) {
+      Keys[V] = Cache.key(V);
+    }
+    return Keys;
+  };
+
+  std::vector<const llvm::Value *> LThenM = {L[1], M[1]};
+  for (unsigned I = 2; I <= 30; ++I) {
+    LThenM.push_back(L[I]);
+  }
+  for (unsigned I = 2; I <= 29; ++I) {
+    LThenM.push_back(M[I]);
+  }
+  LThenM.push_back(X);
+  LThenM.push_back(Y);
+
+  std::vector<const llvm::Value *> MThenL = {M[1], L[1]};
+  for (unsigned I = 2; I <= 29; ++I) {
+    MThenL.push_back(M[I]);
+  }
+  for (unsigned I = 2; I <= 30; ++I) {
+    MThenL.push_back(L[I]);
+  }
+  MThenL.push_back(X);
+  MThenL.push_back(Y);
+
+  const auto LThenMKeys = QueryAll(LThenM);
+  const auto MThenLKeys = QueryAll(MThenL);
+  bool AllOrdersMatch = true;
+  for (const llvm::Value *V : Values) {
+    AllOrdersMatch = AllOrdersMatch &&
+                     LThenMKeys.at(V) == MThenLKeys.at(V);
+  }
+  check(AllOrdersMatch,
+        "H-1 cyclic truncated keys are query-order independent for all "
+        "L/M/X/Y values");
+
+  StructuralKeyCache IndependentL;
+  const std::uint64_t L1Independent = IndependentL.key(L[1]);
+  StructuralKeyCache IndependentM;
+  const std::uint64_t M1Independent = IndependentM.key(M[1]);
+  check(LThenMKeys.at(L[1]) == MThenLKeys.at(L[1]) &&
+            LThenMKeys.at(L[1]) == L1Independent,
+        "H-1 L1 key matches across L-then-M, M-then-L and independent caches");
+  check(LThenMKeys.at(M[1]) == MThenLKeys.at(M[1]) &&
+            LThenMKeys.at(M[1]) == M1Independent,
+        "H-1 M1 key matches across L-then-M, M-then-L and independent caches");
+
+  llvm::SmallPtrSet<const llvm::Value *, 32> Active;
+  const std::uint64_t NaiveL1 = naiveStructuralKey(L[1], 0, Active);
+  Active.clear();
+  const std::uint64_t NaiveM1 = naiveStructuralKey(M[1], 0, Active);
+  check(L1Independent == NaiveL1 && M1Independent == NaiveM1,
+        "H-1 truncated cyclic L1/M1 keys match naive uncached recursion");
+}
+
+void testStructuralKeyDepthTruncatedDiamond() {
+  llvm::LLVMContext Context;
+  auto Module = std::make_unique<llvm::Module>("diamond", Context);
+  llvm::Type *I256 = llvm::Type::getIntNTy(Context, 256);
+  llvm::FunctionType *FnTy =
+      llvm::FunctionType::get(I256, {I256}, false);
+  llvm::Function *F = llvm::Function::Create(
+      FnTy, llvm::GlobalValue::ExternalLinkage, "diamond", Module.get());
+  llvm::BasicBlock *BB = llvm::BasicBlock::Create(Context, "entry", F);
+  llvm::IRBuilder<> Builder(BB);
+  std::vector<llvm::Value *> Layers;
+  Layers.push_back(F->getArg(0));
+  constexpr unsigned LayerCount = 40;
+  for (unsigned I = 1; I <= LayerCount; ++I) {
+    Layers.push_back(Builder.CreateAdd(Layers.back(), Layers.back(),
+                                       "d" + std::to_string(I)));
+  }
+  Builder.CreateRet(Layers.back());
+
+  auto TypeKind = [](const llvm::Value *Val, llvm::StringRef Kind) {
+    return llvm::hash_combine(
+        Kind, Val->getType()->getTypeID(),
+        Val->getType()->isSized()
+            ? Val->getType()->getPrimitiveSizeInBits().getFixedValue()
+            : 0);
+  };
+  const unsigned AddOpcode =
+      llvm::cast<llvm::BinaryOperator>(Layers[1])->getOpcode();
+  const std::uint64_t ArgHash = llvm::hash_combine(
+      "arg", F->getArg(0)->getArgNo(), F->getArg(0)->getType()->getTypeID());
+  constexpr std::uint64_t DepthKey = 0xbf58476d1ce4e5b9ULL;
+  const std::uint64_t DepthSentinel = llvm::hash_combine(
+      TypeKind(Layers[8], "depth"), DepthKey);
+  std::uint64_t ExpectedExact30 = ArgHash;
+  for (unsigned I = 0; I < 30; ++I) {
+    ExpectedExact30 = llvm::hash_combine("binop", AddOpcode, ExpectedExact30,
+                                         ExpectedExact30);
+  }
+  std::uint64_t ExpectedTruncated = DepthSentinel;
+  for (unsigned I = 0; I < 32; ++I) {
+    ExpectedTruncated = llvm::hash_combine("binop", AddOpcode, ExpectedTruncated,
+                                           ExpectedTruncated);
+  }
+
+  StructuralKeyCache Cache;
+  const std::uint64_t TruncatedKey = Cache.key(Layers[LayerCount]);
+  check(TruncatedKey == ExpectedTruncated,
+        "40-layer shared diamond matches depth-truncated reference hash");
+  check(Cache.size() == 32,
+        "40-layer shared diamond caches 32 truncated layers in DepthKeys");
+  check(Cache.key(Layers[LayerCount]) == TruncatedKey,
+        "40-layer shared diamond repeated query returns stable depth key");
+  check(Cache.key(Layers[30]) == ExpectedExact30,
+        "40-layer shared diamond sub-DAG key matches exact reference hash");
+  check(Cache.key(Layers[LayerCount]) == TruncatedKey,
+        "40-layer shared diamond depth key survives untruncated sub-DAG query");
+}
+
 // ---------------------------------------------------------------------------
 // Test runner
 // ---------------------------------------------------------------------------
@@ -5404,6 +5724,14 @@ int main() {
        testStructurerRegistryCanonicalNames},
       {"structuring_soundness_fixtures",
        testStructuringSoundnessFixtures},
+      {"structural_key_shared_dag_cache",
+       testStructuralKeySharedDagCache},
+      {"structural_key_cyclic_phi_stability",
+       testStructuralKeyCyclicPhiStability},
+      {"structural_key_cyclic_truncated_cache_order",
+       testStructuralKeyCyclicTruncatedCacheOrder},
+      {"structural_key_depth_truncated_diamond",
+       testStructuralKeyDepthTruncatedDiamond},
   };
 
   auto TotalStart = std::chrono::steady_clock::now();

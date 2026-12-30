@@ -1,8 +1,10 @@
 #include "notdec-backends/Structuring/StructuralKey.h"
 
+#include <algorithm>
 #include <optional>
 
 #include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Operator.h>
@@ -103,21 +105,144 @@ std::uint64_t hashTypeAndKind(const llvm::Value *V, llvm::StringRef Kind) {
                                 : 0);
 }
 
+// Enumerates exactly the operands that compute() traverses for a value.
+template <typename VisitOperand>
+void forEachStructuralOperand(const llvm::Value *V, VisitOperand &&Visit) {
+  if (const auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    Visit(Op->getOperand(0));
+    Visit(Op->getOperand(1));
+  } else if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(V)) {
+    Visit(Cmp->getOperand(0));
+    Visit(Cmp->getOperand(1));
+  } else if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(V)) {
+    for (unsigned I = 0; I < Phi->getNumIncomingValues(); ++I) {
+      Visit(Phi->getIncomingValue(I));
+    }
+  } else if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(V)) {
+    Visit(Load->getPointerOperand());
+  } else if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(V)) {
+    Visit(Call->getCalledOperand());
+    for (const llvm::Use &Arg : Call->args()) {
+      Visit(Arg.get());
+    }
+  } else if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(V)) {
+    Visit(Cast->getOperand(0));
+  } else if (const auto *Select = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    Visit(Select->getCondition());
+    Visit(Select->getTrueValue());
+    Visit(Select->getFalseValue());
+  } else if (const auto *Gep = llvm::dyn_cast<llvm::GetElementPtrInst>(V)) {
+    Visit(Gep->getPointerOperand());
+    for (const llvm::Use &Index : Gep->indices()) {
+      Visit(Index.get());
+    }
+  } else if (const auto *Extract = llvm::dyn_cast<llvm::ExtractValueInst>(V)) {
+    Visit(Extract->getAggregateOperand());
+  } else if (const auto *Insert = llvm::dyn_cast<llvm::InsertValueInst>(V)) {
+    Visit(Insert->getAggregateOperand());
+    Visit(Insert->getInsertedValueOperand());
+  }
+}
+
 } // namespace
 
-std::uint64_t StructuralKeyCache::compute(const llvm::Value *V,
-                                          unsigned Depth) {
+bool StructuralKeyCache::isReachableSubgraphAcyclic(const llvm::Value *V) {
   if (V == nullptr) {
-    return kNullKey;
+    return true;
+  }
+  if (const auto It = AcyclicState.find(V); It != AcyclicState.end()) {
+    if (It->second == 2) {
+      return true;
+    }
+    if (It->second == 3 || It->second == 1) {
+      return false;
+    }
+  }
+
+  struct Frame {
+    const llvm::Value *Node = nullptr;
+    llvm::SmallVector<const llvm::Value *, 8> Operands;
+    std::size_t NextOperand = 0;
+    bool HasCycle = false;
+  };
+  llvm::SmallVector<Frame, 32> Stack;
+  auto PushFrame = [&](const llvm::Value *Node) {
+    Frame NewFrame;
+    NewFrame.Node = Node;
+    forEachStructuralOperand(Node, [&](const llvm::Value *Operand) {
+      if (Operand != nullptr) {
+        NewFrame.Operands.push_back(Operand);
+      }
+    });
+    AcyclicState[Node] = 1;
+    Stack.push_back(std::move(NewFrame));
+  };
+
+  PushFrame(V);
+  while (!Stack.empty()) {
+    Frame &Current = Stack.back();
+    if (Current.NextOperand < Current.Operands.size()) {
+      const llvm::Value *Operand = Current.Operands[Current.NextOperand++];
+      const std::uint8_t OperandState = AcyclicState[Operand];
+      if (OperandState == 2) {
+        continue;
+      }
+      if (OperandState == 1 || OperandState == 3) {
+        Current.HasCycle = true;
+        continue;
+      }
+      PushFrame(Operand);
+      continue;
+    }
+    const bool HasCycle = Current.HasCycle;
+    const llvm::Value *Node = Current.Node;
+    Stack.pop_back();
+    AcyclicState[Node] = HasCycle ? 3 : 2;
+    if (!Stack.empty() && HasCycle) {
+      Stack.back().HasCycle = true;
+    }
+  }
+  return AcyclicState.find(V)->second == 2;
+}
+
+StructuralKeyCache::ComputeResult
+StructuralKeyCache::compute(const llvm::Value *V, unsigned Depth) {
+  if (V == nullptr) {
+    return {kNullKey, 0, false};
   }
   if (Depth >= kMaxDepth) {
-    return llvm::hash_combine(hashTypeAndKind(V, "depth"), kDepthKey);
+    return {llvm::hash_combine(hashTypeAndKind(V, "depth"), kDepthKey), 0,
+            false};
+  }
+  if (!InProgress.count(V)) {
+    auto ExactIt = ExactKeys.find(V);
+    if (ExactIt != ExactKeys.end() &&
+        Depth + ExactIt->second.Height < kMaxDepth) {
+      return {ExactIt->second.Hash, ExactIt->second.Height, false};
+    }
+    if (isReachableSubgraphAcyclic(V)) {
+      auto DepthIt = DepthKeys.find({V, Depth});
+      if (DepthIt != DepthKeys.end()) {
+        return {DepthIt->second.first, DepthIt->second.second, false};
+      }
+    }
   }
   if (!InProgress.insert(V).second) {
-    return kCycleKey;
+    return {kCycleKey, 0, true};
   }
+  unsigned MaxRelativeDepth = 0;
+  bool HitCycle = false;
   auto Key = [&](const llvm::Value *Operand) {
-    return compute(Operand, Depth + 1);
+    if (Operand == nullptr) {
+      return kNullKey;
+    }
+    ComputeResult Child = compute(Operand, Depth + 1);
+    if (Child.HitCycle) {
+      HitCycle = true;
+    }
+    MaxRelativeDepth =
+        std::max(MaxRelativeDepth, Child.MaxRelativeDepth + 1);
+    return Child.Hash;
   };
 
   std::uint64_t Result = kNullKey;
@@ -220,20 +345,18 @@ std::uint64_t StructuralKeyCache::compute(const llvm::Value *V,
     Result = hashTypeAndKind(V, "value");
   }
   InProgress.erase(V);
-  return Result;
+  if (!HitCycle) {
+    if (Depth + MaxRelativeDepth < kMaxDepth) {
+      ExactKeys[V] = {Result, MaxRelativeDepth};
+    } else if (isReachableSubgraphAcyclic(V)) {
+      DepthKeys[{V, Depth}] = {Result, MaxRelativeDepth};
+    }
+  }
+  return {Result, MaxRelativeDepth, HitCycle};
 }
 
 std::uint64_t StructuralKeyCache::key(const llvm::Value *V) {
-  if (V == nullptr) {
-    return kNullKey;
-  }
-  auto It = Keys.find(V);
-  if (It != Keys.end()) {
-    return It->second;
-  }
-  std::uint64_t Result = compute(V, 0);
-  Keys.emplace(V, Result);
-  return Result;
+  return compute(V, 0).Hash;
 }
 
 std::uint64_t structuralKey(const llvm::Value *V) {

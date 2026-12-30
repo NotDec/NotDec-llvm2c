@@ -237,7 +237,6 @@ private:
     std::map<BlockId, RegionId> BlockOwners;
     std::map<RegionId, RegionId> ParentRegions;
     std::map<OverlayNodeKey, std::vector<OverlayNodeKey>> SharedNodeSuccessors;
-    std::map<BlockId, std::vector<BlockId>> SharedSuccessors;
     std::map<RegionId, std::vector<OverlayHiddenEdge>> HiddenEdges;
     std::map<RegionId, std::vector<OverlayViewEdge>> HiddenFullEdges;
     std::map<RegionId, std::vector<OverlayViewEdge>> ExtraFullEdges;
@@ -262,7 +261,7 @@ private:
   bool isMarkedEdge(RegionId Id, const OverlayNodeKey &From,
                     const OverlayNodeKey &To) const;
   bool isMarkedViewEdge(RegionId Id, const OverlayViewEdge &Edge) const;
-  void rebuildBlockSuccessorCompatibility();
+  void rebuildBlockSuccessorCompatibility() const;
   void clearHiddenEdge(const OverlayNodeKey &From, const OverlayNodeKey &To);
   void clearEdgeStateForBlock(BlockId Block);
   std::vector<OverlayNodeKey> memberNodeKeys(const OverlayMember &Member) const;
@@ -282,7 +281,8 @@ private:
   std::map<RegionId, std::vector<OverlayMember>> Members;
   std::map<BlockId, RegionId> BlockOwners;
   std::map<OverlayNodeKey, std::vector<OverlayNodeKey>> SharedNodeSuccessors;
-  std::map<BlockId, std::vector<BlockId>> SharedSuccessors;
+  mutable std::map<BlockId, std::vector<BlockId>> SharedSuccessors;
+  mutable bool SharedSuccessorsDirty = true;
   std::map<RegionId, std::vector<OverlayHiddenEdge>> HiddenEdges;
   std::map<RegionId, std::vector<OverlayViewEdge>> HiddenFullEdges;
   std::map<RegionId, std::vector<OverlayViewEdge>> ExtraFullEdges;

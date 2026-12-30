@@ -4,10 +4,12 @@
 #include "notdec-backends/Structuring/RecursiveStructurer.h"
 #include "notdec-backends/Structuring/RegionIdentifier.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -4731,6 +4733,36 @@ void collectStructuredNodeTargets(const StructuredCFG &Cfg,
   }
 }
 
+template <typename VisitTarget>
+void forEachStructuredNodeTargetRef(const StructuredCFG &Cfg,
+                                    const StructuredNode &Node,
+                                    VisitTarget &&Visit) {
+  auto VisitIfValid = [&](BlockId Target) {
+    if (Target != InvalidBlockId) {
+      Visit(Target);
+    }
+  };
+  if (Node.Kind == StructuredNodeKind::Goto ||
+      Node.Kind == StructuredNodeKind::Break ||
+      Node.Kind == StructuredNodeKind::Continue) {
+    VisitIfValid(Node.Target);
+  }
+  if (Node.Kind == StructuredNodeKind::If && !isStructuredIfNode(Node)) {
+    std::vector<BlockId> BranchTargets;
+    appendFallbackIfTargets(Cfg, Node, BranchTargets);
+    for (BlockId BranchTarget : BranchTargets) {
+      VisitIfValid(BranchTarget);
+    }
+  }
+  if (Node.Kind == StructuredNodeKind::Switch &&
+      !isStructuredSwitchNode(Node)) {
+    VisitIfValid(fallbackSwitchDefaultTarget(Cfg, Node));
+    for (const SwitchCase &Case : Node.Cases) {
+      VisitIfValid(Case.Target);
+    }
+  }
+}
+
 unsigned countStructuredNodeTargetRefs(const StructuredCFG &Cfg,
                                        const StructuredNode &Node,
                                        BlockId Target) {
@@ -4738,56 +4770,47 @@ unsigned countStructuredNodeTargetRefs(const StructuredCFG &Cfg,
     return 0;
   }
   unsigned Count = 0;
-  if ((Node.Kind == StructuredNodeKind::Goto ||
-       Node.Kind == StructuredNodeKind::Break ||
-       Node.Kind == StructuredNodeKind::Continue) &&
-      Node.Target == Target) {
-    ++Count;
-  }
-  if (Node.Kind == StructuredNodeKind::If && !isStructuredIfNode(Node)) {
-    std::vector<BlockId> BranchTargets;
-    appendFallbackIfTargets(Cfg, Node, BranchTargets);
-    for (BlockId BranchTarget : BranchTargets) {
-      Count += BranchTarget == Target ? 1 : 0;
+  forEachStructuredNodeTargetRef(Cfg, Node, [&](BlockId RefTarget) {
+    if (RefTarget == Target) {
+      ++Count;
     }
-  }
-  if (Node.Kind == StructuredNodeKind::Switch &&
-      !isStructuredSwitchNode(Node)) {
-    Count += fallbackSwitchDefaultTarget(Cfg, Node) == Target ? 1 : 0;
-    for (const SwitchCase &Case : Node.Cases) {
-      Count += Case.Target == Target ? 1 : 0;
-    }
-  }
+  });
   return Count;
 }
 
 unsigned countRenderedTargetRefsInSubtree(
     const StructuredCFG &Cfg, const StructuredTree &Tree, NodeId Id,
-    BlockId Target, std::map<NodeId, unsigned> &Memo,
-    llvm::DenseSet<NodeId> &Active) {
+    BlockId Target, std::vector<unsigned> &Memo,
+    std::vector<std::uint8_t> &Computed,
+    std::vector<std::uint8_t> &Active) {
   if (Id == InvalidNodeId) {
     return 0;
   }
-  auto MemoIt = Memo.find(Id);
-  if (MemoIt != Memo.end()) {
-    return MemoIt->second;
-  }
-  if (!Active.insert(Id).second) {
+  if (Id >= Memo.size()) {
     return 0;
   }
+  if (Computed[Id]) {
+    return Memo[Id];
+  }
+  if (Active[Id]) {
+    return 0;
+  }
+  Active[Id] = 1;
   const StructuredNode *Node = Tree.getNode(Id);
   if (Node == nullptr) {
-    Active.erase(Id);
+    Active[Id] = 0;
     Memo[Id] = 0;
+    Computed[Id] = 1;
     return 0;
   }
   unsigned Count = countStructuredNodeTargetRefs(Cfg, *Node, Target);
   forEachStructuredChild(*Node, [&](NodeId Child) {
     Count += countRenderedTargetRefsInSubtree(Cfg, Tree, Child, Target, Memo,
-                                              Active);
+                                              Computed, Active);
   });
-  Active.erase(Id);
+  Active[Id] = 0;
   Memo[Id] = Count;
+  Computed[Id] = 1;
   return Count;
 }
 
@@ -4797,10 +4820,87 @@ unsigned countRenderedTargetRefsInTree(const StructuredCFG &Cfg,
   if (RootId == InvalidNodeId || Target == InvalidBlockId) {
     return 0;
   }
-  std::map<NodeId, unsigned> Memo;
-  llvm::DenseSet<NodeId> Active;
+  std::vector<unsigned> Memo(Tree.nodes().size(), 0);
+  std::vector<std::uint8_t> Computed(Tree.nodes().size(), 0);
+  std::vector<std::uint8_t> Active(Tree.nodes().size(), 0);
   return countRenderedTargetRefsInSubtree(Cfg, Tree, RootId, Target, Memo,
-                                          Active);
+                                          Computed, Active);
+}
+
+llvm::DenseMap<BlockId, unsigned>
+collectAllRenderedTargetRefCounts(const StructuredCFG &Cfg,
+                                  const StructuredTree &Tree, NodeId RootId) {
+  llvm::DenseMap<BlockId, unsigned> Counts;
+  if (RootId == InvalidNodeId) {
+    return Counts;
+  }
+  const std::size_t NodeCount = Tree.nodes().size();
+  if (RootId >= NodeCount) {
+    return Counts;
+  }
+  std::vector<std::uint8_t> State(NodeCount, 0);
+  std::vector<NodeId> PostOrder;
+  bool HasCycle = false;
+  auto Dfs = [&](auto &Self, NodeId Id) -> void {
+    if (Id == InvalidNodeId || Id >= NodeCount) {
+      return;
+    }
+    if (State[Id] == 1) {
+      HasCycle = true;
+      return;
+    }
+    if (State[Id] == 2) {
+      return;
+    }
+    const StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr) {
+      State[Id] = 2;
+      return;
+    }
+    State[Id] = 1;
+    forEachStructuredChild(*Node, [&](NodeId Child) { Self(Self, Child); });
+    State[Id] = 2;
+    PostOrder.push_back(Id);
+  };
+  Dfs(Dfs, RootId);
+
+  if (HasCycle) {
+    std::set<BlockId> Targets;
+    for (NodeId Id : PostOrder) {
+      const StructuredNode *Node = Tree.getNode(Id);
+      if (Node == nullptr) {
+        continue;
+      }
+      forEachStructuredNodeTargetRef(Cfg, *Node, [&](BlockId Target) {
+        Targets.insert(Target);
+      });
+    }
+    for (BlockId Target : Targets) {
+      Counts[Target] = countRenderedTargetRefsInTree(Cfg, Tree, RootId, Target);
+    }
+    return Counts;
+  }
+
+  std::vector<unsigned> Multiplicity(NodeCount, 0);
+  Multiplicity[RootId] = 1;
+  for (auto It = PostOrder.rbegin(); It != PostOrder.rend(); ++It) {
+    NodeId Id = *It;
+    const StructuredNode *Node = Tree.getNode(Id);
+    if (Node == nullptr) {
+      continue;
+    }
+    const unsigned Mult = Multiplicity[Id];
+    forEachStructuredNodeTargetRef(Cfg, *Node, [&](BlockId Target) {
+      Counts[Target] += Mult;
+    });
+    forEachStructuredChild(*Node, [&](NodeId Child) {
+      if (Child == InvalidNodeId || Child >= NodeCount) {
+        return;
+      }
+      Multiplicity[Child] += Mult;
+    });
+  }
+  return Counts;
 }
 
 void collectReachableTargetsImpl(const StructuredCFG &Cfg,
@@ -4884,10 +4984,11 @@ void collectSubtreeBlocks(const StructuredTree &Tree, NodeId Id,
 
 void collectStructuredBreakTargets(const StructuredTree &Tree, NodeId Id,
                                    std::set<BlockId> &Targets,
-                                   std::set<NodeId> &Visited) {
-  if (Id == InvalidNodeId || !Visited.insert(Id).second) {
+                                   std::vector<std::uint8_t> &Visited) {
+  if (Id == InvalidNodeId || Id >= Visited.size() || Visited[Id]) {
     return;
   }
+  Visited[Id] = 1;
   const StructuredNode *Node = Tree.getNode(Id);
   if (Node == nullptr) {
     return;
@@ -5439,14 +5540,33 @@ bool foldTerminalExitGotosIntoSubtree(const StructuredCFG &Cfg,
     Tree.nodes()[SequenceId].Children = OldChildren;
   };
 
+  bool HasLabel = false;
+  for (unsigned LabelIndex = 1; LabelIndex < Children.size(); ++LabelIndex) {
+    const StructuredNode *ChildNode = Tree.getNode(Children[LabelIndex]);
+    if (ChildNode != nullptr &&
+        ChildNode->Kind == StructuredNodeKind::Label) {
+      HasLabel = true;
+      break;
+    }
+  }
+  if (!HasLabel) {
+    RestoreChildren();
+    return false;
+  }
+
   std::set<BlockId> EnclosingBreakTargets;
-  std::set<NodeId> BreakTargetVisited;
+  std::vector<std::uint8_t> BreakTargetVisited(Tree.nodes().size(), 0);
   collectStructuredBreakTargets(Tree, RootId, EnclosingBreakTargets,
                                 BreakTargetVisited);
+  llvm::DenseMap<BlockId, unsigned> TargetRefCounts =
+      collectAllRenderedTargetRefCounts(Cfg, Tree, RootId);
 
   for (unsigned LabelIndex = 1; LabelIndex < Children.size(); ++LabelIndex) {
     BlockId TargetBlock = InvalidBlockId;
     if (!labelBlock(Tree, Children[LabelIndex], TargetBlock)) {
+      continue;
+    }
+    if (TargetBlock == InvalidBlockId) {
       continue;
     }
     // A block that is an implicit loop/switch break target may be reached by a
@@ -5455,7 +5575,8 @@ bool foldTerminalExitGotosIntoSubtree(const StructuredCFG &Cfg,
     if (EnclosingBreakTargets.count(TargetBlock) != 0) {
       continue;
     }
-    if (countRenderedTargetRefsInTree(Cfg, Tree, RootId, TargetBlock) != 1) {
+    auto RefCountIt = TargetRefCounts.find(TargetBlock);
+    if (RefCountIt == TargetRefCounts.end() || RefCountIt->second != 1) {
       continue;
     }
 
@@ -7300,9 +7421,10 @@ bool isTerminalLatchArm(const StructuredTree &Tree, NodeId Id) {
 
 void collectControlTransferTargetsExcluding(
     const StructuredTree &Tree, NodeId Id, NodeId ExcludedId,
-    std::set<NodeId> &Visited, std::set<BlockId> &Targets) {
+    std::vector<std::uint8_t> &Visited, std::set<BlockId> &Targets) {
   if (Id == InvalidNodeId || Id == ExcludedId) return;
-  if (!Visited.insert(Id).second) return;
+  if (Id >= Visited.size() || Visited[Id]) return;
+  Visited[Id] = 1;
   const StructuredNode *Node = Tree.getNode(Id);
   if (Node == nullptr) return;
   if ((Node->Kind == StructuredNodeKind::Goto ||
@@ -7332,7 +7454,7 @@ void collectControlTransferTargetsExcluding(
 std::set<BlockId>
 collectExternalControlTransferTargets(const StructuredTree &Tree,
                                       NodeId RootId, NodeId ExcludedId) {
-  std::set<NodeId> Visited;
+  std::vector<std::uint8_t> Visited(Tree.nodes().size(), 0);
   std::set<BlockId> Targets;
   collectControlTransferTargetsExcluding(Tree, RootId, ExcludedId, Visited,
                                          Targets);
@@ -8383,6 +8505,15 @@ NodeId finalizeRootLoopSwitchLatch(const StructuredCFG &Cfg,
     Recurse(Copy.Then); Recurse(Copy.Else);
     Recurse(Copy.Body); Recurse(Copy.Default);
     NodeId Current = LocalChanged ? Tree.addNode(std::move(Copy)) : Id;
+    const StructuredNode *CurNode = Tree.getNode(Current);
+    if (CurNode == nullptr ||
+        CurNode->Kind != StructuredNodeKind::DoWhile ||
+        CurNode->Body == InvalidNodeId ||
+        !structuredNodeHasCondition(*CurNode) ||
+        !isTerminalBlock(Cfg, CurNode->BreakTarget)) {
+      Memo[Id] = Current;
+      return Current;
+    }
     NodeId Replacement = InvalidNodeId;
     std::set<BlockId> ExternalTargets =
         collectExternalControlTransferTargets(Tree, RootId, Id);

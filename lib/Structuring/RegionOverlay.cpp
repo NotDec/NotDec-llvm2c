@@ -1,5 +1,8 @@
 #include "notdec-backends/Structuring/RegionOverlay.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+
 #include <algorithm>
 #include <set>
 #include <tuple>
@@ -311,7 +314,6 @@ void OverlayManager::initializeOverlayState() {
 
 void OverlayManager::initializeSharedGraph(const StructuredCFG &Cfg) {
   SharedNodeSuccessors.clear();
-  SharedSuccessors.clear();
   for (const CFGBlock &Block : Cfg.blocks()) {
     OverlayNodeKey From = OverlayNodeKey::block(Block.Id);
     std::vector<OverlayNodeKey> &NodeSuccs = SharedNodeSuccessors[From];
@@ -319,7 +321,7 @@ void OverlayManager::initializeSharedGraph(const StructuredCFG &Cfg) {
       NodeSuccs.push_back(OverlayNodeKey::block(Succ));
     }
   }
-  rebuildBlockSuccessorCompatibility();
+  SharedSuccessorsDirty = true;
 }
 
 RegionOverlay *OverlayManager::root() {
@@ -389,6 +391,9 @@ BlockId OverlayManager::representativeBlock(const OverlayMember &Member) const {
 }
 
 const std::vector<BlockId> &OverlayManager::sharedSuccessors(BlockId Id) const {
+  if (SharedSuccessorsDirty) {
+    rebuildBlockSuccessorCompatibility();
+  }
   static const std::vector<BlockId> Empty;
   auto It = SharedSuccessors.find(Id);
   return It == SharedSuccessors.end() ? Empty : It->second;
@@ -555,7 +560,7 @@ bool OverlayManager::isMarkedViewEdge(RegionId Id,
   return isMarkedEdge(Id, From, To);
 }
 
-void OverlayManager::rebuildBlockSuccessorCompatibility() {
+void OverlayManager::rebuildBlockSuccessorCompatibility() const {
   SharedSuccessors.clear();
   for (const auto &Entry : SharedNodeSuccessors) {
     if (!Entry.first.isBlock()) {
@@ -568,6 +573,7 @@ void OverlayManager::rebuildBlockSuccessorCompatibility() {
       }
     }
   }
+  SharedSuccessorsDirty = false;
 }
 
 void OverlayManager::clearHiddenEdge(const OverlayNodeKey &From,
@@ -590,11 +596,7 @@ void OverlayManager::clearEdgeStateForBlock(BlockId Block) {
                             OverlayNodeKey::block(Block)),
                 Succs.end());
   }
-  SharedSuccessors.erase(Block);
-  for (auto &Entry : SharedSuccessors) {
-    std::vector<BlockId> &Succs = Entry.second;
-    Succs.erase(std::remove(Succs.begin(), Succs.end(), Block), Succs.end());
-  }
+  SharedSuccessorsDirty = true;
 
   for (auto &Entry : HiddenEdges) {
     std::vector<OverlayHiddenEdge> &Edges = Entry.second;
@@ -1196,7 +1198,7 @@ void OverlayManager::addBlockMember(RegionId Id, BlockId Block) {
   }
   BlockOwners[Block] = Id;
   SharedNodeSuccessors[OverlayNodeKey::block(Block)];
-  SharedSuccessors[Block];
+  SharedSuccessorsDirty = true;
 }
 
 void OverlayManager::removeBlockMember(BlockId Block) {
@@ -1219,8 +1221,8 @@ void OverlayManager::addNodeEdge(const OverlayNodeKey &From,
   std::vector<OverlayNodeKey> &Succs = SharedNodeSuccessors[From];
   if (std::find(Succs.begin(), Succs.end(), To) == Succs.end()) {
     Succs.push_back(To);
+    SharedSuccessorsDirty = true;
   }
-  rebuildBlockSuccessorCompatibility();
   clearHiddenEdge(From, To);
 }
 
@@ -1232,7 +1234,7 @@ void OverlayManager::detachNodeEdge(const OverlayNodeKey &From,
   }
   std::vector<OverlayNodeKey> &Succs = It->second;
   Succs.erase(std::remove(Succs.begin(), Succs.end(), To), Succs.end());
-  rebuildBlockSuccessorCompatibility();
+  SharedSuccessorsDirty = true;
   clearHiddenEdge(From, To);
 }
 
@@ -1456,8 +1458,8 @@ OverlayManager::finalizedChildren(RegionId Id) const {
 std::size_t OverlayManager::checkpoint() {
   StructuredRootCheckpoints.push_back(
       {StructuredRoots, SuccessorSnapshots, Members, BlockOwners,
-       ParentRegions, SharedNodeSuccessors, SharedSuccessors, HiddenEdges,
-       HiddenFullEdges, ExtraFullEdges, EdgeMarks});
+       ParentRegions, SharedNodeSuccessors, HiddenEdges, HiddenFullEdges,
+       ExtraFullEdges, EdgeMarks});
   return StructuredRootCheckpoints.size() - 1;
 }
 
@@ -1473,7 +1475,7 @@ void OverlayManager::rollback(std::size_t Checkpoint) {
   ParentRegions = StructuredRootCheckpoints[Checkpoint].ParentRegions;
   SharedNodeSuccessors =
       StructuredRootCheckpoints[Checkpoint].SharedNodeSuccessors;
-  SharedSuccessors = StructuredRootCheckpoints[Checkpoint].SharedSuccessors;
+  SharedSuccessorsDirty = true;
   HiddenEdges = StructuredRootCheckpoints[Checkpoint].HiddenEdges;
   HiddenFullEdges = StructuredRootCheckpoints[Checkpoint].HiddenFullEdges;
   ExtraFullEdges = StructuredRootCheckpoints[Checkpoint].ExtraFullEdges;
@@ -1522,22 +1524,45 @@ void OverlayManager::setStructuredRoot(RegionId Id, NodeId RootId,
   // it, leaving the region without its predecessor (the enclosing block then
   // folds its remaining successor as if this region were unreachable from it).
   // Re-point those external incoming edges to the final root.
-  auto IsSameOrDescendantRegion = [&](RegionId Candidate,
-                                      RegionId Ancestor) {
-    for (RegionId Cur = Candidate; Cur != InvalidRegionId;
-         Cur = parentOf(Cur)) {
-      if (Cur == Ancestor) {
-        return true;
+  llvm::DenseSet<RegionId> SubtreeRegions;
+  {
+    llvm::DenseMap<RegionId, std::vector<RegionId>> RegionChildren;
+    RegionChildren.reserve(ParentRegions.size());
+    for (const auto &Entry : ParentRegions) {
+      if (Entry.second == InvalidRegionId) {
+        continue;
+      }
+      RegionChildren[Entry.second].push_back(Entry.first);
+    }
+    std::vector<RegionId> Worklist;
+    if (Id != InvalidRegionId) {
+      Worklist.push_back(Id);
+    }
+    while (!Worklist.empty()) {
+      RegionId Cur = Worklist.back();
+      Worklist.pop_back();
+      if (Cur == InvalidRegionId || !SubtreeRegions.insert(Cur).second) {
+        continue;
+      }
+      auto It = RegionChildren.find(Cur);
+      if (It != RegionChildren.end()) {
+        for (RegionId Child : It->second) {
+          if (Child != InvalidRegionId) {
+            Worklist.push_back(Child);
+          }
+        }
       }
     }
-    return false;
+  }
+  auto IsSameOrDescendantRegion = [&](RegionId Candidate) {
+    return Candidate != InvalidRegionId && SubtreeRegions.contains(Candidate);
   };
   auto NodeInsideRegion = [&](const OverlayNodeKey &Key) {
     if (Key.isBlock()) {
-      return IsSameOrDescendantRegion(ownerOf(Key.Block), Id);
+      return IsSameOrDescendantRegion(ownerOf(Key.Block));
     }
     if (Key.isStructured()) {
-      return IsSameOrDescendantRegion(Key.Region, Id);
+      return IsSameOrDescendantRegion(Key.Region);
     }
     return false;
   };
@@ -1549,7 +1574,7 @@ void OverlayManager::setStructuredRoot(RegionId Id, NodeId RootId,
     for (const OverlayNodeKey &Succ : Succs) {
       if (!(Succ == ResultNode) && Succ.isStructured() &&
           (Succ.Region == Id ||
-           (!FromInside && IsSameOrDescendantRegion(Succ.Region, Id)))) {
+           (!FromInside && IsSameOrDescendantRegion(Succ.Region)))) {
         appendUniqueNodeKey(Deduped, ResultNode);
       } else {
         appendUniqueNodeKey(Deduped, Succ);
@@ -1557,6 +1582,7 @@ void OverlayManager::setStructuredRoot(RegionId Id, NodeId RootId,
     }
     Succs = std::move(Deduped);
   }
+  SharedSuccessorsDirty = true;
   detachNodeEdge(ResultNode, ResultNode);
 
   RegionId ParentId = parentOf(Id);
@@ -1630,7 +1656,7 @@ void OverlayManager::collapseRegionTo(RegionId Id, NodeId RootId) {
                 Succs.end());
   }
   SharedNodeSuccessors[ResultNode];
-  rebuildBlockSuccessorCompatibility();
+  SharedSuccessorsDirty = true;
 
   for (const OverlayNodeKey &From : InSources) {
     if (!(From == ResultNode)) {
@@ -1713,7 +1739,7 @@ void OverlayManager::replaceNodes(RegionId Id,
                 Succs.end());
   }
   SharedNodeSuccessors[NewNode];
-  rebuildBlockSuccessorCompatibility();
+  SharedSuccessorsDirty = true;
 
   for (const OverlayNodeKey &From : InSources) {
     addNodeEdge(From, NewNode);
@@ -1797,7 +1823,7 @@ void OverlayManager::mergeBlockMembers(
                 Succs.end());
   }
   SharedNodeSuccessors[NewNode];
-  rebuildBlockSuccessorCompatibility();
+  SharedSuccessorsDirty = true;
 
   for (const OverlayNodeKey &From : InSources) {
     if (!(From == NewNode)) {

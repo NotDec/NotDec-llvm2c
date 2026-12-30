@@ -1,5 +1,8 @@
 #include "notdec-backends/Structuring/RegionIdentifier.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -947,6 +950,7 @@ struct MemberGraph {
 
 struct DomInfo {
   std::map<NodeKey, NodeKey> Idoms;
+  std::map<NodeKey, std::size_t> Depths;
   std::map<NodeKey, std::set<NodeKey>> Frontiers;
 
   bool has(NodeKey Node) const { return Idoms.find(Node) != Idoms.end(); }
@@ -958,9 +962,18 @@ struct DomInfo {
     if (!has(B)) {
       return false;
     }
+    auto BIt = Depths.find(B);
+    auto AIt = Depths.find(A);
+    if (BIt == Depths.end() || AIt == Depths.end()) {
+      return false;
+    }
+    std::size_t DepthB = BIt->second;
+    const std::size_t DepthA = AIt->second;
+    if (DepthB < DepthA) {
+      return false;
+    }
     NodeKey Current = B;
-    std::set<NodeKey> Seen;
-    while (true) {
+    while (DepthB > DepthA) {
       auto It = Idoms.find(Current);
       if (It == Idoms.end()) {
         return false;
@@ -969,14 +982,10 @@ struct DomInfo {
       if (Next == Current) {
         return false;
       }
-      if (Next == A) {
-        return true;
-      }
-      if (!Seen.insert(Next).second) {
-        return false;
-      }
       Current = Next;
+      --DepthB;
     }
+    return Current == A;
   }
 
   NodeKey idom(NodeKey Node) const {
@@ -990,22 +999,6 @@ struct DomInfo {
     return It == Frontiers.end() ? Empty : It->second;
   }
 };
-
-unsigned popcountWords(const std::vector<std::uint64_t> &Words) {
-  unsigned Count = 0;
-  for (std::uint64_t W : Words) {
-    Count += static_cast<unsigned>(__builtin_popcountll(W));
-  }
-  return Count;
-}
-
-bool hasBit(const std::vector<std::uint64_t> &Words, std::size_t Bit) {
-  return (Words[Bit / 64] & (std::uint64_t{1} << (Bit % 64))) != 0;
-}
-
-void setBit(std::vector<std::uint64_t> &Words, std::size_t Bit) {
-  Words[Bit / 64] |= (std::uint64_t{1} << (Bit % 64));
-}
 
 class AcyclicRegionIdentifier {
 public:
@@ -1174,137 +1167,129 @@ private:
     auto predecessorsOf = [&](NodeKey Node) -> const std::set<NodeKey> & {
       return Reverse ? Graph.succs(Node) : Graph.preds(Node);
     };
+    auto encodeNodeKey = [](NodeKey Node) -> std::uint64_t {
+      return (std::uint64_t{Node.Kind} << 32) | std::uint64_t{Node.Id};
+    };
 
-    // Collect nodes reachable from Entry in the dominance direction.
-    std::set<NodeKey> ReachableSet;
-    std::vector<NodeKey> Stack = {Entry};
+    // One-pass iterative DFS postorder to obtain reverse postorder (RPO).
+    // RPO[0] is Entry and every reachable node appears exactly once.
+    struct DfsFrame {
+      NodeKey Node;
+      const std::set<NodeKey> *Succs;
+      std::set<NodeKey>::const_iterator It;
+      std::set<NodeKey>::const_iterator End;
+    };
+    llvm::DenseSet<std::uint64_t> Visited;
+    std::vector<NodeKey> Postorder;
+    Postorder.reserve(Graph.Nodes.size());
+    std::vector<DfsFrame> Stack;
+    Stack.reserve(Graph.Nodes.size());
+    Visited.insert(encodeNodeKey(Entry));
+    {
+      const std::set<NodeKey> &EntrySuccs = successorsOf(Entry);
+      Stack.push_back(
+          {Entry, &EntrySuccs, EntrySuccs.begin(), EntrySuccs.end()});
+    }
     while (!Stack.empty()) {
-      NodeKey Current = Stack.back();
-      Stack.pop_back();
-      if (!ReachableSet.insert(Current).second) {
-        continue;
+      DfsFrame &Frame = Stack.back();
+      if (Frame.It != Frame.End) {
+        NodeKey Succ = *Frame.It++;
+        if (!Graph.containsNode(Succ)) {
+          continue;
+        }
+        if (!Visited.insert(encodeNodeKey(Succ)).second) {
+          continue;
+        }
+        const std::set<NodeKey> &Succs = successorsOf(Succ);
+        Stack.push_back({Succ, &Succs, Succs.begin(), Succs.end()});
+      } else {
+        Postorder.push_back(Frame.Node);
+        Stack.pop_back();
       }
-      for (NodeKey Succ : successorsOf(Current)) {
-        if (Graph.containsNode(Succ) && ReachableSet.count(Succ) == 0) {
-          Stack.push_back(Succ);
+    }
+
+    const std::size_t NodeCount = Postorder.size();
+    std::vector<NodeKey> Rpo(Postorder.rbegin(), Postorder.rend());
+    llvm::DenseMap<std::uint64_t, std::size_t> KeyToRpo;
+    KeyToRpo.reserve(NodeCount);
+    for (std::size_t I = 0; I < NodeCount; ++I) {
+      KeyToRpo.insert({encodeNodeKey(Rpo[I]), I});
+    }
+
+    std::vector<std::vector<std::size_t>> DensePreds(NodeCount);
+    std::vector<std::size_t> RawPredCount(NodeCount, 0);
+    for (std::size_t I = 0; I < NodeCount; ++I) {
+      const std::set<NodeKey> &Preds = predecessorsOf(Rpo[I]);
+      RawPredCount[I] = Preds.size();
+      std::vector<std::size_t> &Dense = DensePreds[I];
+      for (NodeKey Pred : Preds) {
+        auto It = KeyToRpo.find(encodeNodeKey(Pred));
+        if (It != KeyToRpo.end()) {
+          Dense.push_back(It->second);
         }
       }
     }
 
-    std::vector<NodeKey> Reachable;
-    Reachable.reserve(ReachableSet.size());
-    for (NodeKey Node : Graph.Nodes) {
-      if (ReachableSet.count(Node) != 0) {
-        Reachable.push_back(Node);
-      }
-    }
-    std::map<NodeKey, std::size_t> Index;
-    for (std::size_t I = 0; I < Reachable.size(); ++I) {
-      Index[Reachable[I]] = I;
-    }
-    const std::size_t WordCount = (Reachable.size() + 63) / 64;
-    const std::vector<std::uint64_t> AllBits(
-        WordCount, ~std::uint64_t{0});
-
-    std::vector<std::vector<std::uint64_t>> Dom(
-        Reachable.size(), AllBits);
-    std::size_t EntryIndex = Index[Entry];
-    for (std::size_t I = 0; I < Reachable.size(); ++I) {
-      if (I != EntryIndex) {
-        // Last word may have unused bits; those do not affect equality or
-        // intersections with valid masks, but clear them for cleanliness.
-        if (Reachable.size() % 64 != 0) {
-          Dom[I].back() &= (std::uint64_t{1} << (Reachable.size() % 64)) - 1;
+    // Cooper-Harvey-Kennedy iterative dominator tree.
+    const std::size_t kUndef = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> Idom(NodeCount, kUndef);
+    Idom[0] = 0;
+    auto Intersect = [&](std::size_t B1, std::size_t B2) {
+      while (B1 != B2) {
+        while (B1 > B2) {
+          B1 = Idom[B1];
+        }
+        while (B2 > B1) {
+          B2 = Idom[B2];
         }
       }
-    }
-    Dom[EntryIndex].assign(WordCount, 0);
-    setBit(Dom[EntryIndex], EntryIndex);
+      return B1;
+    };
 
     bool Changed = true;
     while (Changed) {
       Changed = false;
-      for (std::size_t I = 0; I < Reachable.size(); ++I) {
-        if (I == EntryIndex) {
-          continue;
-        }
-        std::vector<std::uint64_t> NewDom(WordCount, ~std::uint64_t{0});
-        if (Reachable.size() % 64 != 0) {
-          NewDom.back() &= (std::uint64_t{1} << (Reachable.size() % 64)) - 1;
-        }
-        bool HasPred = false;
-        for (NodeKey Pred : predecessorsOf(Reachable[I])) {
-          auto It = Index.find(Pred);
-          if (It == Index.end()) {
+      for (std::size_t I = 1; I < NodeCount; ++I) {
+        std::size_t NewIdom = kUndef;
+        for (std::size_t P : DensePreds[I]) {
+          if (Idom[P] == kUndef) {
             continue;
           }
-          if (!HasPred) {
-            NewDom = Dom[It->second];
-            HasPred = true;
-          } else {
-            for (std::size_t W = 0; W < WordCount; ++W) {
-              NewDom[W] &= Dom[It->second][W];
-            }
-          }
+          NewIdom = NewIdom == kUndef ? P : Intersect(P, NewIdom);
         }
-        if (!HasPred) {
-          NewDom.assign(WordCount, 0);
-        }
-        setBit(NewDom, I);
-        if (NewDom != Dom[I]) {
-          Dom[I] = std::move(NewDom);
+        if (NewIdom != kUndef && Idom[I] != NewIdom) {
+          Idom[I] = NewIdom;
           Changed = true;
         }
       }
     }
 
-    // Derive immediate dominators from the dominator sets.
-    for (std::size_t I = 0; I < Reachable.size(); ++I) {
-      if (I == EntryIndex) {
-        Result.Idoms[Reachable[I]] = Reachable[I];
+    std::vector<std::size_t> Depth(NodeCount, 0);
+    for (std::size_t I = 0; I < NodeCount; ++I) {
+      if (Idom[I] == kUndef) {
         continue;
       }
-      std::size_t Best = Reachable.size();
-      unsigned BestCount = 0;
-      for (std::size_t D = 0; D < Reachable.size(); ++D) {
-        if (D == I || !hasBit(Dom[I], D)) {
-          continue;
-        }
-        unsigned Count = popcountWords(Dom[D]);
-        if (Best == Reachable.size() || Count > BestCount) {
-          Best = D;
-          BestCount = Count;
-        }
+      if (I != 0) {
+        Depth[I] = Depth[Idom[I]] + 1;
       }
-      if (Best != Reachable.size()) {
-        Result.Idoms[Reachable[I]] = Reachable[Best];
-      }
+      Result.Idoms[Rpo[I]] = Rpo[Idom[I]];
+      Result.Depths[Rpo[I]] = Depth[I];
     }
 
-    // Dominance frontiers.  Mirrors angr's IncrementalDominators.init_dfs.
-    for (std::size_t I = 0; I < Reachable.size(); ++I) {
-      NodeKey U = Reachable[I];
-      const std::set<NodeKey> &Preds = predecessorsOf(U);
-      if (Preds.size() < 2) {
+    // Standard Cooper-Harvey-Kennedy dominance frontier computation over the
+    // dense RPO indices.  RawPredCount preserves the original predicate
+    // (raw predecessor count >= 2), while only reachable predecessors
+    // participate in the climb.
+    for (std::size_t U = 0; U < NodeCount; ++U) {
+      if (RawPredCount[U] < 2) {
         continue;
       }
-      NodeKey IdU = Result.idom(U);
-      for (NodeKey V : Preds) {
-        if (!Result.has(V)) {
-          continue;
-        }
-        NodeKey Runner = V;
-        std::set<NodeKey> Guard;
+      const std::size_t IdU = Idom[U];
+      for (std::size_t V : DensePreds[U]) {
+        std::size_t Runner = V;
         while (Runner != IdU) {
-          if (!Guard.insert(Runner).second) {
-            break;
-          }
-          Result.Frontiers[Runner].insert(U);
-          auto It = Result.Idoms.find(Runner);
-          if (It == Result.Idoms.end() || It->second == Runner) {
-            break;
-          }
-          Runner = It->second;
+          Result.Frontiers[Rpo[Runner]].insert(Rpo[U]);
+          Runner = Idom[Runner];
         }
       }
     }
