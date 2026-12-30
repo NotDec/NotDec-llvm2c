@@ -939,7 +939,8 @@ bool retDupIsPureNonTermInstr(const llvm::Instruction &I) {
 }
 
 bool isRetDupCandidate(llvm::BasicBlock *B,
-                       llvm::SmallVectorImpl<llvm::BasicBlock *> &Preds) {
+                       llvm::SmallVectorImpl<llvm::BasicBlock *> &Preds,
+                       bool IsEvm) {
   using namespace llvm;
   Preds.clear();
   if (B == nullptr || B->isEntryBlock() || B->hasAddressTaken() ||
@@ -958,7 +959,7 @@ bool isRetDupCandidate(llvm::BasicBlock *B,
     }
     if (Seen.insert(Pred).second) {
       Preds.push_back(Pred);
-      if (Preds.size() > 16) {
+      if (IsEvm && Preds.size() > 16) {
         return false;
       }
     }
@@ -978,6 +979,19 @@ bool isRetDupCandidate(llvm::BasicBlock *B,
   }
   if (retDupDefsUsedOutside(B)) {
     return false;
+  }
+  if (!IsEvm) {
+    auto *Ret = cast<ReturnInst>(Term);
+    if (NonPhiNonTerm != 0 || Ret->getReturnValue() == nullptr) {
+      return false;
+    }
+    unsigned NumPhis = 0;
+    for (PHINode &PN : B->phis()) {
+      if (++NumPhis > 1 || !PN.hasOneUse() ||
+          Ret->getReturnValue() != &PN) {
+        return false;
+      }
+    }
   }
 
   for (PHINode &PN : B->phis()) {
@@ -1022,6 +1036,7 @@ bool isRetDupCandidate(llvm::BasicBlock *B,
 llvm::PreservedAnalyses RetDupPass::run(llvm::Function &F,
                                         llvm::FunctionAnalysisManager &) {
   using namespace llvm;
+  const bool IsEvm = (F.getParent() != nullptr && isEvmModule(*F.getParent()));
   auto &C = F.getContext();
   std::vector<llvm::BasicBlock *> BBS;
   for (auto &B : F) {
@@ -1029,7 +1044,7 @@ llvm::PreservedAnalyses RetDupPass::run(llvm::Function &F,
   }
   for (BasicBlock *B : BBS) {
     SmallVector<BasicBlock *, 16> Preds;
-    if (!isRetDupCandidate(B, Preds)) {
+    if (!isRetDupCandidate(B, Preds, IsEvm)) {
       continue;
     }
 

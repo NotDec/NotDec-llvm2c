@@ -104,9 +104,9 @@ exit:
   ret i32 0
 }
 """,
-        "contains": ["while (x == 0)", "continue;", "break;"],
+        "contains": ["while (x == 0)", "continue;", "return 0;"],
         "absent": ["goto exit"],
-        "counts": {"continue;": 2, "break;": 1},
+        "counts": {"continue;": 2, "return 0;": 2},
         "ordered": [("c();", "return 0;")],
     },
     {
@@ -1383,6 +1383,9 @@ diamond_ret:
     {
         "name": "sailr_switch_joined_diamond_return_tail",
         "ir": r"""
+declare void @left_op()
+declare void @right_op()
+
 define i32 @f(i32 %x, i32 %a, i32 %b) {
 entry:
   switch i32 %x, label %outer_default [
@@ -1425,10 +1428,12 @@ joined_head:
 
 left:
   %left_sum = add i32 %a, 2
+  call void @left_op()
   br label %join
 
 right:
   %right_sum = add i32 %b, 2
+  call void @right_op()
   br label %join
 
 join:

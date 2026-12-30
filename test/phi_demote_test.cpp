@@ -1197,6 +1197,7 @@ void testRetDupMultiPhiStructReturn() {
   using namespace llvm;
   LLVMContext Ctx;
   Module M("ret-dup-multi-phi-struct", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
   Type *I1 = Type::getInt1Ty(Ctx);
   Type *I256 = Type::getIntNTy(Ctx, 256);
   auto *RetTy = StructType::get(Ctx, {I256, I256, I256});
@@ -1294,6 +1295,7 @@ void testRetDupPureChainNoPhi() {
   using namespace llvm;
   LLVMContext Ctx;
   Module M("ret-dup-pure-chain", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
   Type *I1 = Type::getInt1Ty(Ctx);
   Type *I32 = Type::getInt32Ty(Ctx);
   Type *I64 = Type::getInt64Ty(Ctx);
@@ -1355,6 +1357,7 @@ void testRetDupVoidReturn() {
   using namespace llvm;
   LLVMContext Ctx;
   Module M("ret-dup-void-return", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
   Type *I1 = Type::getInt1Ty(Ctx);
   auto *FTy = FunctionType::get(Type::getVoidTy(Ctx), {I1}, false);
   Function *F = Function::Create(FTy, GlobalValue::ExternalLinkage,
@@ -1413,6 +1416,7 @@ void testRetDupMultiEdgeSameIncoming() {
   using namespace llvm;
   LLVMContext Ctx;
   Module M("ret-dup-multiedge-same", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
   Type *I1 = Type::getInt1Ty(Ctx);
   Type *I32 = Type::getInt32Ty(Ctx);
   auto *FTy = FunctionType::get(I32, {I1, I32, I32}, false);
@@ -1472,10 +1476,158 @@ void testRetDupMultiEdgeSameIncoming() {
   assert(OtherRet != nullptr && OtherRet->getReturnValue() == Y);
 }
 
+void testRetDupNonEvmPreservesVoidAndPureChain() {
+  using namespace llvm;
+  LLVMContext Ctx;
+  Module M("ret-dup-non-evm", Ctx);
+  Type *I1 = Type::getInt1Ty(Ctx);
+  Type *I32 = Type::getInt32Ty(Ctx);
+
+  auto CreateDiamond = [&](const char *Name, Type *RetTy, BasicBlock *&P1,
+                           BasicBlock *&P2, BasicBlock *&Common) -> Function * {
+    Function *F = Function::Create(
+        FunctionType::get(RetTy, {I1, I32, I32}, false),
+        GlobalValue::ExternalLinkage, Name, M);
+    BasicBlock *Entry = BasicBlock::Create(Ctx, "entry", F);
+    P1 = BasicBlock::Create(Ctx, "p1", F);
+    P2 = BasicBlock::Create(Ctx, "p2", F);
+    Common = BasicBlock::Create(Ctx, "common.ret", F);
+    IRBuilder<> B(Entry);
+    B.CreateCondBr(F->getArg(0), P1, P2);
+    B.SetInsertPoint(P1);
+    B.CreateBr(Common);
+    B.SetInsertPoint(P2);
+    B.CreateBr(Common);
+    return F;
+  };
+
+  BasicBlock *P1 = nullptr;
+  BasicBlock *P2 = nullptr;
+  BasicBlock *Common = nullptr;
+
+  // Non-EVM: do not duplicate a ret void block.
+  Function *VoidF = CreateDiamond("non_evm_void", Type::getVoidTy(Ctx), P1,
+                                   P2, Common);
+  {
+    IRBuilder<> B(Common);
+    B.CreateRetVoid();
+  }
+  assert(verifies(*VoidF));
+  assertRetBlockNotDuplicated(*VoidF, Common);
+  assert(countReturns(*VoidF) == 1);
+
+  // Non-EVM: do not duplicate a block containing non-PHI instructions.
+  Function *ChainF = CreateDiamond("non_evm_chain", I32, P1, P2, Common);
+  {
+    IRBuilder<> B(Common);
+    PHINode *Phi = B.CreatePHI(I32, 2, "p");
+    Phi->addIncoming(ChainF->getArg(1), P1);
+    Phi->addIncoming(ChainF->getArg(2), P2);
+    Value *Add = B.CreateAdd(Phi, ConstantInt::get(I32, 1), "r");
+    B.CreateRet(Add);
+  }
+  assert(verifies(*ChainF));
+  assertRetBlockNotDuplicated(*ChainF, Common);
+  assert(hasPhi(*ChainF));
+  assert(countReturns(*ChainF) == 1);
+
+  // Non-EVM: still duplicate a bare ret i32 0 block.
+  Function *ConstF = CreateDiamond("non_evm_const_ret", I32, P1, P2, Common);
+  {
+    IRBuilder<> B(Common);
+    B.CreateRet(ConstantInt::get(I32, 0));
+  }
+  assert(verifies(*ConstF));
+  {
+    FunctionAnalysisManager FAM;
+    notdec::llvm2c::RetDupPass Pass;
+    (void)Pass.run(*ConstF, FAM);
+  }
+  assert(verifies(*ConstF));
+  assert(!hasPhi(*ConstF));
+  assert(countDupBlocks(*ConstF) == 0);
+  assert(countReturns(*ConstF) == 2);
+  for (BasicBlock &BB : *ConstF) {
+    assert(BB.getName() != "common.ret");
+  }
+  auto *R1 = dyn_cast<ReturnInst>(P1->getTerminator());
+  auto *R2 = dyn_cast<ReturnInst>(P2->getTerminator());
+  assert(R1 != nullptr && R2 != nullptr);
+  assert(R1->getReturnValue() == ConstantInt::get(I32, 0));
+  assert(R2->getReturnValue() == ConstantInt::get(I32, 0));
+
+  // Non-EVM: still duplicate a single-use phi + ret %phi block.
+  Function *PhiF = CreateDiamond("non_evm_phi_ret", I32, P1, P2, Common);
+  {
+    IRBuilder<> B(Common);
+    PHINode *Phi = B.CreatePHI(I32, 2, "p");
+    Phi->addIncoming(PhiF->getArg(1), P1);
+    Phi->addIncoming(PhiF->getArg(2), P2);
+    B.CreateRet(Phi);
+  }
+  assert(verifies(*PhiF));
+  {
+    FunctionAnalysisManager FAM;
+    notdec::llvm2c::RetDupPass Pass;
+    (void)Pass.run(*PhiF, FAM);
+  }
+  assert(verifies(*PhiF));
+  assert(!hasPhi(*PhiF));
+  assert(countDupBlocks(*PhiF) == 0);
+  assert(countReturns(*PhiF) == 2);
+  for (BasicBlock &BB : *PhiF) {
+    assert(BB.getName() != "common.ret");
+  }
+  auto *PR1 = dyn_cast<ReturnInst>(P1->getTerminator());
+  auto *PR2 = dyn_cast<ReturnInst>(P2->getTerminator());
+  assert(PR1 != nullptr && PR2 != nullptr);
+  assert(PR1->getReturnValue() == PhiF->getArg(1));
+  assert(PR2->getReturnValue() == PhiF->getArg(2));
+
+  // Non-EVM: still duplicate a bare ret i32 0 block with 17 predecessors
+  // (the 16-predecessor cap only applies to EVM).
+  Function *WideF = Function::Create(
+      FunctionType::get(I32, {I32}, false), GlobalValue::ExternalLinkage,
+      "non_evm_wide_ret", M);
+  BasicBlock *WEntry = BasicBlock::Create(Ctx, "entry", WideF);
+  BasicBlock *WCommon = BasicBlock::Create(Ctx, "common.ret", WideF);
+  SmallVector<BasicBlock *, 17> WPreds;
+  for (unsigned I = 0; I < 17; ++I) {
+    WPreds.push_back(BasicBlock::Create(Ctx, "pred", WideF));
+  }
+  {
+    IRBuilder<> B(WEntry);
+    SwitchInst *SI = B.CreateSwitch(WideF->getArg(0), WPreds[16], 16);
+    for (unsigned I = 0; I < 16; ++I) {
+      SI->addCase(B.getInt32(I), WPreds[I]);
+    }
+    for (unsigned I = 0; I < 17; ++I) {
+      B.SetInsertPoint(WPreds[I]);
+      B.CreateBr(WCommon);
+    }
+    B.SetInsertPoint(WCommon);
+    B.CreateRet(ConstantInt::get(I32, 0));
+  }
+  assert(verifies(*WideF));
+  {
+    FunctionAnalysisManager FAM;
+    notdec::llvm2c::RetDupPass Pass;
+    (void)Pass.run(*WideF, FAM);
+  }
+  assert(verifies(*WideF));
+  assert(countDupBlocks(*WideF) == 0);
+  assert(countReturns(*WideF) == 17);
+  for (BasicBlock *Pred : WPreds) {
+    auto *Ret = dyn_cast<ReturnInst>(Pred->getTerminator());
+    assert(Ret != nullptr && Ret->getReturnValue() == ConstantInt::get(I32, 0));
+  }
+}
+
 void testRetDupSkipsImpureReturnBlocks() {
   using namespace llvm;
   LLVMContext Ctx;
   Module M("ret-dup-reject-impure", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
   Type *I1 = Type::getInt1Ty(Ctx);
   Type *I32 = Type::getInt32Ty(Ctx);
   Type *PtrTy = PointerType::getUnqual(Ctx);
@@ -1542,6 +1694,7 @@ void testRetDupSkipsExternallyUsedReturnBlock() {
   using namespace llvm;
   LLVMContext Ctx;
   Module M("ret-dup-reject-external-user", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
   Type *I1 = Type::getInt1Ty(Ctx);
   Type *I32 = Type::getInt32Ty(Ctx);
   auto *FTy = FunctionType::get(I32, {I1, I32, I32}, false);
@@ -1588,6 +1741,7 @@ void testRetDupSkipsPhiUsingBlockLocalValue() {
   using namespace llvm;
   LLVMContext Ctx;
   Module M("ret-dup-reject-block-local-phi", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
   Type *I1 = Type::getInt1Ty(Ctx);
   Type *I32 = Type::getInt32Ty(Ctx);
   auto *FTy = FunctionType::get(I32, {I1, I32, I32}, false);
@@ -1628,6 +1782,7 @@ void testRetDupRejectsMultiEdgeDifferingPhiValues() {
   using namespace llvm;
   LLVMContext Ctx;
   Module M("ret-dup-reject-multiedge-diff", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
   Type *I1 = Type::getInt1Ty(Ctx);
   Type *I32 = Type::getInt32Ty(Ctx);
   auto *FTy = FunctionType::get(I32, {I1, I32, I32}, false);
@@ -1715,6 +1870,7 @@ void testDemoteSSAFixHTFoldsCommonRetPhis() {
   using namespace llvm;
   LLVMContext Ctx;
   Module M("ret-dup-demote-ht", Ctx);
+  M.setTargetTriple(llvm::Triple("evm-unknown-unknown"));
   M.setDataLayout("e-p:32:32");
   Type *I1 = Type::getInt1Ty(Ctx);
   Type *I32 = Type::getInt32Ty(Ctx);
@@ -2129,6 +2285,7 @@ int main() {
   testRetDupSkipsPhiUsingBlockLocalValue();
   testRetDupRejectsMultiEdgeDifferingPhiValues();
   testRetDupSkipsSelfLoopBlock();
+  testRetDupNonEvmPreservesVoidAndPureChain();
   testDemoteSSAFixHTFoldsCommonRetPhis();
   testDemotePhiSelfCopyFilter();
   testDemotePhiCoalescesCopyChain();

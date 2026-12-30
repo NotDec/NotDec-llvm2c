@@ -349,15 +349,20 @@ after:
 """
 
 ORPHAN_LABEL_IR = r"""
+declare void @left_op()
+declare void @right_op()
+
 define i32 @label_reachability(i32 %x) {
 entry:
   %c0 = icmp eq i32 %x, 0
   br i1 %c0, label %left, label %right
 left:
   %a = add i32 %x, 1
+  call void @left_op()
   br label %join
 right:
   %b = add i32 %x, 2
+  call void @right_op()
   br label %join
 join:
   %r = add i32 %x, 3
