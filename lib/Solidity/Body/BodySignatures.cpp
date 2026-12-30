@@ -56,6 +56,15 @@ constantPointerAddress64(const llvm::Value *Ptr) {
   return C->getZExtValue();
 }
 
+std::optional<std::uint64_t>
+const64LoadNonNegOffset(const llvm::Value *V, const llvm::Value *Earlier,
+                        std::uint64_t MaxTotalOffset, unsigned Depth);
+std::optional<std::uint64_t>
+basePlusBoundedNonNegOffset(const llvm::Value *V, const llvm::Value *Base,
+                            std::uint64_t MaxTotalOffset, unsigned Depth);
+bool isSafeSingleBlockFmpEncoderCall(const llvm::CallBase &Call);
+const llvm::Value *intToPtrAddressInt(const llvm::Value *Ptr);
+
 bool sameMemorySlotPointer(const llvm::Value *A, const llvm::Value *B) {
   if (A == nullptr || B == nullptr) {
     return false;
@@ -81,6 +90,11 @@ bool equivalentMemoryLoads(const llvm::LoadInst *A,
                             B->getPointerOperand())) {
     return false;
   }
+  std::optional<std::uint64_t> ConstSlotAddr =
+      constantPointerAddress64(A->getPointerOperand());
+  const bool IsConst64I256Load =
+      A->getType()->isIntegerTy(256) && ConstSlotAddr.has_value() &&
+      *ConstSlotAddr == 64;
   const llvm::Instruction *Earlier =
       A->comesBefore(B) ? static_cast<const llvm::Instruction *>(A)
                         : static_cast<const llvm::Instruction *>(B);
@@ -90,7 +104,8 @@ bool equivalentMemoryLoads(const llvm::LoadInst *A,
   for (const llvm::Instruction *Cur = Earlier->getNextNode();
        Cur != nullptr && Cur != Later; Cur = Cur->getNextNode()) {
     if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(Cur)) {
-      if (!isTraceNonClobberingCall(*Call)) {
+      if (!isTraceNonClobberingCall(*Call) &&
+          !(IsConst64I256Load && isSafeSingleBlockFmpEncoderCall(*Call))) {
         return false;
       }
       continue;
@@ -107,7 +122,19 @@ bool equivalentMemoryLoads(const llvm::LoadInst *A,
       }
       if (classifyConstSlotStore(*Store, *SlotAddr, 32) !=
           ConstSlotOverlap::Disjoint) {
-        return false;
+        if (!IsConst64I256Load ||
+            !Store->getValueOperand()->getType()->isIntegerTy(256)) {
+          return false;
+        }
+        // Relies on the Solidity codegen invariant that the free memory
+        // pointer slot 0x40 starts at 0x80 and grows monotonically, so
+        // mload(0x40) + [0..4096] never overlaps slot [64, 96).
+        if (!const64LoadNonNegOffset(
+                        intToPtrAddressInt(Store->getPointerOperand()), Earlier,
+                        4096, 0)
+                .has_value()) {
+          return false;
+        }
       }
       continue;
     }
@@ -200,6 +227,130 @@ const llvm::Value *intToPtrAddressInt(const llvm::Value *Ptr) {
     return Expr->getOperand(0);
   }
   return nullptr;
+}
+
+std::optional<std::uint64_t>
+const64LoadNonNegOffset(const llvm::Value *V, const llvm::Value *Earlier,
+                        std::uint64_t MaxTotalOffset = 4096,
+                        unsigned Depth = 0) {
+  if (V == nullptr || Depth > 4) {
+    return std::nullopt;
+  }
+  if ((Earlier != nullptr && V == Earlier) || isConst64MemoryLoad(V)) {
+    return std::uint64_t{0};
+  }
+  const auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(V);
+  if (Add == nullptr || Add->getOpcode() != llvm::Instruction::Add) {
+    return std::nullopt;
+  }
+  for (unsigned K = 0; K < 2; ++K) {
+    std::optional<llvm::APInt> C = constantIntValue(Add->getOperand(1 - K));
+    if (!C.has_value() || C->getActiveBits() > 64) {
+      continue;
+    }
+    const std::uint64_t Offset = C->getZExtValue();
+    if (Offset > MaxTotalOffset) {
+      continue;
+    }
+    std::optional<std::uint64_t> BaseOff =
+        const64LoadNonNegOffset(Add->getOperand(K), Earlier, MaxTotalOffset,
+                                Depth + 1);
+    if (!BaseOff.has_value() || *BaseOff > MaxTotalOffset - Offset) {
+      continue;
+    }
+    return *BaseOff + Offset;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint64_t>
+basePlusBoundedNonNegOffset(const llvm::Value *V, const llvm::Value *Base,
+                            std::uint64_t MaxTotalOffset = 4096,
+                            unsigned Depth = 0) {
+  if (V == nullptr || Base == nullptr || Depth > 4) {
+    return std::nullopt;
+  }
+  if (V == Base) {
+    return std::uint64_t{0};
+  }
+  const auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(V);
+  if (Add == nullptr || Add->getOpcode() != llvm::Instruction::Add) {
+    return std::nullopt;
+  }
+  for (unsigned K = 0; K < 2; ++K) {
+    std::optional<llvm::APInt> C = constantIntValue(Add->getOperand(1 - K));
+    if (!C.has_value() || C->getActiveBits() > 64) {
+      continue;
+    }
+    const std::uint64_t Offset = C->getZExtValue();
+    if (Offset > MaxTotalOffset) {
+      continue;
+    }
+    std::optional<std::uint64_t> BaseOff = basePlusBoundedNonNegOffset(
+        Add->getOperand(K), Base, MaxTotalOffset, Depth + 1);
+    if (!BaseOff.has_value() || *BaseOff > MaxTotalOffset - Offset) {
+      continue;
+    }
+    return *BaseOff + Offset;
+  }
+  return std::nullopt;
+}
+
+bool isSafeSingleBlockFmpEncoderCall(const llvm::CallBase &Call) {
+  const llvm::Function *Callee = Call.getCalledFunction();
+  if (Callee == nullptr || Callee->isDeclaration() || Callee->size() != 1) {
+    return false;
+  }
+  for (const llvm::Instruction &Inst : Callee->getEntryBlock()) {
+    if (const auto *InnerCall = llvm::dyn_cast<llvm::CallBase>(&Inst)) {
+      if (!isTraceNonClobberingCall(*InnerCall)) {
+        return false;
+      }
+      continue;
+    }
+    if (const auto *InnerStore = llvm::dyn_cast<llvm::StoreInst>(&Inst)) {
+      if (classifyConstSlotStore(*InnerStore, 64, 32) ==
+          ConstSlotOverlap::Disjoint) {
+        continue;
+      }
+      if (!InnerStore->getValueOperand()->getType()->isIntegerTy(256)) {
+        return false;
+      }
+      const llvm::Value *AddrInt =
+          intToPtrAddressInt(InnerStore->getPointerOperand());
+      if (AddrInt == nullptr) {
+        return false;
+      }
+      bool MatchesFmpArgument = false;
+      for (const llvm::Argument &Arg : Callee->args()) {
+        if (Arg.getArgNo() >= Call.arg_size()) {
+          continue;
+        }
+        std::optional<std::uint64_t> ArgOff =
+            basePlusBoundedNonNegOffset(AddrInt, &Arg, 4096, 0);
+        if (!ArgOff.has_value()) {
+          continue;
+        }
+        const llvm::Value *Actual = Call.getArgOperand(Arg.getArgNo());
+        std::optional<std::uint64_t> ActualOff =
+            const64LoadNonNegOffset(Actual, /*Earlier=*/nullptr, 4096, 0);
+        if (!ActualOff.has_value() ||
+            *ActualOff > 4096 - *ArgOff) {
+          continue;
+        }
+        MatchesFmpArgument = true;
+        break;
+      }
+      if (!MatchesFmpArgument) {
+        return false;
+      }
+      continue;
+    }
+    if (!llvm::isa<llvm::LoadInst>(&Inst) && Inst.mayWriteToMemory()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool equivalentLengthBase(const llvm::Value *A, const llvm::Value *B) {
@@ -566,7 +717,26 @@ std::optional<unsigned> eventDataWordCount(const llvm::CallBase &Call) {
     }
     return static_cast<unsigned>(C->getZExtValue() / 32);
   }
-  const auto *Sub = llvm::dyn_cast<llvm::BinaryOperator>(LengthVal);
+  const llvm::Value *LengthExpr = LengthVal;
+  std::uint64_t ConstantAddend = 0;
+  if (const auto *OuterAdd = llvm::dyn_cast<llvm::BinaryOperator>(LengthVal);
+      OuterAdd != nullptr &&
+      OuterAdd->getOpcode() == llvm::Instruction::Add) {
+    for (unsigned K = 0; K < 2; ++K) {
+      std::optional<llvm::APInt> Addend =
+          constantIntValue(OuterAdd->getOperand(1 - K));
+      if (!Addend.has_value() || Addend->getActiveBits() > 64) {
+        continue;
+      }
+      LengthExpr = OuterAdd->getOperand(K);
+      ConstantAddend = Addend->getZExtValue();
+      break;
+    }
+  }
+  if (ConstantAddend > 512) {
+    return std::nullopt;
+  }
+  const auto *Sub = llvm::dyn_cast<llvm::BinaryOperator>(LengthExpr);
   if (Sub == nullptr ||
       Sub->getOpcode() != llvm::Instruction::Sub) {
     return std::nullopt;
@@ -637,7 +807,11 @@ std::optional<unsigned> eventDataWordCount(const llvm::CallBase &Call) {
   } else {
     return std::nullopt;
   }
-  if (Diff > 512 || Diff % 32 != 0) {
+  if (Diff > 512 - ConstantAddend) {
+    return std::nullopt;
+  }
+  Diff += ConstantAddend;
+  if (Diff % 32 != 0) {
     return std::nullopt;
   }
   return static_cast<unsigned>(Diff / 32);
